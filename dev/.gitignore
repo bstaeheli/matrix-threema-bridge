@@ -1,0 +1,3 @@
+# Synapse first-run sentinel file — DO NOT DELETE manually.
+# Remove this file to force re-initialization of the Synapse Docker volume.
+.synapse-initialized

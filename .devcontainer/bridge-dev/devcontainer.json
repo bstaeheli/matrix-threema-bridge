@@ -1,0 +1,75 @@
+{
+  "name": "Matrix-Threema Bridge Dev",
+  "$schema": "https://raw.githubusercontent.com/devcontainers/spec/refs/heads/main/schemas/devContainer.schema.json",
+
+  // Uses docker-compose so Synapse and PostgreSQL start as sibling services.
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "bridge-dev",
+  "workspaceFolder": "/code",
+
+  // Override workspace mount (docker-compose has no bind for the workspace itself).
+  "workspaceMount": "source=${localWorkspaceFolder},target=/code,type=bind,consistency=cached",
+
+  // Run as non-root user (matches upstream devcontainer).
+  "remoteUser": "node",
+  "updateRemoteUserUID": true,
+
+  // Persist Threema profile across dev sessions — same path as upstream devcontainer
+  // so existing Threema identities are reused when switching between containers.
+  "mounts": [
+    "source=${localEnv:HOME}/.local/share/threema-desktop-devcontainer/ThreemaDesktop,target=/home/node/.local/share/ThreemaDesktop,type=bind,consistency=cached"
+  ],
+
+  // Forward Matrix and PostgreSQL ports to the host for external tools (curl, psql, Element).
+  "forwardPorts": [8008, 5432],
+  "portsAttributes": {
+    "8008": {
+      "label": "Synapse (Matrix Homeserver)",
+      "onAutoForward": "silent"
+    },
+    "5432": {
+      "label": "PostgreSQL (Bridge DB)",
+      "onAutoForward": "silent"
+    }
+  },
+  "otherPortsAttributes": {
+    "onAutoForward": "ignore"
+  },
+
+  // Keep container running via the compose command (sleep infinity).
+  "overrideCommand": true,
+
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "editor.defaultFormatter": "esbenp.prettier-vscode",
+        "files.insertFinalNewline": true,
+        "editor.formatOnSave": true,
+        "rust-analyzer.check.command": "clippy"
+      },
+      "extensions": [
+        // Linting / formatting
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode",
+        "dnut.rewrap-revived",
+        // Testing
+        "vitest.explorer",
+        "ms-playwright.playwright",
+        // TypeScript
+        "yoavbls.pretty-ts-errors",
+        "meganrogge.template-string-converter",
+        "nick-lvov-dev.typescript-explicit-types",
+        // Rust / WASM
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        // Data / config formats
+        "redhat.vscode-yaml",
+        "zxh404.vscode-proto3",
+        // Svelte (used by threema-desktop UI code)
+        "svelte.svelte-vscode",
+        // Database exploration
+        "ckolkman.vscode-postgres"
+      ]
+    }
+  }
+}

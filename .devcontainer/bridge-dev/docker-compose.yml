@@ -1,0 +1,74 @@
+# Dev environment for the Matrix-Threema bridge.
+# Extends the upstream Threema Desktop devcontainer Dockerfile with Synapse and PostgreSQL.
+#
+# Usage: open the repo in VS Code and select "Matrix-Threema Bridge Dev" when prompted.
+# Run dev/scripts/setup-dev.sh from the host before first use.
+
+name: matrix-threema-bridge-dev
+
+services:
+  # Development container — built from the upstream Threema Desktop devcontainer Dockerfile.
+  # Upstream .devcontainer/ is NOT modified; this compose file references it by path.
+  bridge-dev:
+    build:
+      context: ../..
+      dockerfile: .devcontainer/Dockerfile
+      args:
+        DEBIAN_VERSION: "13"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID]
+    shm_size: "2g"
+    init: true
+    command: sleep infinity
+    volumes:
+      - config-persistent:/home/node/.config-persistent
+    environment:
+      HISTFILE: /home/node/.config-persistent/.bash_history
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      # Service hostnames are reachable by name inside the compose network.
+      BRIDGE_DB_URI: postgresql://bridge:bridge_dev@postgres:5432/matrix_threema_bridge
+      BRIDGE_HOMESERVER_ADDRESS: http://synapse:8008
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Bridge metadata database.
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: matrix_threema_bridge
+      POSTGRES_USER: bridge
+      POSTGRES_PASSWORD: bridge_dev
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      # Exposed on loopback only so the host can connect with psql or a GUI client.
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bridge -d matrix_threema_bridge"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Local Matrix homeserver for end-to-end bridge testing.
+  synapse:
+    image: matrixdotorg/synapse:latest
+    restart: unless-stopped
+    volumes:
+      - synapse-data:/data
+      # AppService registrations are dropped here after running register-bridge.sh.
+      - ../../dev/synapse/appservices:/data/appservices:ro
+    ports:
+      - "127.0.0.1:8008:8008"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fSs http://localhost:8008/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  config-persistent:
+  postgres-data:
+  synapse-data:

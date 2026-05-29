@@ -1,0 +1,56 @@
+# Matrix-Threema Bridge — Development Configuration
+#
+# Copy to bridge.dev.yaml and adjust as needed.
+# Do NOT commit bridge.dev.yaml (it will contain secrets).
+#
+# Service hostnames below assume you're running INSIDE the bridge-dev devcontainer
+# where Docker Compose service names are resolvable. If running the bridge directly
+# on the host, replace "postgres" with "localhost" and "synapse" with "localhost".
+
+homeserver:
+  # The server_name of your local Matrix homeserver.
+  domain: localhost
+  # Address reachable from inside the devcontainer (via compose network).
+  address: http://synapse:8008
+  # If running the bridge on the host instead of inside the container, use:
+  # address: http://localhost:8008
+
+appservice:
+  # Address at which Synapse should push events to the bridge.
+  # Use the bridge-dev container's address if Synapse is in the same compose network.
+  address: http://bridge-dev:9000
+  # If running on the host, use:
+  # address: http://host.docker.internal:9000  # Docker Desktop (macOS/Windows)
+  # address: http://172.17.0.1:9000            # Linux host
+  hostname: 0.0.0.0
+  port: 9000
+  # Path where the bridge writes its AppService registration YAML.
+  # Run dev/scripts/register-bridge.sh after changing this.
+  registration: dev/config/registration.yaml
+
+database:
+  type: postgres
+  uri: postgresql://bridge:bridge_dev@postgres:5432/matrix_threema_bridge
+  # For host-based bridge:
+  # uri: postgresql://bridge:bridge_dev@localhost:5432/matrix_threema_bridge
+
+bridge:
+  # Username template for ghost users created in Matrix for Threema contacts.
+  # {{.OwnerHash}} prevents cross-user ghost ID collisions.
+  username_template: "threema_{{.OwnerHash}}_{{.Identity}}"
+  displayname_template: "{{.Name}} (Threema)"
+  command_prefix: "!threema"
+  management_room_text:
+    welcome: "Hello! I'm the Threema bridge bot. Send !threema help to get started."
+
+threema:
+  # Always use sandbox during development — never the live Threema network.
+  environment: sandbox
+
+# Directory where per-user Threema Desktop profiles (key storage) are stored.
+# Each user login gets an isolated subdirectory.
+profiles_dir: /home/node/.local/share/ThreemaDesktopBridge
+
+logging:
+  level: debug
+  format: text

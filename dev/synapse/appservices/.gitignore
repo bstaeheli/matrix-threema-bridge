@@ -1,0 +1,3 @@
+# Ignore runtime AppService registration files (contain secrets).
+# Only registration.example.yaml is tracked.
+registration.yaml

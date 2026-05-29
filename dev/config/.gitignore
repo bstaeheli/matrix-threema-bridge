@@ -1,0 +1,15 @@
+# Ignore generated and sensitive dev files.
+
+# Bridge config with secrets
+bridge.dev.yaml
+
+# Synapse signing key (generated at runtime, not committed)
+*.signing.key
+
+# SQLite databases (if bridge ever uses sqlite in dev)
+*.db
+*.sqlite
+*.sqlite3
+
+# Registration YAML with secrets
+registration.yaml
