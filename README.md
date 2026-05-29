@@ -142,9 +142,76 @@ The first technical milestone is a feasibility spike:
 If this works, the main architectural assumption is validated: Threema Desktop backend functionality
 can be used from a headless bridge target.
 
+## Current Spike Status
+
+- `apps/bridge` starts as a headless Node.js process with `pnpm run dev:bridge`.
+- Bridge config is loaded from `dev/config/bridge.dev.yaml` or the committed example config.
+- A database-neutral metadata schema has been started for `user_logins`, `remote_users`, `portals`,
+  `events`, and `bridge_state`.
+- `ThreemaDesktopAdapter.hasIdentity(profileDir)` performs the same profile-state check used by the
+  Threema Desktop backend worker: current `data/keystorage.bin` or deprecated `data/keystorage.pb3`.
+- `ThreemaDesktopAdapter.loadExistingIdentity()` is exposed as the next adapter boundary, but full
+  loading is blocked until `Backend.createFromKeyStorage` can be run with the Desktop worker/proxy
+  services and Vite-provided `import.meta.env` values in a headless build.
+- `HeadlessThreemaBackendHost` now performs a preflight against the vendored Desktop source and
+  reports the exact G3 blockers programmatically.
+- `DesktopBackendBuildWiring` models the Desktop `~/...` alias mappings and the `import.meta.env`
+  definitions needed by the bridge-owned runtime loader.
+- `DesktopBackendRuntimeLoader` now applies that wiring to both the Desktop backend worker entrypoint
+  and the Desktop Electron factory wiring entrypoint in headless esbuild probes. G3 is still blocked
+  on the full backend service/factory host, not on alias or `import.meta.env` transformation.
+- The backend-host preflight also emits a contract inventory for the remaining G3 work: required
+  `BackendInit` endpoints, `ServicesForBackendController` frontend services, loading-state and
+  certificate-pin handlers, and `FactoriesForBackend` methods.
+- Headless primitives now cover the safe non-storage pieces of that contract surface:
+  `HeadlessLoadingStateTracker`, `HeadlessLoggerFactory`, `createHeadlessSystemInfo`, explicit
+  failure proxies for UI-only frontend services, endpoint tokens, and a certificate-pin recovery
+  handle that fails loudly instead of becoming a no-op. The preflight currently reports 20/25
+  upstream contract members covered and 5 still pending.
+- The remaining 5 pending G3 members are the upstream storage/compression factories. Their Desktop
+  source implementations and Electron factory wiring are now located and transformable headlessly;
+  `HeadlessBackendFactoryAdapter` now turns that into a profile-scoped adapter boundary plan,
+  distinguishing bridge-owned factory members from upstream-delegated members and verifying that
+  factory paths stay inside the owning login's profile directories.
+- `HeadlessBackendFactoryRuntimeLoader` now builds a bridge-owned virtual factory module that imports
+  the upstream Desktop factory classes without running the Electron worker bootstrap. The real
+  vendored Desktop source transforms with no unresolved `~/...` aliases or `import.meta.env` values;
+  importing it is now blocked only by explicit upstream runtime dependencies.
+- The factory runtime preflight now annotates those dependencies from the upstream Desktop manifests:
+  catalog-managed JavaScript packages can be distinguished from build-sensitive native/WASM packages
+  such as `better-sqlcipher`, `argon2`, and `@threema/libthreema-wasm`. This keeps the next G3 step
+  focused on a safe dependency-context strategy rather than blindly adding native modules to the
+  bridge package.
+- When dependencies are resolvable, the executable factory probe imports the transformed module from a
+  temporary file below `vendor/threema-desktop` so bare upstream package imports resolve from the
+  upstream Desktop dependency context. The probe cleans up its temporary file after import.
+- The backend-host preflight also reports whether the vendored Desktop dependency context is ready for
+  a controlled install. The current checkout now includes upstream `.npmrc`, `.nvmrc`, and
+  `pnpm-lock.yaml`; this environment still needs the upstream Node.js `22.17.0` runtime and Rust/Cargo
+  before native/WASM dependencies can be built safely.
+- Native Windows is fine for editing and bridge unit tests, but G3 dependency work should happen in a
+  Linux environment. The project-owned bridge devcontainer uses Node.js `22.17.0`, Rust/Cargo,
+  `wasm-bindgen`, and Binaryen so the vendored Threema Desktop native/WASM packages can be built in
+  the same shape expected later for Docker deployment.
+- The official Threema Desktop source is checked out under `vendor/threema-desktop` from
+  `threema-ch/threema-desktop` `stable`.
+
+Useful commands:
+
+```sh
+pnpm run build:bridge
+pnpm run test:bridge
+pnpm run check:threema-upstream-deps
+pnpm run install:threema-upstream-deps
+pnpm run dev:bridge
+pnpm run dev:bridge -- --check-identity-for=@alice:localhost
+pnpm run dev:bridge -- --check-threema-backend-host
+pnpm run dev:bridge -- --load-existing-identity-for=@alice:localhost
+```
+
 ## Documentation
 
 - [Architecture](./ARCHITECTURE.md)
 - [Project Plan](./PROJECTPLAN.md)
+- [G3 Linux Handoff](./docs/G3-LINUX-HANDOFF.md)
 - [License](./LICENSE.md)
-

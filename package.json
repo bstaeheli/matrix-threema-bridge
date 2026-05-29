@@ -1,0 +1,18 @@
+{
+  "name": "matrix-threema-bridge",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.15.4",
+  "scripts": {
+    "build:bridge": "pnpm --filter @matrix-threema-bridge/bridge build",
+    "check:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs --check",
+    "dev:bridge": "pnpm --filter @matrix-threema-bridge/bridge dev",
+    "install:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs",
+    "start:bridge": "pnpm --filter @matrix-threema-bridge/bridge start",
+    "test:bridge": "pnpm --filter @matrix-threema-bridge/bridge test"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

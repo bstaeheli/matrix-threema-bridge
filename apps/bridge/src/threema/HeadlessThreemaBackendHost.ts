@@ -1,0 +1,462 @@
+import { access, readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  type LoadedThreemaIdentity,
+  type LoadExistingIdentityOptions,
+  ThreemaBackendIntegrationBlockedError
+} from "./ThreemaBridgeClient.js";
+import {
+  createDesktopBackendBuildWiring,
+  extractImportMetaEnvKeys,
+  type DesktopBackendBuildWiring
+} from "./DesktopBackendBuildWiring.js";
+import {
+  DesktopBackendRuntimeLoader,
+  type DesktopBackendRuntimeLoaderProbeReport
+} from "./DesktopBackendRuntimeLoader.js";
+import {
+  inspectHeadlessBackendContracts,
+  type HeadlessBackendContractInventory
+} from "./HeadlessBackendContractInventory.js";
+import {
+  createHeadlessBackendFactoryAdapterPlan,
+  type HeadlessBackendFactoryAdapterPlan
+} from "./HeadlessBackendFactoryAdapter.js";
+import {
+  HeadlessBackendFactoryRuntimeLoader,
+  type HeadlessBackendFactoryRuntimeLoaderReport
+} from "./HeadlessBackendFactoryRuntimeLoader.js";
+import {
+  inspectHeadlessBackendFactoryInventory,
+  type HeadlessBackendFactoryInventory
+} from "./HeadlessBackendFactoryInventory.js";
+import {
+  assessHeadlessBackendServiceReadiness,
+  type HeadlessBackendServiceReadinessReport
+} from "./HeadlessBackendServiceReadiness.js";
+import {
+  inspectUpstreamDesktopDependencySetup,
+  type UpstreamDesktopDependencySetupReport
+} from "./UpstreamDesktopDependencySetup.js";
+
+interface RequiredSourcePattern {
+  readonly description: string;
+  readonly pattern: RegExp;
+}
+
+interface RequiredSourceFile {
+  readonly path: string;
+  readonly description: string;
+  readonly patterns: readonly RequiredSourcePattern[];
+}
+
+export interface MissingSourcePattern {
+  readonly filePath: string;
+  readonly description: string;
+}
+
+export interface HeadlessBackendPreflightReport {
+  readonly ready: boolean;
+  readonly upstreamRoot: string;
+  readonly checkedFiles: readonly string[];
+  readonly missingFiles: readonly string[];
+  readonly missingPatterns: readonly MissingSourcePattern[];
+  readonly buildWiring: HeadlessBackendBuildWiringReport;
+  readonly contracts: HeadlessBackendContractInventory;
+  readonly factoryDelegation: HeadlessBackendFactoryInventory;
+  readonly factoryRuntimeLoader: DesktopBackendRuntimeLoaderProbeReport;
+  readonly factoryAdapter?: HeadlessBackendFactoryAdapterPlan;
+  readonly factoryExecutable: HeadlessBackendFactoryRuntimeLoaderReport;
+  readonly dependencySetup: UpstreamDesktopDependencySetupReport;
+  readonly serviceReadiness: HeadlessBackendServiceReadinessReport;
+  readonly blockers: readonly string[];
+}
+
+export interface HeadlessBackendBuildWiringReport {
+  readonly aliases: readonly string[];
+  readonly definedImportMetaEnvKeys: readonly string[];
+  readonly requiredImportMetaEnvKeys: readonly string[];
+  readonly missingImportMetaEnvKeys: readonly string[];
+  readonly appliedToRuntimeLoader: boolean;
+  readonly runtimeLoader: DesktopBackendRuntimeLoaderProbeReport;
+}
+
+export interface HeadlessThreemaBackendHostOptions {
+  readonly upstreamRoot?: string;
+}
+
+export interface BackendLoadInput extends LoadExistingIdentityOptions {
+  readonly profileDir: string;
+}
+
+export interface HeadlessBackendPreflightOptions {
+  readonly profileDir?: string;
+  readonly oldProfileDir?: string;
+}
+
+const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const defaultUpstreamRoot = path.join(workspaceRoot, "vendor", "threema-desktop");
+
+const requiredSourceFiles: readonly RequiredSourceFile[] = [
+  {
+    path: path.join("apps", "desktop", "src", "common", "dom", "backend", "index.ts"),
+    description: "Backend.createFromKeyStorage implementation",
+    patterns: [
+      { description: "Backend.createFromKeyStorage static method", pattern: /static\s+async\s+createFromKeyStorage/ },
+      { description: "FactoriesForBackend contract", pattern: /interface\s+FactoriesForBackend/ },
+      { description: "BackendInit contract", pattern: /interface\s+BackendInit/ },
+      { description: "Vite import.meta.env dependency", pattern: /import\.meta\.env/ }
+    ]
+  },
+  {
+    path: path.join("apps", "desktop", "src", "worker", "backend", "backend-worker.ts"),
+    description: "Backend worker proxy entrypoint",
+    patterns: [
+      { description: "Backend.createFromKeyStorage worker call", pattern: /Backend\.createFromKeyStorage/ },
+      { description: "fromKeyStorage proxy method", pattern: /fromKeyStorage/ },
+      { description: "worker endpoint service", pattern: /createEndpointService/ }
+    ]
+  },
+  {
+    path: path.join("apps", "desktop", "src", "common", "backend.ts"),
+    description: "Backend service contract",
+    patterns: [
+      { description: "ServicesForBackend contract", pattern: /interface\s+ServicesForBackend/ },
+      { description: "frontend electron service dependency", pattern: /IFrontendElectronService/ },
+      { description: "endpoint service dependency", pattern: /EndpointService/ }
+    ]
+  },
+  {
+    path: path.join("apps", "desktop", "src", "cli", "services.ts"),
+    description: "Existing CLI service baseline",
+    patterns: [
+      { description: "CLI key-storage services only", pattern: /cliStubServicesForKeyStorage/ },
+      { description: "throwing CLI service stubs", pattern: /createThrowingStubFor/ }
+    ]
+  },
+  {
+    path: path.join("apps", "desktop", "config", "vite.config.ts"),
+    description: "Desktop build-time constants",
+    patterns: [
+      { description: "current key-storage path constant", pattern: /KEY_STORAGE_PATH:\s*\['data',\s*'keystorage\.bin'\]/ },
+      {
+        description: "deprecated key-storage path constant",
+        pattern: /DEPRECATED_KEY_STORAGE_PATH:\s*\['data',\s*'keystorage\.pb3'\]/
+      }
+    ]
+  }
+];
+
+const backendServiceBlockers = [
+  "The Desktop CLI currently provides only key-storage helper services, not a complete backend startup host."
+] as const;
+
+const emptyContractInventory: HeadlessBackendContractInventory = {
+  backendInitMembers: [],
+  factoryMethods: [],
+  frontendServiceMembers: [],
+  loadingStateSetupMembers: [],
+  certificatePinRecoveryMembers: [],
+  requiredHeadlessImplementations: []
+};
+
+const emptyServiceReadiness: HeadlessBackendServiceReadinessReport =
+  assessHeadlessBackendServiceReadiness(emptyContractInventory);
+
+const emptyFactoryInventory: HeadlessBackendFactoryInventory = {
+  sources: [],
+  availableMembers: [],
+  unavailableMembers: [],
+  readyForRuntimeDelegation: false,
+  wiringEntrypoint: ""
+};
+
+const emptyRuntimeLoaderReport: DesktopBackendRuntimeLoaderProbeReport = {
+  entrypoint: "",
+  entrypointExists: false,
+  canTransformEntrypoint: false,
+  aliasImportSpecifiers: [],
+  resolvedAliasSpecifiers: [],
+  unresolvedAliasSpecifiers: [],
+  remainingImportMetaEnvKeys: [],
+  diagnostics: []
+};
+
+const emptyFactoryExecutableReport: HeadlessBackendFactoryRuntimeLoaderReport = {
+  virtualEntrypoint: "",
+  canTransformFactoryModule: false,
+  canImportFactoryModule: false,
+  aliasImportSpecifiers: [],
+  resolvedAliasSpecifiers: [],
+  unresolvedAliasSpecifiers: [],
+  externalDependencySpecifiers: [],
+  externalDependencyStatuses: [],
+  missingExternalDependencySpecifiers: [],
+  remainingImportMetaEnvKeys: [],
+  exportedFactorySymbols: [],
+  diagnostics: []
+};
+
+const emptyDependencySetupReport: UpstreamDesktopDependencySetupReport = {
+  upstreamRoot: "",
+  actualNodeVersion: process.versions.node,
+  nodeVersionMatches: false,
+  lockfilePath: "",
+  lockfilePresent: false,
+  npmrcPath: "",
+  npmrcPresent: false,
+  nvmrcPath: "",
+  engineStrict: false,
+  packageManagerStrict: false,
+  packageManagerStrictVersion: false,
+  onlyBuiltDependencies: [],
+  buildSensitiveDependencies: [],
+  pnpmExecutableMatches: false,
+  npxExecutableAvailable: false,
+  packageManagerRunnerAvailable: false,
+  rustcAvailable: false,
+  cargoAvailable: false,
+  canAttemptInstall: false,
+  blockers: []
+};
+
+export class HeadlessThreemaBackendHost {
+  readonly #upstreamRoot: string;
+
+  public constructor(options: HeadlessThreemaBackendHostOptions = {}) {
+    this.#upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
+  }
+
+  public async preflight(options: HeadlessBackendPreflightOptions = {}): Promise<HeadlessBackendPreflightReport> {
+    const checkedFiles: string[] = [];
+    const missingFiles: string[] = [];
+    const missingPatterns: MissingSourcePattern[] = [];
+    const requiredImportMetaEnvKeys = new Set<string>();
+    const buildWiring = createDesktopBackendBuildWiring(this.#upstreamRoot);
+
+    for (const sourceFile of requiredSourceFiles) {
+      const filePath = path.join(this.#upstreamRoot, sourceFile.path);
+      checkedFiles.push(filePath);
+
+      if (!(await fileExists(filePath))) {
+        missingFiles.push(filePath);
+        continue;
+      }
+
+      const contents = await readFile(filePath, "utf8");
+      for (const envKey of extractImportMetaEnvKeys(contents)) {
+        requiredImportMetaEnvKeys.add(envKey);
+      }
+
+      for (const requiredPattern of sourceFile.patterns) {
+        if (!requiredPattern.pattern.test(contents)) {
+          missingPatterns.push({
+            filePath,
+            description: `${sourceFile.description}: ${requiredPattern.description}`
+          });
+        }
+      }
+    }
+
+    const runtimeLoaderReport = await new DesktopBackendRuntimeLoader({
+      buildWiring,
+      upstreamRoot: this.#upstreamRoot
+    }).probe();
+    const buildWiringReport = createBuildWiringReport(buildWiring, requiredImportMetaEnvKeys, runtimeLoaderReport);
+    const contracts = missingFiles.length === 0 ? await inspectHeadlessBackendContracts(this.#upstreamRoot) : emptyContractInventory;
+    const factoryDelegation =
+      missingFiles.length === 0
+        ? await inspectHeadlessBackendFactoryInventory(this.#upstreamRoot)
+        : emptyFactoryInventory;
+    const factoryRuntimeLoader =
+      factoryDelegation.wiringEntrypoint.length > 0
+        ? await new DesktopBackendRuntimeLoader({
+            buildWiring,
+            upstreamRoot: this.#upstreamRoot,
+            entrypoint: factoryDelegation.wiringEntrypoint
+          }).probe()
+        : emptyRuntimeLoaderReport;
+    const factoryAdapter =
+      options.profileDir === undefined || missingFiles.length > 0
+        ? undefined
+        : createHeadlessBackendFactoryAdapterPlan({
+            profileDir: options.profileDir,
+            oldProfileDir: options.oldProfileDir,
+            buildWiring,
+            factoryInventory: factoryDelegation,
+            factoryRuntimeLoader
+          });
+    const factoryExecutable =
+      missingFiles.length === 0 && factoryAdapter?.readyForAdapterImplementation === true
+        ? await new HeadlessBackendFactoryRuntimeLoader({
+            buildWiring,
+            upstreamRoot: this.#upstreamRoot
+          }).probe()
+        : emptyFactoryExecutableReport;
+    const dependencySetup =
+      missingFiles.length === 0 ? await inspectUpstreamDesktopDependencySetup(this.#upstreamRoot) : emptyDependencySetupReport;
+    const serviceReadiness =
+      missingFiles.length === 0
+        ? assessHeadlessBackendServiceReadiness(contracts, factoryDelegation)
+        : emptyServiceReadiness;
+    const blockers = createIntegrationBlockers({
+      sourceReady: missingFiles.length === 0 && missingPatterns.length === 0,
+      buildWiringReport,
+      contracts,
+      factoryDelegation,
+      factoryAdapter,
+      factoryExecutable,
+      dependencySetup,
+      factoryRuntimeLoader,
+      serviceReadiness
+    });
+
+    return {
+      ready:
+        missingFiles.length === 0 &&
+        missingPatterns.length === 0 &&
+        buildWiringReport.missingImportMetaEnvKeys.length === 0 &&
+        buildWiringReport.appliedToRuntimeLoader &&
+        (factoryAdapter?.readyForAdapterImplementation ?? true) &&
+        factoryExecutable.canImportFactoryModule &&
+        serviceReadiness.ready &&
+        blockers.length === 0,
+      upstreamRoot: this.#upstreamRoot,
+      checkedFiles,
+      missingFiles,
+      missingPatterns,
+      buildWiring: buildWiringReport,
+      contracts,
+      factoryDelegation,
+      factoryRuntimeLoader,
+      factoryAdapter,
+      factoryExecutable,
+      dependencySetup,
+      serviceReadiness,
+      blockers
+    };
+  }
+
+  public async loadExistingIdentity(input: BackendLoadInput): Promise<LoadedThreemaIdentity> {
+    const report = await this.preflight({ profileDir: input.profileDir });
+    if (report.ready) {
+      return { profileDir: input.profileDir };
+    }
+
+    throw new ThreemaBackendIntegrationBlockedError(formatBlockedLoadMessage(report));
+  }
+}
+
+function formatBlockedLoadMessage(report: HeadlessBackendPreflightReport): string {
+  const missingFiles =
+    report.missingFiles.length === 0 ? "" : ` Missing upstream files: ${report.missingFiles.join(", ")}.`;
+  const missingPatterns =
+    report.missingPatterns.length === 0
+      ? ""
+      : ` Missing expected upstream markers: ${report.missingPatterns
+          .map((missingPattern) => `${missingPattern.description} in ${missingPattern.filePath}`)
+          .join("; ")}.`;
+  const blockers = report.blockers.length === 0 ? "" : ` Blockers: ${report.blockers.join(" ")}`;
+  const factoryAdapter =
+    report.factoryAdapter === undefined
+      ? ""
+      : ` Factory adapter boundary ready: ${report.factoryAdapter.readyForAdapterImplementation}.`;
+  const missingEnv =
+    report.buildWiring.missingImportMetaEnvKeys.length === 0
+      ? ""
+      : ` Missing import.meta.env definitions: ${report.buildWiring.missingImportMetaEnvKeys.join(", ")}.`;
+
+  return `Cannot load an existing Threema identity via Backend.createFromKeyStorage yet.${missingFiles}${missingPatterns}${missingEnv}${factoryAdapter}${blockers}`;
+}
+
+function createBuildWiringReport(
+  buildWiring: DesktopBackendBuildWiring,
+  requiredImportMetaEnvKeys: ReadonlySet<string>,
+  runtimeLoader: DesktopBackendRuntimeLoaderProbeReport
+): HeadlessBackendBuildWiringReport {
+  const definedImportMetaEnvKeys = Object.keys(buildWiring.importMetaEnv).sort();
+  const definedImportMetaEnvKeySet = new Set(definedImportMetaEnvKeys);
+  const requiredKeys = Array.from(requiredImportMetaEnvKeys).sort();
+  const missingImportMetaEnvKeys = requiredKeys.filter((key) => !definedImportMetaEnvKeySet.has(key));
+
+  return {
+    aliases: buildWiring.aliases.map((alias) => `${alias.find}=${alias.replacement}`),
+    definedImportMetaEnvKeys,
+    requiredImportMetaEnvKeys: requiredKeys,
+    missingImportMetaEnvKeys,
+    appliedToRuntimeLoader: missingImportMetaEnvKeys.length === 0 && runtimeLoader.canTransformEntrypoint,
+    runtimeLoader
+  };
+}
+
+function createIntegrationBlockers(options: {
+  readonly sourceReady: boolean;
+  readonly buildWiringReport: HeadlessBackendBuildWiringReport;
+  readonly contracts: HeadlessBackendContractInventory;
+  readonly factoryDelegation: HeadlessBackendFactoryInventory;
+  readonly factoryAdapter?: HeadlessBackendFactoryAdapterPlan;
+  readonly factoryExecutable: HeadlessBackendFactoryRuntimeLoaderReport;
+  readonly dependencySetup: UpstreamDesktopDependencySetupReport;
+  readonly factoryRuntimeLoader: DesktopBackendRuntimeLoaderProbeReport;
+  readonly serviceReadiness: HeadlessBackendServiceReadinessReport;
+}): readonly string[] {
+  if (!options.sourceReady || options.buildWiringReport.missingImportMetaEnvKeys.length > 0) {
+    return [];
+  }
+
+  const blockers: string[] = [];
+  if (!options.buildWiringReport.appliedToRuntimeLoader) {
+    blockers.push(
+      "Bridge build wiring models Desktop ~/ aliases and import.meta.env values, but the runtime loader cannot transform the Desktop backend worker entrypoint yet."
+    );
+  }
+
+  if (!options.serviceReadiness.ready) {
+    const factoryStatus = options.factoryDelegation.readyForRuntimeDelegation
+      ? `All ${options.factoryDelegation.availableMembers.length} remaining upstream factory implementations were found; factory wiring transformable by runtime loader: ${options.factoryRuntimeLoader.canTransformEntrypoint}.`
+      : `${options.factoryDelegation.unavailableMembers.length} upstream factory implementations are missing source or wiring markers.`;
+    blockers.push(
+      `Existing identity loading is exposed through the Desktop backend worker proxy. ${options.serviceReadiness.implementedMembers.length}/${options.contracts.requiredHeadlessImplementations.length} upstream contract members have bridge-owned coverage; ${options.serviceReadiness.pendingMembers.length} still need safe headless adapters or upstream factory delegation. ${factoryStatus}`
+    );
+  }
+  if (options.factoryAdapter !== undefined && !options.factoryAdapter.readyForAdapterImplementation) {
+    blockers.push(
+      `The headless factory adapter boundary is not ready for this profile: ${options.factoryAdapter.blockers.join(" ")}`
+    );
+  }
+  if (options.factoryAdapter?.readyForAdapterImplementation === true && !options.factoryExecutable.canImportFactoryModule) {
+    const missingDependencies =
+      options.factoryExecutable.missingExternalDependencySpecifiers.length === 0
+        ? ""
+        : ` Missing runtime dependencies: ${options.factoryExecutable.missingExternalDependencySpecifiers.join(", ")}.`;
+    const buildSensitiveDependencies = options.factoryExecutable.externalDependencyStatuses
+      .filter((dependency) => !dependency.resolved && dependency.buildSensitive)
+      .map((dependency) => dependency.packageName);
+    const buildSensitiveContext =
+      buildSensitiveDependencies.length === 0
+        ? ""
+        : ` Build-sensitive missing packages: ${Array.from(new Set(buildSensitiveDependencies)).sort().join(", ")}.`;
+    blockers.push(
+      `The headless factory adapter boundary is profile-safe, but the executable factory module is not importable yet.${missingDependencies}${buildSensitiveContext}`
+    );
+    if (options.dependencySetup.blockers.length > 0) {
+      blockers.push(`The upstream dependency setup is not ready: ${options.dependencySetup.blockers.join(" ")}`);
+    }
+  }
+  blockers.push(...backendServiceBlockers);
+  return blockers;
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+
+    throw error;
+  }
+}

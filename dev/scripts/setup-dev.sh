@@ -15,6 +15,7 @@
 #   4. Patches homeserver.yaml with dev-mode settings.
 #   5. Starts Synapse and waits for it to be healthy.
 #   6. Creates a Matrix admin user for testing.
+#   7. Ensures sparse vendored Threema Desktop tooling files are checked out.
 
 set -euo pipefail
 
@@ -36,6 +37,16 @@ mkdir -p \
   "$HOME/.local/share/threema-desktop-devcontainer/ThreemaDesktop"
 # Place a gitkeep so the appservices directory is tracked.
 touch dev/synapse/appservices/.gitkeep
+
+if [ ! -f dev/config/bridge.dev.yaml ]; then
+  cp dev/config/bridge.dev.yaml.example dev/config/bridge.dev.yaml
+  echo "      Created dev/config/bridge.dev.yaml from the example."
+fi
+
+git -C vendor/threema-desktop sparse-checkout add \
+  .npmrc \
+  .nvmrc \
+  pnpm-lock.yaml >/dev/null
 
 # ── Step 2: PostgreSQL ────────────────────────────────────────────────────────
 echo "[2/5] Starting PostgreSQL..."
@@ -111,11 +122,14 @@ echo "╠═══════════════════════�
 echo "║  Next steps:                                         ║"
 echo "║  1. Open VS Code → select 'Matrix-Threema Bridge     ║"
 echo "║     Dev' devcontainer.                               ║"
-echo "║  2. Inside container: pnpm install                   ║"
-echo "║  3. Copy & edit dev config:                          ║"
-echo "║     cp dev/config/bridge.dev.yaml.example \\          ║"
-echo "║        dev/config/bridge.dev.yaml                    ║"
-echo "║  4. Build: pnpm build:bridge:sandbox                 ║"
-echo "║  5. After first bridge start, register the           ║"
-echo "║     AppService: dev/scripts/register-bridge.sh       ║"
+echo "║  2. Inside container: npx --yes pnpm@9.15.4 install  ║"
+echo "║  3. Install upstream deps:                           ║"
+echo "║     npx --yes pnpm@9.15.4 run                        ║"
+echo "║       install:threema-upstream-deps                  ║"
+echo "║  4. Build/test:                                      ║"
+echo "║     npx --yes pnpm@9.15.4 run build:bridge           ║"
+echo "║     npx --yes pnpm@9.15.4 run test:bridge            ║"
+echo "║  5. Run G3 preflight:                                ║"
+echo "║     npx --yes pnpm@9.15.4 run dev:bridge --          ║"
+echo "║       --check-threema-backend-host                   ║"
 echo "╚══════════════════════════════════════════════════════╝"

@@ -228,7 +228,26 @@ Tasks:
 3. Identify required factories and services for headless use.
 4. Implement `ThreemaBridgeClient.hasIdentity()` for one profile directory.
 5. Implement `ThreemaBridgeClient.loadExistingIdentity()` if possible.
-6. Keep any upstream modifications limited to small exports or build hooks.
+6. Apply Desktop build wiring (`~/...` aliases and `import.meta.env` definitions) in a bridge-owned
+   runtime loader.
+7. Inventory the headless `BackendInit`, frontend service, loading-state, certificate-pin, and
+   `FactoriesForBackend` contracts needed for `Backend.createFromKeyStorage`.
+8. Add safe bridge-owned primitives for loading-state tracking, logging, system info, explicit
+   frontend-service failures, and certificate-pin recovery failure reporting.
+9. Locate the upstream Desktop storage/compression factory implementations and prove their Electron
+   factory wiring can be transformed without Electron.
+10. Add a bridge-owned factory adapter boundary that maps every `FactoriesForBackend` member to either
+    bridge-owned implementation or upstream Desktop delegation, including profile-scoped path checks.
+11. Add an executable bridge-owned virtual factory module that imports the upstream factory classes
+    without running the Electron worker bootstrap.
+12. Resolve the upstream runtime dependency context required to import those real factory classes.
+13. Annotate missing runtime dependencies with upstream manifest/catalog/workspace context and
+    build-sensitive native/WASM classification.
+14. Import transformed executable factory probes from the vendored upstream filesystem context so bare
+    dependencies can resolve from upstream `node_modules` once installed.
+15. Add a controlled upstream dependency setup preflight for lockfile/tooling/runtime readiness before
+    installing native/WASM packages.
+16. Keep any upstream modifications limited to small exports or build hooks.
 
 Success criteria:
 
@@ -236,6 +255,28 @@ Success criteria:
 - The check runs in a headless Node process.
 - Electron is not started.
 - Gate G2 passes.
+- G3 preflight can transform the Desktop backend worker entrypoint headlessly before full backend
+  services/factories are implemented.
+- G3 preflight can also transform the Desktop Electron factory wiring entrypoint headlessly, including
+  nested `import.meta.env` values such as `LOG_PATH.BACKEND_WORKER`.
+- G3 preflight can produce a profile-scoped factory adapter plan for a specific Matrix-owned login
+  without allowing factory paths to escape that login's profile directories.
+- G3 preflight can transform an executable bridge-owned factory module against the real vendored
+  Desktop source, with no unresolved `~/...` aliases or remaining `import.meta.env` keys.
+- G3 preflight reports missing upstream runtime dependencies separately from alias/build-wiring
+  failures, so dependency installation/linking can be evaluated safely before native modules are
+  introduced.
+- G3 preflight classifies missing factory runtime dependencies by upstream package declaration,
+  catalog version, workspace package path, JavaScript/native/WASM runtime kind, and whether the
+  package is build-sensitive.
+- G3 executable factory probing imports transformed output from a temporary file under the upstream
+  root, so successful imports use the upstream Desktop dependency resolution context rather than
+  requiring duplicate bridge package dependencies.
+- G3 preflight reports whether the vendored Desktop dependency context is ready for install: upstream
+  `pnpm-lock.yaml`, `.npmrc`, `.nvmrc`, Node.js engine match, pnpm runner availability, Rust/Cargo
+  availability, WASM output presence, and the exact controlled install command.
+- G3 preflight reports the remaining upstream service/factory contracts before a full load attempt.
+- G3 preflight distinguishes covered, pending, and unsafe-to-no-op contract members.
 
 ## Phase 5: User Session Manager
 
@@ -401,18 +442,64 @@ Implement these only after the multi-user text MVP is stable:
 
 ## Immediate Next Task for an LLM Agent
 
-Implement a feasibility spike:
+Read `docs/G3-LINUX-HANDOFF.md` first. It is the detailed handoff for continuing from a fresh Copilot
+instance on Linux.
+
+The first feasibility spike now has a headless bridge target, config loading, a minimal multi-user
+metadata schema, deterministic `user_logins` profile resolution, a working
+`ThreemaDesktopAdapter.hasIdentity(profileDir)` profile-state check, and an explicit
+`loadExistingIdentity()` adapter boundary.
+
+Current G3 finding:
+
+- `Backend.createFromKeyStorage` exists in
+  `vendor/threema-desktop/apps/desktop/src/common/dom/backend/index.ts`.
+- It is exposed through
+  `vendor/threema-desktop/apps/desktop/src/worker/backend/backend-worker.ts`.
+- The existing path requires Desktop worker/proxy services, `FactoriesForBackend`, `BackendInit`
+  frontend endpoints, and Vite `import.meta.env` constants.
+- There is no standalone headless `loadExistingIdentity` API in the Desktop CLI today.
+- `apps/bridge/src/threema/HeadlessThreemaBackendHost.ts` tracks this as a testable preflight rather
+  than a prose-only blocker.
+- `apps/bridge/src/threema/DesktopBackendBuildWiring.ts` now models the alias and `import.meta.env`
+  data required by such a build path.
+- `apps/bridge/src/threema/DesktopBackendRuntimeLoader.ts` applies that wiring to the backend worker
+  and Electron factory wiring entrypoints.
+- `apps/bridge/src/threema/HeadlessBackendFactoryAdapter.ts` now defines the profile-scoped factory
+  adapter boundary for all `FactoriesForBackend` members.
+- `apps/bridge/src/threema/HeadlessBackendFactoryRuntimeLoader.ts` now turns that boundary into a
+  virtual executable module that can import the upstream factory classes without starting Electron.
+- The real vendored factory module is transform-ready with no unresolved aliases or `import.meta.env`
+  keys. It is still import-blocked by explicit upstream runtime dependencies including native and WASM
+  pieces such as `better-sqlcipher`, `argon2`, and `@threema/libthreema-wasm`.
+- The factory runtime diagnostics now include upstream dependency context for each external import,
+  including catalog versions, workspace package paths, native/WASM classification, and build-sensitive
+  package notes.
+- The executable factory probe now imports from a temporary file below `vendor/threema-desktop`, which
+  means later dependency installation can happen in the upstream Desktop context without changing the
+  bridge package manifest.
+- The sparse upstream checkout now includes `.npmrc`, `.nvmrc`, and `pnpm-lock.yaml`. The real
+  dependency setup preflight currently blocks install in this host environment because Node.js is
+  `26.2.0` while upstream requires `22.17.0`, and Rust/Cargo are not available while the WASM build
+  output is missing.
+- The bridge devcontainer is now project-owned and Linux-based, with Node.js `22.17.0`, Rust/Cargo,
+  `wasm-bindgen`, and Binaryen for the upstream native/WASM dependency path. Native Windows remains
+  suitable for editing and quick bridge tests, but not for proving G3 dependency loading.
+- `dev/scripts/install-threema-upstream-deps.mjs` provides the controlled upstream install command and
+  refuses to run unless the expected Node/toolchain/lockfile prerequisites are present.
+
+Continue the feasibility spike:
 
 ```text
-Create apps/bridge as a headless Node.js app target.
-Add config loading and logging.
-Add a minimal multi-user storage model with user_logins.
-Implement a first ThreemaBridgeClient.hasIdentity(profileDir) using existing Threema Desktop logic.
-Expose a CLI command or dev startup mode that checks hasIdentity for a configured Matrix user.
+Use the bridge devcontainer or an equivalent Linux VM to run the controlled upstream dependency
+install. Then re-run the executable factory module preflight until the real factory module imports
+successfully.
+Then wire HeadlessThreemaBackendHost.loadExistingIdentity() to Backend.createFromKeyStorage.
+Keep any upstream changes limited to small exports or build hooks.
 Do not start Electron.
 Do not implement Matrix message bridging yet.
 Do not copy Threema protocol logic.
 ```
 
-This spike validates the most important technical assumption before broader implementation begins.
-
+This continues validation of the most important technical assumption before broader implementation
+begins.

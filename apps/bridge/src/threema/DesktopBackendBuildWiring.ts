@@ -1,0 +1,137 @@
+import path from "node:path";
+
+export interface DesktopAliasMapping {
+  readonly find: string;
+  readonly replacement: string;
+}
+
+export interface DesktopBackendBuildWiring {
+  readonly aliases: readonly DesktopAliasMapping[];
+  readonly importMetaEnv: Readonly<Record<string, unknown>>;
+  readonly define: Readonly<Record<string, string>>;
+}
+
+export interface DesktopBackendBuildWiringOptions {
+  readonly variant?: "consumer" | "work" | "custom";
+  readonly environment?: "sandbox" | "live" | "onprem";
+  readonly mode?: "development" | "production" | "testing";
+}
+
+export function createDesktopBackendBuildWiring(
+  upstreamRoot: string,
+  options: DesktopBackendBuildWiringOptions = {}
+): DesktopBackendBuildWiring {
+  const desktopSrc = path.join(upstreamRoot, "apps", "desktop", "src");
+  const variant = options.variant ?? "consumer";
+  const environment = options.environment ?? "sandbox";
+  const mode = options.mode ?? "development";
+  const buildFlavor = `${variant}-${environment}`;
+
+  const importMetaEnv: Record<string, unknown> = {
+    APP_NAME: "Threema Desktop Bridge",
+    ARGON2_MIN_MEMORY_BYTES: 128 * 1024 * 1024,
+    BUILD_ENVIRONMENT: environment,
+    BUILD_FLAVOR: buildFlavor,
+    BUILD_HASH: "HEADLESSBRIDGE",
+    BUILD_MODE: mode,
+    BUILD_PLATFORM: process.platform,
+    BUILD_TARGET: "browser",
+    BUILD_VARIANT: variant,
+    BUILD_VERSION: "0.0.0-bridge",
+    BUILD_VERSION_CODE: 0,
+    DATABASE_PATH: ["data", "threema.sqlite"],
+    DEBUG: mode !== "production",
+    DEBUG_PACKET_CAPTURE_HISTORY_LENGTH: 100,
+    DEPRECATED_KEY_STORAGE_PATH: ["data", "keystorage.pb3"],
+    ELECTRON_SETTINGS_PATH: ["data", "electron-settings.json"],
+    FILE_STORAGE_PATH: ["data", "files"],
+    GIT_REVISION: "",
+    KEY_STORAGE_PATH: ["data", "keystorage.bin"],
+    LOG_PATH: {
+      BACKEND_WORKER: ["data", "debug-bw.log"],
+      MAIN_AND_APP: ["data", "debug-app.log"],
+      WEBRTC_STATS: ["data", "debug-webrtc.log"]
+    },
+    MAX_FILE_MESSAGE_BYTES: 100 * 1024 * 1024,
+    MAX_FILE_MESSAGE_CAPTION_BYTES: 6000,
+    MAX_TEXT_MESSAGE_BYTES: 6000,
+    MEDIATOR_FRAME_MAX_BYTE_LENGTH: 65536,
+    MEDIATOR_FRAME_MIN_BYTE_LENGTH: 4,
+    MEDIATOR_RECONNECTION_DELAY_S: 5,
+    MOBILE_APP_NAME: "Threema",
+    ONPREM_CONFIG_TRUSTED_PUBLIC_KEYS: [],
+    SAFE_STORAGE_PASSWORD_PATH: ["data", "keystorage.password.bin"],
+    SHORT_APP_NAME: "Threema",
+    TLS_CERTIFICATE_PINS: [],
+    UPDATE_SERVER_URL: "https://releases.threema.ch/",
+    URLS: {},
+    VERBOSE_LOGGING: {
+      CALLS: false,
+      DB: false,
+      WEBRTC: false
+    },
+    BLOB_SERVER_URL: "https://blob-{deviceGroupIdPrefix4}.sandbox.threema.ch/",
+    CHAT_SERVER_KEY: Array.from({ length: 32 }, () => 0),
+    DIRECTORY_SERVER_URL: "https://directory.sandbox.threema.ch/",
+    MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.sandbox.threema.ch/",
+    RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.sandbox.threema.ch/",
+    SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.sandbox.threema.ch/",
+    WORK_SERVER_URL: "https://work.sandbox.threema.ch/"
+  };
+
+  return {
+    aliases: [
+      { find: "~/electron", replacement: path.join(desktopSrc, "electron") },
+      { find: "~/common", replacement: path.join(desktopSrc, "common") },
+      { find: "~/app", replacement: path.join(desktopSrc, "app") },
+      { find: "~/test", replacement: path.join(desktopSrc, "test") },
+      { find: "~/worker", replacement: path.join(desktopSrc, "worker") },
+      { find: "~/translations", replacement: path.join(desktopSrc, "translations") }
+    ],
+    importMetaEnv,
+    define: createImportMetaEnvDefines(importMetaEnv)
+  };
+}
+
+export function extractImportMetaEnvKeys(source: string): readonly string[] {
+  const keys = new Set<string>();
+  const pattern = /import\.meta\.env\.([A-Z0-9_]+)/g;
+  let match: RegExpExecArray | null;
+  const sourceWithoutComments = stripJavaScriptComments(source);
+
+  while ((match = pattern.exec(sourceWithoutComments)) !== null) {
+    const key = match[1];
+    if (key !== undefined) {
+      keys.add(key);
+    }
+  }
+
+  return Array.from(keys).sort();
+}
+
+function createImportMetaEnvDefines(importMetaEnv: Readonly<Record<string, unknown>>): Readonly<Record<string, string>> {
+  return Object.fromEntries(
+    Object.entries(importMetaEnv).flatMap(([key, value]) => createDefineEntries(`import.meta.env.${key}`, value))
+  );
+}
+
+function createDefineEntries(pathPrefix: string, value: unknown): readonly [string, string][] {
+  const entries: [string, string][] = [[pathPrefix, JSON.stringify(value)]];
+  if (!isPlainRecord(value)) {
+    return entries;
+  }
+
+  for (const [key, nestedValue] of Object.entries(value)) {
+    entries.push(...createDefineEntries(`${pathPrefix}.${key}`, nestedValue));
+  }
+
+  return entries;
+}
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stripJavaScriptComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}

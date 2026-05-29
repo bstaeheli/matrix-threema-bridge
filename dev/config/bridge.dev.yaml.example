@@ -53,4 +53,4 @@ profiles_dir: /home/node/.local/share/ThreemaDesktopBridge
 
 logging:
   level: debug
-  format: text
+  format: json

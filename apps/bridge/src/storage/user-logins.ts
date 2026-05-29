@@ -1,0 +1,29 @@
+import { createHash } from "node:crypto";
+
+export type UserLoginStatus = "created" | "pairing" | "paired" | "disabled" | "error";
+
+export interface UserLogin {
+  readonly loginId: string;
+  readonly ownerMatrixUserId: string;
+  readonly status: UserLoginStatus;
+  readonly profileDir: string;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface CreateUserLoginInput {
+  readonly ownerMatrixUserId: string;
+  readonly loginId?: string;
+}
+
+export interface UserLoginStore {
+  getUserLogin(loginId: string): Promise<UserLogin | undefined>;
+  getDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin | undefined>;
+  listUserLogins(ownerMatrixUserId?: string): Promise<readonly UserLogin[]>;
+  createUserLogin(input: CreateUserLoginInput): Promise<UserLogin>;
+  updateUserLoginStatus(loginId: string, status: UserLoginStatus): Promise<UserLogin>;
+}
+
+export function createLoginId(ownerMatrixUserId: string): string {
+  return createHash("sha256").update(ownerMatrixUserId).digest("base64url").slice(0, 22);
+}

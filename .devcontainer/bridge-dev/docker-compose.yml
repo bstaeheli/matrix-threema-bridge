@@ -1,5 +1,6 @@
 # Dev environment for the Matrix-Threema bridge.
-# Extends the upstream Threema Desktop devcontainer Dockerfile with Synapse and PostgreSQL.
+# Provides a Linux development environment with the upstream Threema Desktop toolchain,
+# plus Synapse and PostgreSQL sibling services.
 #
 # Usage: open the repo in VS Code and select "Matrix-Threema Bridge Dev" when prompted.
 # Run dev/scripts/setup-dev.sh from the host before first use.
@@ -7,14 +8,11 @@
 name: matrix-threema-bridge-dev
 
 services:
-  # Development container — built from the upstream Threema Desktop devcontainer Dockerfile.
-  # Upstream .devcontainer/ is NOT modified; this compose file references it by path.
+  # Development container for the bridge. Upstream vendor .devcontainer/ is NOT modified.
   bridge-dev:
     build:
       context: ../..
-      dockerfile: .devcontainer/Dockerfile
-      args:
-        DEBIAN_VERSION: "13"
+      dockerfile: .devcontainer/bridge-dev/Dockerfile
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID]
     shm_size: "2g"

@@ -1,0 +1,632 @@
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { builtinModules, createRequire } from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { build, type Plugin } from "esbuild";
+import { parse as parseYaml } from "yaml";
+import {
+  createDesktopBackendBuildWiring,
+  extractImportMetaEnvKeys,
+  type DesktopAliasMapping,
+  type DesktopBackendBuildWiring
+} from "./DesktopBackendBuildWiring.js";
+
+export interface HeadlessBackendFactoryRuntimeLoaderOptions {
+  readonly upstreamRoot: string;
+  readonly buildWiring?: DesktopBackendBuildWiring;
+  readonly shouldImportModule?: boolean;
+}
+
+export interface HeadlessBackendFactoryRuntimeLoaderReport {
+  readonly virtualEntrypoint: string;
+  readonly canTransformFactoryModule: boolean;
+  readonly canImportFactoryModule: boolean;
+  readonly aliasImportSpecifiers: readonly string[];
+  readonly resolvedAliasSpecifiers: readonly string[];
+  readonly unresolvedAliasSpecifiers: readonly string[];
+  readonly externalDependencySpecifiers: readonly string[];
+  readonly externalDependencyStatuses: readonly HeadlessBackendExternalDependencyStatus[];
+  readonly missingExternalDependencySpecifiers: readonly string[];
+  readonly remainingImportMetaEnvKeys: readonly string[];
+  readonly exportedFactorySymbols: readonly string[];
+  readonly diagnostics: readonly string[];
+}
+
+export type HeadlessBackendExternalDependencyRuntimeKind = "javascript" | "node-native" | "wasm";
+
+export interface HeadlessBackendExternalDependencyStatus {
+  readonly specifier: string;
+  readonly packageName: string;
+  readonly resolved: boolean;
+  readonly resolvedFrom: readonly ("bridge" | "upstream")[];
+  readonly upstreamDependencySection?: string;
+  readonly upstreamDependencyRange?: string;
+  readonly upstreamCatalogVersion?: string;
+  readonly upstreamWorkspacePackagePath?: string;
+  readonly runtimeKind: HeadlessBackendExternalDependencyRuntimeKind;
+  readonly buildSensitive: boolean;
+  readonly notes: readonly string[];
+}
+
+const virtualFactoryEntrypoint = "bridge:headless-threema-desktop-factories";
+const factoryExportName = "createHeadlessDesktopFactories";
+const nodeBuiltinSpecifiers = new Set([
+  ...builtinModules,
+  ...builtinModules.map((moduleName) => `node:${moduleName}`)
+]);
+
+export class HeadlessBackendFactoryRuntimeLoader {
+  readonly #upstreamRoot: string;
+  readonly #buildWiring: DesktopBackendBuildWiring;
+  readonly #shouldImportModule: boolean;
+
+  public constructor(options: HeadlessBackendFactoryRuntimeLoaderOptions) {
+    this.#upstreamRoot = options.upstreamRoot;
+    this.#buildWiring = options.buildWiring ?? createDesktopBackendBuildWiring(options.upstreamRoot);
+    this.#shouldImportModule = options.shouldImportModule ?? true;
+  }
+
+  public async probe(): Promise<HeadlessBackendFactoryRuntimeLoaderReport> {
+    const resolvedAliasSpecifiers = new Set<string>();
+    const unresolvedAliasSpecifiers = new Set<string>();
+    const externalDependencySpecifiers = new Set<string>();
+    const virtualSource = createVirtualFactorySource();
+    const aliasImportSpecifiers = extractAliasImportSpecifiers(virtualSource);
+
+    try {
+      const result = await build({
+        absWorkingDir: this.#upstreamRoot,
+        bundle: true,
+        define: this.#buildWiring.define,
+        entryPoints: [virtualFactoryEntrypoint],
+        format: "esm",
+        logLevel: "silent",
+        platform: "node",
+        plugins: [
+          createVirtualFactoryModulePlugin(virtualSource),
+          createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
+          createExternalDependencyRecorderPlugin(externalDependencySpecifiers)
+        ],
+        sourcemap: false,
+        treeShaking: false,
+        write: false
+      });
+
+      const outputText = result.outputFiles.map((outputFile) => outputFile.text).join("\n");
+      const remainingImportMetaEnvKeys = extractImportMetaEnvKeys(outputText);
+      const externalDependencies = Array.from(externalDependencySpecifiers).sort();
+      const externalDependencyStatuses = await inspectExternalDependencyStatuses(externalDependencies, this.#upstreamRoot);
+      const missingExternalDependencies = externalDependencyStatuses
+        .filter((dependency) => !dependency.resolved)
+        .map((dependency) => dependency.specifier);
+      const transformDiagnostics = [
+        ...Array.from(unresolvedAliasSpecifiers)
+          .sort()
+          .map((specifier) => `Unresolved Desktop alias import: ${specifier}`),
+        ...remainingImportMetaEnvKeys.map((key) => `Unresolved import.meta.env key after bundling: ${key}`)
+      ];
+      const canTransformFactoryModule = transformDiagnostics.length === 0;
+      const importResult =
+        this.#shouldImportModule && canTransformFactoryModule && missingExternalDependencies.length === 0
+          ? await tryImportFactoryModule(outputText, this.#upstreamRoot)
+          : { canImport: false, exportedSymbols: [], diagnostics: [] };
+
+      return {
+        virtualEntrypoint: virtualFactoryEntrypoint,
+        canTransformFactoryModule,
+        canImportFactoryModule: importResult.canImport,
+        aliasImportSpecifiers,
+        resolvedAliasSpecifiers: Array.from(resolvedAliasSpecifiers).sort(),
+        unresolvedAliasSpecifiers: Array.from(unresolvedAliasSpecifiers).sort(),
+        externalDependencySpecifiers: externalDependencies,
+        externalDependencyStatuses,
+        missingExternalDependencySpecifiers: missingExternalDependencies,
+        remainingImportMetaEnvKeys,
+        exportedFactorySymbols: importResult.exportedSymbols,
+        diagnostics: [
+          ...transformDiagnostics,
+          ...missingExternalDependencies.map((specifier) => `Missing runtime dependency: ${specifier}`),
+          ...importResult.diagnostics
+        ]
+      };
+    } catch (error) {
+      return {
+        virtualEntrypoint: virtualFactoryEntrypoint,
+        canTransformFactoryModule: false,
+        canImportFactoryModule: false,
+        aliasImportSpecifiers,
+        resolvedAliasSpecifiers: Array.from(resolvedAliasSpecifiers).sort(),
+        unresolvedAliasSpecifiers: Array.from(unresolvedAliasSpecifiers).sort(),
+        externalDependencySpecifiers: Array.from(externalDependencySpecifiers).sort(),
+        externalDependencyStatuses: [],
+        missingExternalDependencySpecifiers: [],
+        remainingImportMetaEnvKeys: [],
+        exportedFactorySymbols: [],
+        diagnostics: [error instanceof Error ? error.message : String(error)]
+      };
+    }
+  }
+}
+
+function createVirtualFactorySource(): string {
+  return `
+    import * as fs from "node:fs";
+    import * as path from "node:path";
+    import { STATIC_CONFIG } from "~/common/config";
+    import { ZlibCompressor } from "~/common/node/compressor";
+    import { SqliteDatabaseBackend } from "~/common/node/db/sqlite";
+    import { FileSystemFileStorage } from "~/common/node/file-storage/system-file-storage";
+    import { TempFileSystemFileStorage } from "~/common/node/file-storage/temp-system-file-storage";
+    import { directoryModeInternalObjectIfPosix } from "~/common/node/fs";
+    import { FileSystemKeyStorage } from "~/common/node/key-storage";
+    import { getIsAnyKeyStorageFilePresent, getKeyStoragePath } from "~/common/node/key-storage/helpers";
+    import { assert } from "~/common/utils/assert";
+
+    function resolveProfilePath(appPath, oldProfilePath, loadFromOldProfile, factoryName) {
+      const profilePath = loadFromOldProfile === true ? oldProfilePath : appPath;
+      assert(profilePath !== undefined, \`Cannot create \${factoryName} from an undefined profile path\`);
+      return profilePath;
+    }
+
+    export function ${factoryExportName}(options) {
+      const { appPath, oldProfilePath, hasIdentity, loggerFactory } = options;
+      return {
+        hasIdentity: hasIdentity ?? (() => getIsAnyKeyStorageFilePresent(appPath)),
+        logging: loggerFactory,
+        keyStorage: (services, log, loadFromOldProfile) => {
+          const profilePath = resolveProfilePath(appPath, oldProfilePath, loadFromOldProfile, "key storage");
+          const keyStoragePath = getKeyStoragePath(profilePath);
+          fs.mkdirSync(path.dirname(keyStoragePath), {
+            recursive: true,
+            ...directoryModeInternalObjectIfPosix(),
+          });
+          return new FileSystemKeyStorage(services, log, profilePath);
+        },
+        fileStorage: (services, log, loadFromOldProfile) => {
+          const profilePath = resolveProfilePath(appPath, oldProfilePath, loadFromOldProfile, "file storage");
+          const fileStoragePath = path.join(profilePath, ...STATIC_CONFIG.FILE_STORAGE_PATH);
+          fs.mkdirSync(fileStoragePath, {
+            recursive: true,
+            ...directoryModeInternalObjectIfPosix(),
+          });
+          return new FileSystemFileStorage(services, log, fileStoragePath);
+        },
+        tempFileStorage: (log) => {
+          const tempFileStoragePath = path.join(appPath, "temp");
+          fs.mkdirSync(tempFileStoragePath, {
+            recursive: true,
+            ...directoryModeInternalObjectIfPosix(),
+          });
+          return new TempFileSystemFileStorage(log, tempFileStoragePath);
+        },
+        compressor: () => new ZlibCompressor(),
+        db: (services, log, migrationSupplementaryInformation, key, shouldExist, loadFromOldProfile) => {
+          const { config } = services;
+          let databasePath;
+          if (config.DATABASE_PATH === ":memory:") {
+            log.info("Using in-memory database");
+            databasePath = ":memory:";
+          } else {
+            const profilePath = resolveProfilePath(appPath, oldProfilePath, loadFromOldProfile, "database");
+            databasePath = path.join(profilePath, ...config.DATABASE_PATH);
+            if (!shouldExist) {
+              fs.rmSync(databasePath, { force: true });
+            }
+          }
+          const backend = SqliteDatabaseBackend.create(log, migrationSupplementaryInformation, databasePath, key);
+          backend.runMigrations();
+          backend.checkIntegrity();
+          return backend;
+        },
+      };
+    }
+  `;
+}
+
+function createVirtualFactoryModulePlugin(source: string): Plugin {
+  return {
+    name: "headless-factory-virtual-module",
+    setup(buildContext) {
+      buildContext.onResolve({ filter: new RegExp(`^${escapeRegExp(virtualFactoryEntrypoint)}$`) }, () => ({
+        path: virtualFactoryEntrypoint,
+        namespace: "headless-factory"
+      }));
+      buildContext.onLoad({ filter: /.*/, namespace: "headless-factory" }, () => ({
+        contents: source,
+        loader: "ts",
+        resolveDir: process.cwd()
+      }));
+    }
+  };
+}
+
+function createAliasBundlingPlugin(
+  aliases: readonly DesktopAliasMapping[],
+  resolvedAliasSpecifiers: Set<string>,
+  unresolvedAliasSpecifiers: Set<string>
+): Plugin {
+  return {
+    name: "desktop-backend-alias-bundler",
+    setup(buildContext) {
+      buildContext.onResolve({ filter: /^~\// }, async (args) => {
+        const resolvedPath = await resolveDesktopAliasImport(args.path, aliases);
+        if (resolvedPath === undefined) {
+          unresolvedAliasSpecifiers.add(args.path);
+          return { path: args.path, external: true };
+        }
+
+        resolvedAliasSpecifiers.add(args.path);
+        return { path: resolvedPath };
+      });
+    }
+  };
+}
+
+function createExternalDependencyRecorderPlugin(externalDependencySpecifiers: Set<string>): Plugin {
+  return {
+    name: "headless-factory-external-dependencies",
+    setup(buildContext) {
+      buildContext.onResolve({ filter: /.*/ }, (args) => {
+        if (args.path.startsWith(".") || path.isAbsolute(args.path) || args.path.startsWith("~/")) {
+          return undefined;
+        }
+
+        if (nodeBuiltinSpecifiers.has(args.path)) {
+          return { path: args.path, external: true };
+        }
+
+        externalDependencySpecifiers.add(args.path);
+        return { path: args.path, external: true };
+      });
+    }
+  };
+}
+
+export function extractAliasImportSpecifiers(source: string): readonly string[] {
+  const specifiers = new Set<string>();
+  const pattern = /(?:from\s+|import\s*\(\s*)["'](~\/[^"']+)["']/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(source)) !== null) {
+    const specifier = match[1];
+    if (specifier !== undefined) {
+      specifiers.add(specifier);
+    }
+  }
+
+  return Array.from(specifiers).sort();
+}
+
+async function resolveDesktopAliasImport(
+  specifier: string,
+  aliases: readonly DesktopAliasMapping[]
+): Promise<string | undefined> {
+  const alias = aliases.find((mapping) => specifier === mapping.find || specifier.startsWith(`${mapping.find}/`));
+  if (alias === undefined) {
+    return undefined;
+  }
+
+  const suffix = specifier.slice(alias.find.length).replace(/^\//, "");
+  const basePath = suffix.length === 0 ? alias.replacement : path.join(alias.replacement, suffix);
+  const extensionAliasCandidates = createExtensionAliasCandidates(basePath);
+  const candidates = [
+    basePath,
+    ...extensionAliasCandidates,
+    `${basePath}.ts`,
+    `${basePath}.tsx`,
+    `${basePath}.js`,
+    `${basePath}.mjs`,
+    path.join(basePath, "index.ts"),
+    path.join(basePath, "index.tsx"),
+    path.join(basePath, "index.js"),
+    path.join(basePath, "index.mjs")
+  ];
+
+  for (const candidate of candidates) {
+    if (await fileExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+function createExtensionAliasCandidates(basePath: string): readonly string[] {
+  const extension = path.extname(basePath);
+  if (extension !== ".js" && extension !== ".mjs") {
+    return [];
+  }
+
+  return [`${basePath.slice(0, -extension.length)}.ts`, `${basePath.slice(0, -extension.length)}.tsx`];
+}
+
+interface UpstreamDependencyContext {
+  readonly desktopDependencies: ReadonlyMap<string, UpstreamDependencyDeclaration>;
+  readonly catalogVersions: ReadonlyMap<string, string>;
+  readonly workspacePackages: ReadonlyMap<string, string>;
+  readonly onlyBuiltDependencies: ReadonlySet<string>;
+  readonly electronExternalDependencies: ReadonlySet<string>;
+}
+
+interface UpstreamDependencyDeclaration {
+  readonly section: string;
+  readonly range: string;
+}
+
+async function inspectExternalDependencyStatuses(
+  specifiers: readonly string[],
+  upstreamRoot: string
+): Promise<readonly HeadlessBackendExternalDependencyStatus[]> {
+  const requireFromBridge = createRequire(import.meta.url);
+  const requireFromUpstream = createRequire(pathToFileURL(path.join(upstreamRoot, "package.json")));
+  const upstreamContext = await loadUpstreamDependencyContext(upstreamRoot);
+
+  return specifiers.map((specifier) => {
+    const packageName = parsePackageName(specifier);
+    const resolvedFrom: ("bridge" | "upstream")[] = [];
+    try {
+      requireFromBridge.resolve(specifier);
+      resolvedFrom.push("bridge");
+    } catch (bridgeError) {
+      if (!isModuleNotFoundError(bridgeError)) {
+        throw bridgeError;
+      }
+    }
+
+    try {
+      requireFromUpstream.resolve(specifier);
+      resolvedFrom.push("upstream");
+    } catch (upstreamError) {
+      if (!isModuleNotFoundError(upstreamError)) {
+        throw upstreamError;
+      }
+    }
+
+    const upstreamDependency = upstreamContext.desktopDependencies.get(packageName);
+    const upstreamCatalogVersion =
+      upstreamDependency?.range === "catalog:" ? upstreamContext.catalogVersions.get(packageName) : undefined;
+    const upstreamWorkspacePackagePath = upstreamContext.workspacePackages.get(packageName);
+    const runtimeKind = classifyDependencyRuntimeKind(packageName);
+    const buildSensitive =
+      runtimeKind !== "javascript" ||
+      upstreamContext.onlyBuiltDependencies.has(packageName) ||
+      upstreamContext.electronExternalDependencies.has(packageName);
+    const notes = createDependencyNotes({
+      buildSensitive,
+      packageName,
+      resolved: resolvedFrom.length > 0,
+      runtimeKind,
+      upstreamCatalogVersion,
+      upstreamDependency,
+      upstreamWorkspacePackagePath
+    });
+
+    return {
+      specifier,
+      packageName,
+      resolved: resolvedFrom.length > 0,
+      resolvedFrom,
+      upstreamDependencySection: upstreamDependency?.section,
+      upstreamDependencyRange: upstreamDependency?.range,
+      upstreamCatalogVersion,
+      upstreamWorkspacePackagePath,
+      runtimeKind,
+      buildSensitive,
+      notes
+    };
+  });
+}
+
+async function loadUpstreamDependencyContext(upstreamRoot: string): Promise<UpstreamDependencyContext> {
+  const workspaceConfig = await readOptionalYamlRecord(path.join(upstreamRoot, "pnpm-workspace.yaml"));
+  const desktopPackageJson = await readOptionalJsonRecord(
+    path.join(upstreamRoot, "apps", "desktop", "package.json")
+  );
+
+  return {
+    desktopDependencies: readDependencyDeclarations(desktopPackageJson),
+    catalogVersions: readStringMap(asRecord(workspaceConfig.catalog)),
+    workspacePackages: await readWorkspacePackages(upstreamRoot),
+    onlyBuiltDependencies: new Set(readStringArray(workspaceConfig.onlyBuiltDependencies)),
+    electronExternalDependencies: new Set(
+      readStringArray(asRecord(desktopPackageJson.electron).external)
+    )
+  };
+}
+
+function readDependencyDeclarations(packageJson: Record<string, unknown>): ReadonlyMap<string, UpstreamDependencyDeclaration> {
+  const declarations = new Map<string, UpstreamDependencyDeclaration>();
+  const sections = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] as const;
+
+  for (const section of sections) {
+    const dependencyMap = readStringMap(asRecord(packageJson[section]));
+    for (const [packageName, range] of dependencyMap) {
+      if (!declarations.has(packageName)) {
+        declarations.set(packageName, { section, range });
+      }
+    }
+  }
+
+  return declarations;
+}
+
+async function readWorkspacePackages(upstreamRoot: string): Promise<ReadonlyMap<string, string>> {
+  const packagesRoot = path.join(upstreamRoot, "packages");
+  const packageMap = new Map<string, string>();
+
+  let entries;
+  try {
+    entries = await readdir(packagesRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return packageMap;
+    }
+    throw error;
+  }
+
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isDirectory())
+      .map(async (entry) => {
+        const packagePath = path.join(packagesRoot, entry.name);
+        const packageJson = await readOptionalJsonRecord(path.join(packagePath, "package.json"));
+        const packageName = typeof packageJson.name === "string" ? packageJson.name : undefined;
+        if (packageName !== undefined) {
+          packageMap.set(packageName, packagePath);
+        }
+      })
+  );
+
+  return packageMap;
+}
+
+function createDependencyNotes(options: {
+  readonly buildSensitive: boolean;
+  readonly packageName: string;
+  readonly resolved: boolean;
+  readonly runtimeKind: HeadlessBackendExternalDependencyRuntimeKind;
+  readonly upstreamCatalogVersion?: string;
+  readonly upstreamDependency?: UpstreamDependencyDeclaration;
+  readonly upstreamWorkspacePackagePath?: string;
+}): readonly string[] {
+  const notes: string[] = [];
+
+  if (!options.resolved) {
+    notes.push("Not resolvable from the bridge or vendored upstream node_modules.");
+  }
+  if (options.upstreamDependency === undefined) {
+    notes.push("Not declared in the upstream Desktop package manifest.");
+  } else if (options.upstreamDependency.range === "catalog:") {
+    notes.push(
+      options.upstreamCatalogVersion === undefined
+        ? "Declared through the upstream pnpm catalog, but the catalog version was not found."
+        : `Declared through the upstream pnpm catalog as ${options.upstreamCatalogVersion}.`
+    );
+  }
+  if (options.upstreamWorkspacePackagePath !== undefined) {
+    notes.push(`Workspace package at ${options.upstreamWorkspacePackagePath}.`);
+  }
+  if (options.runtimeKind === "node-native") {
+    notes.push("Requires a Node native build artifact in Threema Desktop packaging.");
+  } else if (options.runtimeKind === "wasm") {
+    notes.push("Requires the upstream WASM package build output.");
+  }
+  if (options.buildSensitive) {
+    notes.push("Treat as build-sensitive; do not add blindly to the bridge package.");
+  }
+
+  return notes;
+}
+
+function classifyDependencyRuntimeKind(packageName: string): HeadlessBackendExternalDependencyRuntimeKind {
+  if (packageName === "argon2" || packageName === "better-sqlcipher") {
+    return "node-native";
+  }
+  if (packageName === "@threema/libthreema-wasm") {
+    return "wasm";
+  }
+  return "javascript";
+}
+
+function parsePackageName(specifier: string): string {
+  const segments = specifier.split("/");
+  if (specifier.startsWith("@")) {
+    return segments.slice(0, 2).join("/");
+  }
+  return segments[0] ?? specifier;
+}
+
+async function readOptionalJsonRecord(filePath: string): Promise<Record<string, unknown>> {
+  try {
+    return asRecord(JSON.parse(await readFile(filePath, "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {};
+    }
+    throw error;
+  }
+}
+
+async function readOptionalYamlRecord(filePath: string): Promise<Record<string, unknown>> {
+  try {
+    return asRecord(parseYaml(await readFile(filePath, "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {};
+    }
+    throw error;
+  }
+}
+
+function readStringMap(value: Record<string, unknown>): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  for (const [key, nestedValue] of Object.entries(value)) {
+    if (typeof nestedValue === "string") {
+      map.set(key, nestedValue);
+    }
+  }
+  return map;
+}
+
+function readStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+async function tryImportFactoryModule(
+  outputText: string,
+  upstreamRoot: string
+): Promise<{ readonly canImport: boolean; readonly exportedSymbols: readonly string[]; readonly diagnostics: readonly string[] }> {
+  let probeDir: string | undefined;
+  try {
+    probeDir = await mkdtemp(path.join(upstreamRoot, ".matrix-threema-bridge-factory-probe-"));
+    const probeFile = path.join(probeDir, "factory-module.mjs");
+    await writeFile(probeFile, outputText, "utf8");
+    const importedModule = (await import(pathToFileURL(probeFile).href)) as Record<string, unknown>;
+    const exportedSymbols = Object.keys(importedModule).sort();
+    return {
+      canImport: typeof importedModule[factoryExportName] === "function",
+      exportedSymbols,
+      diagnostics:
+        typeof importedModule[factoryExportName] === "function"
+          ? []
+          : [`Factory module did not export ${factoryExportName}.`]
+    };
+  } catch (error) {
+    return {
+      canImport: false,
+      exportedSymbols: [],
+      diagnostics: [error instanceof Error ? error.message : String(error)]
+    };
+  } finally {
+    if (probeDir !== undefined) {
+      await rm(probeDir, { recursive: true, force: true });
+    }
+  }
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+
+    throw error;
+  }
+}
+
+function isModuleNotFoundError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND" || (error as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND";
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

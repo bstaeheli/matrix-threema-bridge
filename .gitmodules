@@ -1,0 +1,4 @@
+[submodule "vendor/threema-desktop"]
+	path = vendor/threema-desktop
+	url = https://github.com/threema-ch/threema-desktop.git
+	branch = stable
