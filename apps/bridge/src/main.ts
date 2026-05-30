@@ -265,6 +265,16 @@ async function main(): Promise<void> {
       "AppService bridge HTTP listener started"
     );
 
+    // --- Health endpoint ---
+    bridgeInstance.addAppServicePath({
+      method: "GET",
+      path: "/health",
+      authenticate: false,
+      handler: (_req, res) => {
+        res.status(200).json({ ok: true });
+      }
+    });
+
     // --- Restore stored sessions ---
     const restoredSessions = await sessionManager.startStoredSessions();
     if (restoredSessions.length > 0) {
