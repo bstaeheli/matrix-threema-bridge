@@ -22,7 +22,9 @@ RUN apt-get update \
 
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
       | sh -s -- -y --profile minimal --default-toolchain stable --target wasm32-unknown-unknown \
-    && cargo install wasm-bindgen-cli --locked \
+    && cargo install wasm-bindgen-cli --version 0.2.114 --locked \
+    && npm install -g binaryen@129.0.0 \
+    && ln -sf /usr/local/lib/node_modules/binaryen/bin/wasm-opt /usr/local/bin/wasm-opt \
     && chmod -R a+w "${RUSTUP_HOME}" "${CARGO_HOME}"
 
 RUN corepack enable

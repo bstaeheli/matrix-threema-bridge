@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { PostgresBridgeDatabase } from "../src/storage/PostgresBridgeDatabase.js";
+import { SqlBridgeEventStore } from "../src/storage/SqlBridgeEventStore.js";
+import { SqlPortalStore } from "../src/storage/SqlPortalStore.js";
+import { SqlRemoteUserStore } from "../src/storage/SqlRemoteUserStore.js";
+import { SqlUserLoginStore } from "../src/storage/SqlUserLoginStore.js";
+import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
+import type { SqlExecutor } from "../src/storage/sql.js";
+import { DuplicateUserLoginError, UserLoginNotFoundError, createLoginId } from "../src/storage/user-logins.js";
+
+interface PersistentTestDatabase extends SqlExecutor {
+  migrate(): Promise<void>;
+  close(): void | Promise<void>;
+}
+
+test("persists bridge mapping stores across SQLite database reopen", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "matrix-threema-bridge-storage-"));
+  const databasePath = path.join(tempDir, "bridge.sqlite");
+  const profileRoot = path.join(tempDir, "profiles");
+
+  try {
+    await exercisePersistentMappingStores({
+      profileRoot,
+      openDatabase: () => SqliteBridgeDatabase.open(databasePath)
+    });
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "persists bridge mapping stores across PostgreSQL reconnect",
+  { skip: process.env.BRIDGE_DB_URI === undefined ? "BRIDGE_DB_URI is not configured" : false },
+  async () => {
+    const connectionString = process.env.BRIDGE_DB_URI;
+    assert.ok(connectionString);
+    const schema = `bridge_test_${randomUUID().replaceAll("-", "")}`;
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "matrix-threema-bridge-pg-storage-"));
+
+    try {
+      await exercisePersistentMappingStores({
+        profileRoot: path.join(tempDir, "profiles"),
+        openDatabase: () => PostgresBridgeDatabase.connect({ connectionString, schema })
+      });
+    } finally {
+      const cleanupDatabase = await PostgresBridgeDatabase.connect({ connectionString });
+      await cleanupDatabase.run(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await cleanupDatabase.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test("SQL user login store preserves explicit duplicate and missing-login errors", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  await database.migrate();
+  const store = new SqlUserLoginStore({ executor: database, profileRoot: "profiles" });
+  const loginId = createLoginId("@alice:localhost");
+
+  await store.createUserLogin({ ownerMatrixUserId: "@alice:localhost" });
+
+  await assert.rejects(
+    store.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId }),
+    DuplicateUserLoginError
+  );
+  await assert.rejects(store.updateUserLoginStatus("missing", "paired"), UserLoginNotFoundError);
+  database.close();
+});
+
+async function exercisePersistentMappingStores(options: {
+  readonly profileRoot: string;
+  readonly openDatabase: () => Promise<PersistentTestDatabase>;
+}): Promise<void> {
+  let currentTime = new Date("2026-05-30T10:00:00.000Z");
+  const firstDatabase = await options.openDatabase();
+  await firstDatabase.migrate();
+
+  const firstLogins = new SqlUserLoginStore({
+    executor: firstDatabase,
+    profileRoot: options.profileRoot,
+    now: () => currentTime
+  });
+  const firstRemoteUsers = new SqlRemoteUserStore({
+    executor: firstDatabase,
+    homeserverDomain: "localhost",
+    now: () => currentTime
+  });
+  const firstPortals = new SqlPortalStore({ executor: firstDatabase, now: () => currentTime });
+  const firstEvents = new SqlBridgeEventStore({ executor: firstDatabase, now: () => currentTime });
+
+  const alice = await firstLogins.createUserLogin({ ownerMatrixUserId: "@alice:localhost" });
+  currentTime = new Date("2026-05-30T10:01:00.000Z");
+  const pairedAlice = await firstLogins.updateUserLoginStatus(alice.loginId, "paired");
+  const remoteUser = await firstRemoteUsers.upsertRemoteUser({
+    ownerMatrixUserId: pairedAlice.ownerMatrixUserId,
+    loginId: pairedAlice.loginId,
+    threemaIdentity: "ECHOECHO",
+    displayName: "Echo Test"
+  });
+  const portal = await firstPortals.createPortal({
+    ownerMatrixUserId: pairedAlice.ownerMatrixUserId,
+    loginId: pairedAlice.loginId,
+    threemaConversationId: "contact:ECHOECHO",
+    matrixRoomId: "!echo:localhost",
+    conversationType: "direct"
+  });
+  await firstEvents.recordEvent({
+    ownerMatrixUserId: pairedAlice.ownerMatrixUserId,
+    loginId: pairedAlice.loginId,
+    direction: "threema-to-matrix",
+    threemaMessageId: "threema-1",
+    matrixEventId: "$matrix-1"
+  });
+  await firstDatabase.close();
+
+  const secondDatabase = await options.openDatabase();
+  await secondDatabase.migrate();
+  const secondLogins = new SqlUserLoginStore({ executor: secondDatabase, profileRoot: options.profileRoot });
+  const secondRemoteUsers = new SqlRemoteUserStore({ executor: secondDatabase, homeserverDomain: "localhost" });
+  const secondPortals = new SqlPortalStore({ executor: secondDatabase });
+  const secondEvents = new SqlBridgeEventStore({ executor: secondDatabase });
+
+  assert.equal((await secondLogins.getDefaultLogin("@alice:localhost"))?.status, "paired");
+  assert.equal((await secondLogins.getUserLogin(alice.loginId))?.profileDir, path.join(options.profileRoot, alice.loginId));
+  assert.equal(
+    (await secondRemoteUsers.getRemoteUser("@alice:localhost", alice.loginId, "ECHOECHO"))?.matrixUserId,
+    remoteUser.matrixUserId
+  );
+  assert.equal(
+    (await secondPortals.getPortalByConversation("@alice:localhost", alice.loginId, "contact:ECHOECHO"))?.matrixRoomId,
+    portal.matrixRoomId
+  );
+  assert.equal((await secondPortals.getPortalByMatrixRoomId("!echo:localhost"))?.threemaConversationId, "contact:ECHOECHO");
+  assert.deepEqual(
+    (await secondEvents.listEvents()).map((event) => ({
+      direction: event.direction,
+      matrixEventId: event.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    })),
+    [{ direction: "threema-to-matrix", matrixEventId: "$matrix-1", threemaMessageId: "threema-1" }]
+  );
+  await secondDatabase.close();
+}

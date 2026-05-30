@@ -3,6 +3,10 @@ import path from "node:path";
 import {
   type LoadExistingIdentityOptions,
   NoThreemaIdentityError,
+  type SendTextMessageOptions,
+  type SentThreemaMessage,
+  type StartPairingOptions,
+  ThreemaBackendIntegrationBlockedError,
   type ThreemaBridgeClient,
   type ThreemaDesktopAdapterOptions
 } from "./ThreemaBridgeClient.js";
@@ -38,6 +42,14 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     }
 
     return await this.#backendHost.loadExistingIdentity({ ...options, profileDir: this.#profileDir });
+  }
+
+  public async startPairing(options: StartPairingOptions) {
+    return await this.#backendHost.startPairing({ ...options, profileDir: this.#profileDir });
+  }
+
+  public async sendTextMessage(_options: SendTextMessageOptions): Promise<SentThreemaMessage> {
+    throw new ThreemaBackendIntegrationBlockedError("Matrix-to-Threema text sending is not wired yet");
   }
 }
 

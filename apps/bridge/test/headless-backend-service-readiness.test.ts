@@ -123,3 +123,38 @@ test("assesses implemented, upstream-factory, and explicit-failure contract read
     /FileSystemKeyStorage at upstream\/apps\/desktop\/src\/common\/node\/key-storage\/index\.ts/
   );
 });
+
+test("marks upstream factory members implemented once runtime delegation is executable", () => {
+  const readiness = assessHeadlessBackendServiceReadiness(
+    {
+      backendInitMembers: [],
+      factoryMethods: ["keyStorage"],
+      frontendServiceMembers: [],
+      loadingStateSetupMembers: [],
+      certificatePinRecoveryMembers: [],
+      requiredHeadlessImplementations: ["FactoriesForBackend.keyStorage"]
+    },
+    {
+      sources: [
+        {
+          member: "FactoriesForBackend.keyStorage",
+          implementation: "FileSystemKeyStorage",
+          sourceFile: "upstream/apps/desktop/src/common/node/key-storage/index.ts",
+          wiringFile: "upstream/apps/desktop/src/worker/backend/electron/index.ts",
+          available: true,
+          missingMarkers: [],
+          canDelegateWithoutElectronUi: true
+        }
+      ],
+      availableMembers: ["FactoriesForBackend.keyStorage"],
+      unavailableMembers: [],
+      readyForRuntimeDelegation: true,
+      wiringEntrypoint: "upstream/apps/desktop/src/worker/backend/electron/index.ts"
+    },
+    { upstreamFactoryDelegationReady: true }
+  );
+
+  assert.equal(readiness.ready, true);
+  assert.deepEqual(readiness.pendingMembers, []);
+  assert.deepEqual(readiness.implementedMembers, ["FactoriesForBackend.keyStorage"]);
+});

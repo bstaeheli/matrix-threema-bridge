@@ -27,6 +27,14 @@ appservice:
   # Path where the bridge writes its AppService registration YAML.
   # Run dev/scripts/register-bridge.sh after changing this.
   registration: dev/config/registration.yaml
+  # Tokens shared between homeserver and appservice.
+  # Generate with: openssl rand -hex 32
+  as_token: REPLACE_WITH_RANDOM_TOKEN
+  hs_token: REPLACE_WITH_RANDOM_TOKEN
+  # Bot sender localpart (the bridge bot's Matrix username without @ and :domain).
+  sender_localpart: threemabot
+  # Unique ID for this appservice registration.
+  id: matrix-threema-bridge
 
 database:
   type: postgres
@@ -40,6 +48,10 @@ bridge:
   username_template: "threema_{{.OwnerHash}}_{{.Identity}}"
   displayname_template: "{{.Name}} (Threema)"
   command_prefix: "!threema"
+  # List of allowed Matrix user IDs (glob patterns supported).
+  # If omitted, all users on the homeserver are allowed.
+  allowed_users:
+    - "@*:localhost"
   management_room_text:
     welcome: "Hello! I'm the Threema bridge bot. Send !threema help to get started."
 

@@ -156,25 +156,24 @@ The session manager owns all per-user Threema sessions.
 
 Responsibilities:
 
-- Create and load user bridge sessions.
-- Ensure one active Threema runtime per linked Matrix user.
+- Create and load user bridge sessions from the login store.
+- Ensure one active Threema runtime per linked Matrix user/login.
 - Keep profile directories isolated.
-- Start pairing for a specific Matrix user.
-- Stop or reconnect a specific user session.
-- Route Matrix events to the correct Threema session.
-- Route Threema events back to the correct Matrix rooms.
+- Start, stop, reconnect, and restore paired sessions.
+- Report status for management commands.
+- Provide the client registry used by Matrix-to-Threema routing so outgoing events can only use the
+  owning user's Threema session.
 
-Suggested interface:
+Implemented shape:
 
 ```ts
-export interface BridgeSessionManager {
-    getSession(matrixUserId: string): Promise<UserBridgeSession | undefined>;
-    createSession(matrixUserId: string): Promise<UserBridgeSession>;
-    startSession(matrixUserId: string): Promise<UserBridgeSession>;
-    stopSession(matrixUserId: string): Promise<void>;
-    listSessions(): Promise<UserBridgeSessionSummary[]>;
+export interface ThreemaClientRegistry {
+    getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient>;
 }
 ```
+
+The concrete `BridgeSessionManager` also exposes startup restoration (`startStoredSessions()`),
+shutdown (`stopAllSessions()`), reconnect, and status snapshots.
 
 ## User Bridge Session
 
@@ -575,4 +574,3 @@ pnpm install
 pnpm run build:bridge
 pnpm run test:bridge
 ```
-

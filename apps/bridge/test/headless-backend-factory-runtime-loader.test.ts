@@ -114,18 +114,70 @@ test("imports factory module from the upstream dependency resolution context", a
     });
     await writeFixture(
       upstreamRoot,
-      path.join("node_modules", "fake-upstream-runtime", "package.json"),
+      path.join("apps", "desktop", "node_modules", "fake-upstream-runtime", "package.json"),
       JSON.stringify({ name: "fake-upstream-runtime", version: "1.0.0", type: "module", main: "index.js" }, null, 2)
     );
     await writeFixture(
       upstreamRoot,
-      path.join("node_modules", "fake-upstream-runtime", "index.js"),
+      path.join("apps", "desktop", "node_modules", "fake-upstream-runtime", "index.js"),
       "export const availableFromUpstreamNodeModules = true;"
     );
 
     const report = await new HeadlessBackendFactoryRuntimeLoader({ upstreamRoot }).probe();
     const fakeRuntimeStatus = report.externalDependencyStatuses.find(
       (dependency) => dependency.packageName === "fake-upstream-runtime"
+    );
+
+    assert.equal(report.canTransformFactoryModule, true);
+    assert.equal(report.canImportFactoryModule, true);
+    assert.equal(fakeRuntimeStatus?.resolved, true);
+    assert.deepEqual(fakeRuntimeStatus?.resolvedFrom, ["upstream"]);
+    assert.deepEqual(report.missingExternalDependencySpecifiers, []);
+  } finally {
+    await rm(upstreamRoot, { recursive: true, force: true });
+  }
+});
+
+test("treats upstream import-only ESM exports as resolvable", async () => {
+  const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-import-only-"));
+
+  try {
+    await writeFactoryRuntimeFixture(upstreamRoot, {
+      compressorSource: `
+        import "fake-import-only-runtime";
+        export class ZlibCompressor {}
+      `
+    });
+    await writeDependencyContextFixture(upstreamRoot, {
+      dependencies: { "fake-import-only-runtime": "1.0.0" }
+    });
+    await writeFixture(
+      upstreamRoot,
+      path.join("apps", "desktop", "node_modules", "fake-import-only-runtime", "package.json"),
+      JSON.stringify(
+        {
+          name: "fake-import-only-runtime",
+          version: "1.0.0",
+          type: "module",
+          exports: {
+            ".": {
+              import: "./index.js"
+            }
+          }
+        },
+        null,
+        2
+      )
+    );
+    await writeFixture(
+      upstreamRoot,
+      path.join("apps", "desktop", "node_modules", "fake-import-only-runtime", "index.js"),
+      "export const availableFromImportOnlyExport = true;"
+    );
+
+    const report = await new HeadlessBackendFactoryRuntimeLoader({ upstreamRoot }).probe();
+    const fakeRuntimeStatus = report.externalDependencyStatuses.find(
+      (dependency) => dependency.packageName === "fake-import-only-runtime"
     );
 
     assert.equal(report.canTransformFactoryModule, true);

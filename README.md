@@ -150,29 +150,57 @@ can be used from a headless bridge target.
   `events`, and `bridge_state`.
 - `ThreemaDesktopAdapter.hasIdentity(profileDir)` performs the same profile-state check used by the
   Threema Desktop backend worker: current `data/keystorage.bin` or deprecated `data/keystorage.pb3`.
-- `ThreemaDesktopAdapter.loadExistingIdentity()` is exposed as the next adapter boundary, but full
-  loading is blocked until `Backend.createFromKeyStorage` can be run with the Desktop worker/proxy
-  services and Vite-provided `import.meta.env` values in a headless build.
+- `ThreemaDesktopAdapter.loadExistingIdentity()` calls the vendored
+  `Backend.createFromKeyStorage()` through a bridge-owned headless runtime.
+- `ThreemaDesktopAdapter.startPairing()` starts the vendored `Backend.createFromDeviceJoin()` flow
+  without Electron. The pairing state is QR-first: `waiting-for-handshake` contains a terminal QR for
+  CLI use and an SVG QR for the later Matrix management room/admin-channel flow. The raw join URI is
+  treated as pairing secret material and is not written through structured logs.
+- Development pairing targets Threema's sandbox/test infrastructure (`*.test.threema.ch`). It requires
+  a Threema Sandbox-capable mobile app/account; the normal Threema app is tied to live infrastructure
+  and is not expected to pair with the development QR code.
+- Because this project does not have official Threema Sandbox device access, real G4 pairing remains
+  an external gate. Bridge-side work continues with fake/simulated `ThreemaBridgeClient` pairing
+  states so the Matrix management-room UX and routing can be tested without switching the dev setup to
+  live infrastructure.
+- `ManagementCommandHandler` handles `!threema pair` against a `ThreemaBridgeClient`, sends the QR as
+  SVG image payload for the management/admin room, and sends the emoji comparison set as text without
+  exposing the raw join URI.
+- `AppServiceTextMessageRouter` covers the fake-client G7/G8-side routing proof for Matrix text:
+  Matrix `m.text` events are resolved through portal mappings, ownership is checked before any Threema
+  call, outgoing text is sent only through the owning login's `ThreemaBridgeClient`, and event mappings
+  are recorded.
+- `ThreemaIncomingTextRouter` covers the fake-client incoming text path: incoming Threema text events
+  create/reuse ghost users and direct portals scoped by `owner_matrix_user_id` and `login_id`, send the
+  Matrix event as the ghost user, and record the Threema/Matrix event mapping.
+- `MatrixAppServiceRuntime` now provides the bridge-owned AppService dispatch shell: it ignores bridge
+  bot and ghost events, routes management commands to the admin UX, routes Matrix text through the
+  outgoing Threema router, and exposes AppService-style Bot/Ghost intent adapters for notices, QR media,
+  direct-room creation, and ghost text sends.
+- `matrix-appservice-bridge` is now a bridge dependency, with a bridge-owned server adapter that maps
+  Matrix AppService events into `MatrixAppServiceRuntime`, a registration template generator, allowed-user
+  checks, and user-actionable delivery failure notices.
+- `BridgeSessionManager` owns one runtime session per Matrix-owned login, restores paired sessions at
+  startup, supports stop/reconnect/status lifecycle operations, and integrates with `!threema status`.
+- Bridge metadata now has SQL-backed stores for `user_logins`, `remote_users`, `portals`, and `events`
+  behind the same routing interfaces. PostgreSQL is covered against the devcontainer database, SQLite is
+  covered for local development, and SQL access stays isolated from router/domain logic.
 - `HeadlessThreemaBackendHost` now performs a preflight against the vendored Desktop source and
   reports the exact G3 blockers programmatically.
 - `DesktopBackendBuildWiring` models the Desktop `~/...` alias mappings and the `import.meta.env`
   definitions needed by the bridge-owned runtime loader.
 - `DesktopBackendRuntimeLoader` now applies that wiring to both the Desktop backend worker entrypoint
-  and the Desktop Electron factory wiring entrypoint in headless esbuild probes. G3 is still blocked
-  on the full backend service/factory host, not on alias or `import.meta.env` transformation.
+  and the Desktop Electron factory wiring entrypoint in headless esbuild probes.
 - The backend-host preflight also emits a contract inventory for the remaining G3 work: required
   `BackendInit` endpoints, `ServicesForBackendController` frontend services, loading-state and
   certificate-pin handlers, and `FactoriesForBackend` methods.
 - Headless primitives now cover the safe non-storage pieces of that contract surface:
   `HeadlessLoadingStateTracker`, `HeadlessLoggerFactory`, `createHeadlessSystemInfo`, explicit
   failure proxies for UI-only frontend services, endpoint tokens, and a certificate-pin recovery
-  handle that fails loudly instead of becoming a no-op. The preflight currently reports 20/25
-  upstream contract members covered and 5 still pending.
-- The remaining 5 pending G3 members are the upstream storage/compression factories. Their Desktop
-  source implementations and Electron factory wiring are now located and transformable headlessly;
-  `HeadlessBackendFactoryAdapter` now turns that into a profile-scoped adapter boundary plan,
-  distinguishing bridge-owned factory members from upstream-delegated members and verifying that
-  factory paths stay inside the owning login's profile directories.
+  handle that fails loudly instead of becoming a no-op.
+- The upstream storage/compression factories are delegated through a profile-scoped bridge-owned
+  factory runtime, distinguishing bridge-owned factory members from upstream-delegated members and
+  verifying that factory paths stay inside the owning login's profile directories.
 - `HeadlessBackendFactoryRuntimeLoader` now builds a bridge-owned virtual factory module that imports
   the upstream Desktop factory classes without running the Electron worker bootstrap. The real
   vendored Desktop source transforms with no unresolved `~/...` aliases or `import.meta.env` values;
@@ -186,9 +214,8 @@ can be used from a headless bridge target.
   temporary file below `vendor/threema-desktop` so bare upstream package imports resolve from the
   upstream Desktop dependency context. The probe cleans up its temporary file after import.
 - The backend-host preflight also reports whether the vendored Desktop dependency context is ready for
-  a controlled install. The current checkout now includes upstream `.npmrc`, `.nvmrc`, and
-  `pnpm-lock.yaml`; this environment still needs the upstream Node.js `22.17.0` runtime and Rust/Cargo
-  before native/WASM dependencies can be built safely.
+  a controlled install. The project-owned bridge devcontainer pins the Node.js, Rust/WASM, and
+  Binaryen tooling needed by the vendored Desktop native/WASM packages.
 - Native Windows is fine for editing and bridge unit tests, but G3 dependency work should happen in a
   Linux environment. The project-owned bridge devcontainer uses Node.js `22.17.0`, Rust/Cargo,
   `wasm-bindgen`, and Binaryen so the vendored Threema Desktop native/WASM packages can be built in
@@ -207,6 +234,7 @@ pnpm run dev:bridge
 pnpm run dev:bridge -- --check-identity-for=@alice:localhost
 pnpm run dev:bridge -- --check-threema-backend-host
 pnpm run dev:bridge -- --load-existing-identity-for=@alice:localhost
+pnpm run dev:bridge -- --start-pairing-for=@alice:localhost
 ```
 
 ## Documentation

@@ -1,4 +1,5 @@
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import { builtinModules, createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -49,7 +50,7 @@ export interface HeadlessBackendExternalDependencyStatus {
 }
 
 const virtualFactoryEntrypoint = "bridge:headless-threema-desktop-factories";
-const factoryExportName = "createHeadlessDesktopFactories";
+export const factoryExportName = "createHeadlessDesktopFactories";
 const nodeBuiltinSpecifiers = new Set([
   ...builtinModules,
   ...builtinModules.map((moduleName) => `node:${moduleName}`)
@@ -70,12 +71,15 @@ export class HeadlessBackendFactoryRuntimeLoader {
     const resolvedAliasSpecifiers = new Set<string>();
     const unresolvedAliasSpecifiers = new Set<string>();
     const externalDependencySpecifiers = new Set<string>();
-    const virtualSource = createVirtualFactorySource();
+    const virtualSource = createHeadlessDesktopFactoryVirtualSource();
     const aliasImportSpecifiers = extractAliasImportSpecifiers(virtualSource);
 
     try {
       const result = await build({
         absWorkingDir: this.#upstreamRoot,
+        banner: {
+          js: 'import { createRequire as __headlessCreateRequire } from "node:module"; const require = __headlessCreateRequire(import.meta.url); const __headlessImportMetaGlob = () => ({});'
+        },
         bundle: true,
         define: this.#buildWiring.define,
         entryPoints: [virtualFactoryEntrypoint],
@@ -85,7 +89,7 @@ export class HeadlessBackendFactoryRuntimeLoader {
         plugins: [
           createVirtualFactoryModulePlugin(virtualSource),
           createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
-          createExternalDependencyRecorderPlugin(externalDependencySpecifiers)
+          createHeadlessExternalDependencyRecorderPlugin(externalDependencySpecifiers, this.#upstreamRoot)
         ],
         sourcemap: false,
         treeShaking: false,
@@ -148,7 +152,7 @@ export class HeadlessBackendFactoryRuntimeLoader {
   }
 }
 
-function createVirtualFactorySource(): string {
+export function createHeadlessDesktopFactoryVirtualSource(): string {
   return `
     import * as fs from "node:fs";
     import * as path from "node:path";
@@ -262,11 +266,21 @@ function createAliasBundlingPlugin(
   };
 }
 
-function createExternalDependencyRecorderPlugin(externalDependencySpecifiers: Set<string>): Plugin {
+export function createHeadlessExternalDependencyRecorderPlugin(
+  externalDependencySpecifiers: Set<string>,
+  upstreamRoot: string
+): Plugin {
+  const requireFromUpstream = createRequire(pathToFileURL(path.join(getDesktopAppRoot(upstreamRoot), "package.json")));
+
   return {
     name: "headless-factory-external-dependencies",
     setup(buildContext) {
       buildContext.onResolve({ filter: /.*/ }, (args) => {
+        const markExternal = (externalPath: string): { readonly path: string; readonly external: true } => {
+          externalDependencySpecifiers.add(args.path);
+          return { path: externalPath, external: true };
+        };
+
         if (args.path.startsWith(".") || path.isAbsolute(args.path) || args.path.startsWith("~/")) {
           return undefined;
         }
@@ -275,11 +289,52 @@ function createExternalDependencyRecorderPlugin(externalDependencySpecifiers: Se
           return { path: args.path, external: true };
         }
 
-        externalDependencySpecifiers.add(args.path);
-        return { path: args.path, external: true };
+        const packageName = parsePackageName(args.path);
+        const resolvedPath = tryRequireResolve(requireFromUpstream, args.path);
+        const runtimeKind = classifyDependencyRuntimeKind(packageName);
+
+        if (
+          runtimeKind === "javascript" &&
+          (shouldBundleJavascriptDependency(args.path, packageName, resolvedPath) ||
+            (resolvedPath === undefined && isResolvingFromNodeModules(args.resolveDir)))
+        ) {
+          return undefined;
+        }
+        if (runtimeKind === "javascript" && !packageExistsInResolutionContext(requireFromUpstream, packageName)) {
+          return markExternal(args.path);
+        }
+        if (
+          runtimeKind === "javascript" &&
+          args.path === packageName &&
+          packageUsesEsmImportResolution(requireFromUpstream, packageName)
+        ) {
+          return markExternal(args.path);
+        }
+        if (resolvedPath !== undefined) {
+          return markExternal(resolvedPath);
+        }
+
+        return markExternal(args.path);
       });
     }
   };
+}
+
+function shouldBundleJavascriptDependency(
+  specifier: string,
+  packageName: string,
+  resolvedPath: string | undefined
+): boolean {
+  return (
+    resolvedPath?.endsWith(".json") === true ||
+    packageName === "protobufjs" ||
+    packageName === "tweetnacl" ||
+    specifier.startsWith("@protobufjs/")
+  );
+}
+
+function isResolvingFromNodeModules(resolveDir: string): boolean {
+  return resolveDir.split(path.sep).includes("node_modules");
 }
 
 export function extractAliasImportSpecifiers(source: string): readonly string[] {
@@ -358,14 +413,14 @@ async function inspectExternalDependencyStatuses(
   upstreamRoot: string
 ): Promise<readonly HeadlessBackendExternalDependencyStatus[]> {
   const requireFromBridge = createRequire(import.meta.url);
-  const requireFromUpstream = createRequire(pathToFileURL(path.join(upstreamRoot, "package.json")));
+  const requireFromUpstream = createRequire(pathToFileURL(path.join(getDesktopAppRoot(upstreamRoot), "package.json")));
   const upstreamContext = await loadUpstreamDependencyContext(upstreamRoot);
 
   return specifiers.map((specifier) => {
     const packageName = parsePackageName(specifier);
     const resolvedFrom: ("bridge" | "upstream")[] = [];
     try {
-      requireFromBridge.resolve(specifier);
+      resolveRuntimeDependency(requireFromBridge, specifier, packageName);
       resolvedFrom.push("bridge");
     } catch (bridgeError) {
       if (!isModuleNotFoundError(bridgeError)) {
@@ -374,7 +429,7 @@ async function inspectExternalDependencyStatuses(
     }
 
     try {
-      requireFromUpstream.resolve(specifier);
+      resolveRuntimeDependency(requireFromUpstream, specifier, packageName);
       resolvedFrom.push("upstream");
     } catch (upstreamError) {
       if (!isModuleNotFoundError(upstreamError)) {
@@ -536,6 +591,72 @@ function parsePackageName(specifier: string): string {
   return segments[0] ?? specifier;
 }
 
+function resolveRuntimeDependency(requireFromContext: NodeJS.Require, specifier: string, packageName: string): void {
+  try {
+    requireFromContext.resolve(specifier);
+  } catch (error) {
+    if (isPackagePathNotExportedError(error) && packageExistsInResolutionContext(requireFromContext, packageName)) {
+      return;
+    }
+    throw error;
+  }
+}
+
+function tryRequireResolve(requireFromContext: NodeJS.Require, specifier: string): string | undefined {
+  try {
+    return requireFromContext.resolve(specifier);
+  } catch (error) {
+    if (isModuleNotFoundError(error) || isPackagePathNotExportedError(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function packageExistsInResolutionContext(requireFromContext: NodeJS.Require, packageName: string): boolean {
+  return (requireFromContext.resolve.paths(packageName) ?? []).some((nodeModulesPath) =>
+    existsSync(path.join(nodeModulesPath, packageName, "package.json"))
+  );
+}
+
+function packageUsesEsmImportResolution(requireFromContext: NodeJS.Require, packageName: string): boolean {
+  const packageJsonPath = findPackageJsonInResolutionContext(requireFromContext, packageName);
+  if (packageJsonPath === undefined) {
+    return false;
+  }
+
+  const packageJson = asRecord(JSON.parse(readFileSync(packageJsonPath, "utf8")));
+  const exports = packageJson.exports;
+  return packageJson.type === "module" || typeof packageJson.module === "string" || exportMapContainsImportCondition(exports);
+}
+
+function findPackageJsonInResolutionContext(requireFromContext: NodeJS.Require, packageName: string): string | undefined {
+  return (requireFromContext.resolve.paths(packageName) ?? [])
+    .map((nodeModulesPath) => path.join(nodeModulesPath, packageName, "package.json"))
+    .find((packageJsonPath) => existsSync(packageJsonPath));
+}
+
+function exportMapContainsImportCondition(exports: unknown): boolean {
+  if (exports === null || exports === undefined) {
+    return false;
+  }
+  if (typeof exports === "string") {
+    return false;
+  }
+  if (Array.isArray(exports)) {
+    return exports.some((item) => exportMapContainsImportCondition(item));
+  }
+  if (typeof exports !== "object") {
+    return false;
+  }
+
+  return Object.entries(exports).some(([key, value]) => key === "import" || exportMapContainsImportCondition(value));
+}
+
+function isPackagePathNotExportedError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ERR_PACKAGE_PATH_NOT_EXPORTED";
+}
+
 async function readOptionalJsonRecord(filePath: string): Promise<Record<string, unknown>> {
   try {
     return asRecord(JSON.parse(await readFile(filePath, "utf8")));
@@ -585,7 +706,7 @@ async function tryImportFactoryModule(
 ): Promise<{ readonly canImport: boolean; readonly exportedSymbols: readonly string[]; readonly diagnostics: readonly string[] }> {
   let probeDir: string | undefined;
   try {
-    probeDir = await mkdtemp(path.join(upstreamRoot, ".matrix-threema-bridge-factory-probe-"));
+    probeDir = await mkdtemp(path.join(getDesktopAppRoot(upstreamRoot), ".matrix-threema-bridge-factory-probe-"));
     const probeFile = path.join(probeDir, "factory-module.mjs");
     await writeFile(probeFile, outputText, "utf8");
     const importedModule = (await import(pathToFileURL(probeFile).href)) as Record<string, unknown>;
@@ -609,6 +730,11 @@ async function tryImportFactoryModule(
       await rm(probeDir, { recursive: true, force: true });
     }
   }
+
+}
+
+function getDesktopAppRoot(upstreamRoot: string): string {
+  return path.join(upstreamRoot, "apps", "desktop");
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

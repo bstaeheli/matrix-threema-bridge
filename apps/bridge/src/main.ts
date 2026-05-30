@@ -1,18 +1,37 @@
-import { access } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import { ZodError } from "zod";
-import { loadConfig } from "./config.js";
-import { InMemoryUserLoginStore } from "./storage/InMemoryUserLoginStore.js";
-import { schemaStatementsFor } from "./storage/schema.js";
+import { createAllowedUserMatcher, loadConfig, type BridgeConfig } from "./config.js";
+import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
+import {
+  AppServiceTextMessageRouter
+} from "./matrix/AppServiceTextMessageRouter.js";
+import {
+  isBridgeGhostUser,
+  MatrixAppServiceMessenger,
+  MatrixAppServiceRoomService,
+  MatrixAppServiceRuntime
+} from "./matrix/MatrixAppServiceRuntime.js";
+import {
+  createMatrixAppServiceRegistrationYaml
+} from "./matrix/MatrixAppServiceRegistration.js";
+import { runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
+import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
+import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
+import { GracefulShutdown } from "./session/GracefulShutdown.js";
+import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
+import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
+import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
+import { SqlPortalStore } from "./storage/SqlPortalStore.js";
+import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
+import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
+import type { SqlExecutor } from "./storage/sql.js";
 import { HeadlessThreemaBackendHost } from "./threema/HeadlessThreemaBackendHost.js";
 import { ThreemaDesktopAdapter } from "./threema/ThreemaDesktopAdapter.js";
-import {
-  NoThreemaIdentityError,
-  ThreemaBackendIntegrationBlockedError
-} from "./threema/ThreemaBridgeClient.js";
+import type { ThreemaBridgeClient } from "./threema/ThreemaBridgeClient.js";
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
@@ -21,16 +40,23 @@ const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.
 function createLogger(level = "info") {
   return pino({
     level,
+    serializers: {
+      err: pino.stdSerializers.err
+    },
     redact: {
       paths: [
         "database.uri",
         "config.database.uri",
-        "homeserver.accessToken",
         "appservice.asToken",
         "appservice.hsToken",
-        "config.homeserver.accessToken",
-        "config.appservice.asToken",
-        "config.appservice.hsToken"
+        "appservice.as_token",
+        "appservice.hs_token",
+        "config.appservice.as_token",
+        "config.appservice.hs_token",
+        "joinUri",
+        "qrCode.payload",
+        "qrCode.svg",
+        "qrCode.terminal"
       ],
       remove: true
     }
@@ -54,23 +80,15 @@ async function resolveConfigPath(): Promise<string> {
   return exampleConfigPath;
 }
 
-function getArgumentValue(name: string): string | undefined {
-  const prefix = `${name}=`;
-  const inlineValue = process.argv.find((argument) => argument.startsWith(prefix));
-  if (inlineValue !== undefined) {
-    return inlineValue.slice(prefix.length);
-  }
-
-  const argumentIndex = process.argv.indexOf(name);
-  if (argumentIndex === -1) {
-    return undefined;
-  }
-
-  return process.argv[argumentIndex + 1];
-}
-
 function hasArgument(name: string): boolean {
   return process.argv.includes(name);
+}
+
+async function openDatabase(config: BridgeConfig): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
+  if (config.database.type === "sqlite") {
+    return await SqliteBridgeDatabase.open(config.database.uri);
+  }
+  return await PostgresBridgeDatabase.connect({ connectionString: config.database.uri });
 }
 
 async function main(): Promise<void> {
@@ -80,79 +98,209 @@ async function main(): Promise<void> {
   try {
     const config = await loadConfig(configPath);
     const logger = createLogger(config.logging.level);
-    const schemaStatements = schemaStatementsFor(config.database.type);
-    const userLoginStore = new InMemoryUserLoginStore({ profileRoot: config.profiles_dir });
-    const backendHost = new HeadlessThreemaBackendHost();
-    const matrixUserId = getArgumentValue("--check-identity-for");
-    const loadExistingIdentityFor = getArgumentValue("--load-existing-identity-for");
-    const checkBackendHost = hasArgument("--check-threema-backend-host");
 
+    // --generate-registration: write AppService registration YAML and exit
+    if (hasArgument("--generate-registration")) {
+      const registrationYaml = createMatrixAppServiceRegistrationYaml({
+        id: config.appservice.id,
+        homeserverToken: config.appservice.hs_token,
+        appserviceToken: config.appservice.as_token,
+        senderLocalpart: config.appservice.sender_localpart,
+        url: config.appservice.address
+      });
+      const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
+      await writeFile(registrationPath, registrationYaml, "utf8");
+      logger.info({ registrationPath }, "AppService registration file written");
+      return;
+    }
+
+    // Default mode: serve as AppService bridge
     logger.info(
       {
         configPath,
         homeserverDomain: config.homeserver.domain,
         appservicePort: config.appservice.port,
-        threemaEnvironment: config.threema.environment
+        threemaEnvironment: config.threema.environment,
+        databaseType: config.database.type
       },
-      "Matrix-Threema bridge started in headless mode"
+      "Matrix-Threema bridge starting"
     );
 
-    logger.debug(
-      {
-        databaseType: config.database.type,
-        schemaStatementCount: schemaStatements.length
+    // --- Database ---
+    const database = await openDatabase(config);
+    await database.migrate();
+    logger.info("Database migrated");
+
+    // --- Stores ---
+    const userLoginStore = new SqlUserLoginStore({
+      executor: database,
+      profileRoot: config.profiles_dir
+    });
+    const portalStore = new SqlPortalStore({ executor: database });
+    const remoteUserStore = new SqlRemoteUserStore({
+      executor: database,
+      homeserverDomain: config.homeserver.domain
+    });
+    const eventStore = new SqlBridgeEventStore({ executor: database });
+
+    // --- Session Manager ---
+    const backendHost = new HeadlessThreemaBackendHost();
+    const clientFactory = (login: { profileDir: string }): ThreemaBridgeClient =>
+      new ThreemaDesktopAdapter({ profileDir: login.profileDir, backendHost });
+
+    const sessionManager = new BridgeSessionManager({
+      logins: userLoginStore,
+      clientFactory
+    });
+
+    // --- Matrix Bot identity ---
+    const botUserId = `@${config.appservice.sender_localpart}:${config.homeserver.domain}`;
+    const isAllowedUser = createAllowedUserMatcher(config.bridge.allowed_users);
+    const isGhostUser = (matrixUserId: string) => isBridgeGhostUser(config.homeserver.domain, matrixUserId);
+
+    // --- Placeholder intent provider (real intents come from bridge lib) ---
+    // We'll use the bridge's getIntent after it starts, but we need the runtime before run()
+    // So we use a deferred approach.
+    let bridgeInstance: Awaited<ReturnType<typeof runMatrixAppServiceBridge>> | undefined;
+
+    const deferredIntentProvider = {
+      getIntent(matrixUserId?: string) {
+        if (bridgeInstance === undefined) {
+          throw new Error("Bridge not yet started");
+        }
+        const intent = matrixUserId === undefined
+          ? bridgeInstance.getIntent()
+          : bridgeInstance.getIntent(matrixUserId);
+        return {
+          async sendEvent(roomId: string, eventType: string, content: Record<string, unknown>) {
+            await intent.ensureRegistered();
+            return await intent.sendEvent(roomId, eventType, content);
+          },
+          async createRoom(options: { invite: readonly string[]; is_direct: boolean; preset: string; name: string }) {
+            await intent.ensureRegistered();
+            return await intent.createRoom({
+              createAsClient: true,
+              options: {
+                invite: [...options.invite],
+                is_direct: options.is_direct,
+                preset: options.preset as "trusted_private_chat",
+                name: options.name
+              }
+            });
+          },
+          async uploadContent(data: string, opts: { name: string; type: string }) {
+            await intent.ensureRegistered();
+            const uploaded = await intent.uploadContent(Buffer.from(data, "utf8"), {
+              name: opts.name,
+              type: opts.type
+            });
+            return { content_uri: uploaded };
+          }
+        };
+      }
+    };
+
+    const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
+    const roomService = new MatrixAppServiceRoomService({ intents: deferredIntentProvider });
+
+    // --- Management Commands ---
+    const managementCommands = new ManagementCommandHandler({
+      commandPrefix: config.bridge.command_prefix,
+      clientForUser: async (matrixUserId) => {
+        const login = await sessionManager.getOrCreateDefaultLogin(matrixUserId);
+        return await sessionManager.getClient(matrixUserId, login.loginId);
       },
-      "Bridge metadata schema is available"
+      messenger,
+      statusForUser: async (matrixUserId) => {
+        const status = await sessionManager.getStatus(matrixUserId);
+        if (status === undefined) return undefined;
+        return {
+          loginId: status.loginId,
+          loginStatus: status.loginStatus,
+          sessionStatus: status.sessionStatus,
+          lastError: status.lastError
+        };
+      }
+    });
+
+    // --- Outgoing text router ---
+    const outgoingText = new AppServiceTextMessageRouter({
+      portals: portalStore,
+      clients: sessionManager,
+      events: eventStore
+    });
+
+    // --- Incoming text router ---
+    const incomingText = new ThreemaIncomingTextRouter({
+      portals: portalStore,
+      remoteUsers: remoteUserStore,
+      matrixRooms: roomService,
+      events: eventStore
+    });
+
+    // --- AppService Runtime ---
+    const runtime = new MatrixAppServiceRuntime({
+      botUserId,
+      isAllowedUser,
+      isGhostUser,
+      managementCommands,
+      outgoingText,
+      failureMessenger: messenger
+    });
+
+    // --- Start AppService Bridge ---
+    const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
+
+    bridgeInstance = await runMatrixAppServiceBridge({
+      registration: registrationPath,
+      homeserverUrl: config.homeserver.address,
+      domain: config.homeserver.domain,
+      runtime,
+      port: config.appservice.port,
+      hostname: config.appservice.hostname
+    });
+
+    logger.info(
+      { port: config.appservice.port, hostname: config.appservice.hostname },
+      "AppService bridge HTTP listener started"
     );
 
-    if (checkBackendHost) {
-      const existingLogin =
-        matrixUserId === undefined ? undefined : await userLoginStore.getDefaultLogin(matrixUserId);
-      const login =
-        matrixUserId === undefined
-          ? undefined
-          : existingLogin ?? (await userLoginStore.createUserLogin({ ownerMatrixUserId: matrixUserId }));
-      const report = await backendHost.preflight(login === undefined ? {} : { profileDir: login.profileDir });
-      logger.info(report, "Checked Threema Desktop headless backend host readiness");
-      if (!report.ready) {
-        process.exitCode = 1;
-      }
-      return;
+    // --- Restore stored sessions ---
+    const restoredSessions = await sessionManager.startStoredSessions();
+    if (restoredSessions.length > 0) {
+      logger.info({ count: restoredSessions.length }, "Restored stored Threema sessions");
     }
 
-    const targetMatrixUserId = loadExistingIdentityFor ?? matrixUserId;
-    if (targetMatrixUserId !== undefined) {
-      const existingLogin = await userLoginStore.getDefaultLogin(targetMatrixUserId);
-      const login =
-        existingLogin ?? (await userLoginStore.createUserLogin({ ownerMatrixUserId: targetMatrixUserId }));
-      const client = new ThreemaDesktopAdapter({ profileDir: login.profileDir, backendHost });
-      const hasIdentity = await client.hasIdentity();
+    // --- Graceful shutdown ---
+    const shutdown = new GracefulShutdown();
+    shutdown.addTask({ name: "stop-threema-sessions", run: async () => { await sessionManager.stopAllSessions(); } });
+    shutdown.addTask({
+      name: "close-database",
+      run: async () => { await database.close(); }
+    });
 
-      logger.info(
-        {
-          matrixUserId: targetMatrixUserId,
-          loginId: login.loginId,
-          profileDir: login.profileDir,
-          hasIdentity
-        },
-        "Checked Threema profile identity"
-      );
-
-      if (loadExistingIdentityFor !== undefined || hasArgument("--load-existing-identity")) {
-        const loadedIdentity = await client.loadExistingIdentity({
-          keyStoragePassword: process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""
-        });
-        logger.info(
-          { matrixUserId: targetMatrixUserId, loginId: login.loginId, profileDir: loadedIdentity.profileDir },
-          "Loaded existing Threema identity"
-        );
+    const handleShutdownSignal = async (signal: string) => {
+      logger.info({ signal }, "Shutdown signal received");
+      const results = await shutdown.run();
+      for (const result of results) {
+        if (result.ok) {
+          logger.debug({ task: result.taskName }, "Shutdown task completed");
+        } else {
+          logger.error({ task: result.taskName, error: result.error }, "Shutdown task failed");
+        }
       }
-    }
+      process.exit(0);
+    };
+
+    process.on("SIGTERM", () => { void handleShutdownSignal("SIGTERM"); });
+    process.on("SIGINT", () => { void handleShutdownSignal("SIGINT"); });
+
+    logger.info("Matrix-Threema bridge is running");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       bootstrapLogger.error(
         { configPath },
-        "Bridge config file not found. Copy dev\\config\\bridge.dev.yaml.example to dev\\config\\bridge.dev.yaml first."
+        "Bridge config file not found. Copy dev/config/bridge.dev.yaml.example to dev/config/bridge.dev.yaml first."
       );
       process.exitCode = 1;
       return;
@@ -167,19 +315,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (error instanceof NoThreemaIdentityError) {
-      bootstrapLogger.error({ message: error.message }, "No Threema identity is available for loading");
-      process.exitCode = 1;
-      return;
-    }
-
-    if (error instanceof ThreemaBackendIntegrationBlockedError) {
-      bootstrapLogger.error({ message: error.message }, "Gate G3 is blocked");
-      process.exitCode = 1;
-      return;
-    }
-
-    bootstrapLogger.error({ error }, "Bridge startup failed");
+    bootstrapLogger.error({ err: error }, "Bridge startup failed");
     process.exitCode = 1;
   }
 }

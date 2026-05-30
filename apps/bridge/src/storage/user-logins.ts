@@ -24,6 +24,20 @@ export interface UserLoginStore {
   updateUserLoginStatus(loginId: string, status: UserLoginStatus): Promise<UserLogin>;
 }
 
+export class DuplicateUserLoginError extends Error {
+  public constructor(loginId: string) {
+    super(`User login already exists: ${loginId}`);
+    this.name = "DuplicateUserLoginError";
+  }
+}
+
+export class UserLoginNotFoundError extends Error {
+  public constructor(loginId: string) {
+    super(`User login does not exist: ${loginId}`);
+    this.name = "UserLoginNotFoundError";
+  }
+}
+
 export function createLoginId(ownerMatrixUserId: string): string {
   return createHash("sha256").update(ownerMatrixUserId).digest("base64url").slice(0, 22);
 }

@@ -2,24 +2,14 @@ import { createProfileResolver, type ProfileResolver } from "./profile-paths.js"
 import {
   createLoginId,
   type CreateUserLoginInput,
+  DuplicateUserLoginError,
   type UserLogin,
+  UserLoginNotFoundError,
   type UserLoginStatus,
   type UserLoginStore
 } from "./user-logins.js";
 
-export class DuplicateUserLoginError extends Error {
-  public constructor(loginId: string) {
-    super(`User login already exists: ${loginId}`);
-    this.name = "DuplicateUserLoginError";
-  }
-}
-
-export class UserLoginNotFoundError extends Error {
-  public constructor(loginId: string) {
-    super(`User login does not exist: ${loginId}`);
-    this.name = "UserLoginNotFoundError";
-  }
-}
+export { DuplicateUserLoginError, UserLoginNotFoundError } from "./user-logins.js";
 
 export interface InMemoryUserLoginStoreOptions {
   readonly profileRoot: string;

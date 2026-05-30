@@ -1,0 +1,476 @@
+import { mkdtemp, rm, writeFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { build, type Plugin } from "esbuild";
+import {
+  createDesktopBackendBuildWiring,
+  extractImportMetaEnvKeys,
+  type DesktopAliasMapping,
+  type DesktopBackendBuildWiring
+} from "./DesktopBackendBuildWiring.js";
+import {
+  createHeadlessDesktopFactoryVirtualSource,
+  createHeadlessExternalDependencyRecorderPlugin,
+  factoryExportName
+} from "./HeadlessBackendFactoryRuntimeLoader.js";
+import type { BackendLoadInput, BackendPairInput } from "./HeadlessThreemaBackendHost.js";
+import type { LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
+import { createPairingQrCode } from "./pairingQrCode.js";
+import { rendezvousEmojisForBytes } from "./rendezvousEmoji.js";
+
+export interface HeadlessBackendRuntimeLoaderOptions {
+  readonly upstreamRoot: string;
+  readonly buildWiring?: DesktopBackendBuildWiring;
+}
+
+const runtimeEntrypoint = "headless-backend-runtime";
+const runtimeExportName = "loadExistingIdentityWithHeadlessBackend";
+const pairingRuntimeExportName = "startPairingWithHeadlessBackend";
+
+export class HeadlessBackendRuntimeLoader {
+  readonly #upstreamRoot: string;
+  readonly #buildWiring: DesktopBackendBuildWiring;
+
+  public constructor(options: HeadlessBackendRuntimeLoaderOptions) {
+    this.#upstreamRoot = options.upstreamRoot;
+    this.#buildWiring = options.buildWiring ?? createDesktopBackendBuildWiring(options.upstreamRoot);
+  }
+
+  public async loadExistingIdentity(input: BackendLoadInput): Promise<LoadedThreemaIdentity> {
+    const runtime = await this.#importRuntime();
+    const loadExistingIdentity = runtime[runtimeExportName];
+    if (typeof loadExistingIdentity !== "function") {
+      throw new Error(`Headless backend runtime did not export ${runtimeExportName}.`);
+    }
+
+    await loadExistingIdentity({
+      keyStoragePassword: input.keyStoragePassword,
+      profileDir: input.profileDir
+    });
+    return { profileDir: input.profileDir };
+  }
+
+  public async startPairing(input: BackendPairInput): Promise<PairingResult> {
+    const runtime = await this.#importRuntime();
+    const startPairing = runtime[pairingRuntimeExportName];
+    if (typeof startPairing !== "function") {
+      throw new Error(`Headless backend runtime did not export ${pairingRuntimeExportName}.`);
+    }
+
+    const states: PairingState[] = [];
+    await startPairing({
+      keyStoragePassword: input.keyStoragePassword,
+      onPairingState: async (state: unknown) => {
+        const normalizedState = await normalizePairingState(state);
+        states.push(normalizedState);
+        await input.onPairingState?.(normalizedState);
+      },
+      profileDir: input.profileDir
+    });
+    return { profileDir: input.profileDir, states };
+  }
+
+  async #importRuntime(): Promise<Record<string, unknown>> {
+    const resolvedAliasSpecifiers = new Set<string>();
+    const unresolvedAliasSpecifiers = new Set<string>();
+    const externalDependencySpecifiers = new Set<string>();
+    const result = await build({
+      absWorkingDir: this.#upstreamRoot,
+      banner: {
+        js: 'import { createRequire as __headlessCreateRequire } from "node:module"; const require = __headlessCreateRequire(import.meta.url); const __headlessImportMetaGlob = () => ({});'
+      },
+      bundle: true,
+      define: this.#buildWiring.define,
+      entryPoints: [runtimeEntrypoint],
+      format: "esm",
+      logLevel: "silent",
+      platform: "node",
+      plugins: [
+        createVirtualRuntimeModulePlugin(createVirtualRuntimeSource()),
+        createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
+        createHeadlessExternalDependencyRecorderPlugin(externalDependencySpecifiers, this.#upstreamRoot)
+      ],
+      sourcemap: false,
+      treeShaking: true,
+      write: false
+    });
+    const outputText = result.outputFiles.map((outputFile) => outputFile.text).join("\n");
+    const remainingImportMetaEnvKeys = extractImportMetaEnvKeys(outputText);
+    if (unresolvedAliasSpecifiers.size > 0) {
+      throw new Error(`Unresolved Desktop aliases: ${Array.from(unresolvedAliasSpecifiers).sort().join(", ")}`);
+    }
+    if (remainingImportMetaEnvKeys.length > 0) {
+      throw new Error(`Unresolved import.meta.env keys: ${remainingImportMetaEnvKeys.join(", ")}`);
+    }
+
+    let probeDir: string | undefined;
+    try {
+      probeDir = await mkdtemp(path.join(getDesktopAppRoot(this.#upstreamRoot), ".matrix-threema-bridge-runtime-"));
+      const runtimeFile = path.join(probeDir, "headless-backend-runtime.mjs");
+      await writeFile(runtimeFile, outputText, "utf8");
+      return (await import(pathToFileURL(runtimeFile).href)) as Record<string, unknown>;
+    } finally {
+      if (probeDir !== undefined) {
+        await rm(probeDir, { recursive: true, force: true });
+      }
+    }
+
+  }
+}
+
+async function normalizePairingState(state: unknown): Promise<PairingState> {
+  if (!isPairingStateRecord(state)) {
+    throw new Error("Received invalid pairing state from headless backend runtime.");
+  }
+
+  if (state.state === "waiting-for-handshake") {
+    if (!("joinUri" in state) || typeof state.joinUri !== "string") {
+      throw new Error("Received waiting-for-handshake pairing state without join URI.");
+    }
+    return {
+      state: "waiting-for-handshake",
+      joinUri: state.joinUri,
+      qrCode: await createPairingQrCode(state.joinUri)
+    };
+  }
+
+  if (state.state === "nominated") {
+    if (!("rph" in state) || !isIterableNumberState(state.rph)) {
+      throw new Error("Received nominated pairing state without rendezvous path hash.");
+    }
+    const rph = Array.from(state.rph);
+    return {
+      state: "nominated",
+      rph,
+      emojis: rendezvousEmojisForBytes(rph)
+    };
+  }
+
+  return state as PairingState;
+}
+
+function isPairingStateRecord(state: unknown): state is { readonly state: string; readonly rph?: unknown } {
+  return typeof state === "object" && state !== null && "state" in state;
+}
+
+function isIterableNumberState(value: unknown): value is Iterable<number> {
+  return value instanceof Uint8Array || Array.isArray(value);
+}
+
+function createVirtualRuntimeSource(): string {
+  return `
+    import { MessageChannel as NodeMessageChannel } from "node:worker_threads";
+    import { readFileSync } from "node:fs";
+    import { Backend } from "~/common/dom/backend";
+    import { createEndpointService } from "~/common/dom/utils/endpoint";
+    import { TRANSFER_HANDLER } from "~/common/index";
+    import { PROXY_HANDLER } from "~/common/utils/endpoint";
+
+    if (globalThis.MessageChannel === undefined) {
+      globalThis.MessageChannel = NodeMessageChannel;
+    }
+
+    ${createHeadlessDesktopFactoryVirtualSource()}
+
+    let wasmPackagesInitialized = false;
+
+    function createLoggerFactory() {
+      return {
+        logger(tag, style) {
+          const prefix = style === undefined ? [tag] : [tag, style];
+          const format = (data) => [tag, ...data];
+          return {
+            prefix,
+            trace: (...data) => console.trace(...format(data)),
+            debug: (...data) => console.debug(...format(data)),
+            info: (...data) => console.info(...format(data)),
+            warn: (...data) => console.warn(...format(data)),
+            error: (...data) => console.error(...format(data)),
+            assert: (condition, ...data) => {
+              if (!condition) {
+                throw new Error(\`Assertion failed: \${format(data).join(" ")}\`);
+              }
+            },
+          };
+        },
+      };
+    }
+
+    function createUnsupportedFrontendService(serviceName) {
+      const target = { [TRANSFER_HANDLER]: PROXY_HANDLER };
+      return new Proxy(target, {
+        get(target_, property) {
+          if (property in target_) {
+            return target_[property];
+          }
+          if (property === "then" || typeof property === "symbol") {
+            return undefined;
+          }
+          return () => {
+            throw new Error(\`\${serviceName}.\${String(property)} is not available in the headless backend host\`);
+          };
+        },
+      });
+    }
+
+    function exposeFrontendEndpoint(endpoint, logging, label) {
+      const { local, remote } = endpoint.createEndpointPair();
+      endpoint.exposeProxy(createUnsupportedFrontendService(label), local, logging.logger(\`headless.\${label}\`));
+      return endpoint.transfer(remote, [remote]);
+    }
+
+    function createBackendInit(endpoint, logging) {
+      return endpoint.transfer(
+        {
+          electronEndpoint: exposeFrontendEndpoint(endpoint, logging, "electron"),
+          mediaEndpoint: exposeFrontendEndpoint(endpoint, logging, "media"),
+          notificationEndpoint: exposeFrontendEndpoint(endpoint, logging, "notification"),
+          systemDialogEndpoint: exposeFrontendEndpoint(endpoint, logging, "systemDialog"),
+          webRtcEndpoint: exposeFrontendEndpoint(endpoint, logging, "webRtc"),
+          systemInfo: {
+            os: "linux",
+            arch: process.arch,
+            locale: Intl.DateTimeFormat().resolvedOptions().locale,
+            isSafeStorageAvailable: false,
+          },
+        },
+        [],
+      );
+    }
+
+    function createLoadingStateSetup(endpoint, logging) {
+      const { local, remote } = endpoint.createEndpointPair();
+      const loadingStateSetup = {
+        loadingState: {
+          store: {
+            get currentValue() {
+              return { state: "created" };
+            },
+            subscribe() {
+              return () => {};
+            },
+            [TRANSFER_HANDLER]: PROXY_HANDLER,
+          },
+          updateState() {},
+          [TRANSFER_HANDLER]: PROXY_HANDLER,
+        },
+        [TRANSFER_HANDLER]: PROXY_HANDLER,
+      };
+      endpoint.exposeProxy(loadingStateSetup, local, logging.logger("headless.loading-state"));
+      return endpoint.transfer(remote, [remote]);
+    }
+
+    async function initializeWasmPackages(logging) {
+      if (wasmPackagesInitialized) {
+        return;
+      }
+
+      let libthreema;
+      try {
+        libthreema = await import("@threema/libthreema-wasm");
+      } catch (error) {
+        if (error?.code === "ERR_MODULE_NOT_FOUND" || error?.code === "MODULE_NOT_FOUND") {
+          return;
+        }
+        throw error;
+      }
+
+      if (typeof libthreema.initSync === "function") {
+        const moduleUrl = import.meta.resolve("@threema/libthreema-wasm");
+        libthreema.initSync({
+          module: readFileSync(new URL("libthreema_bg.wasm", moduleUrl)),
+        });
+      } else if (typeof libthreema.default === "function") {
+        await libthreema.default();
+      }
+
+      const log = logging.logger("libthreema");
+      libthreema.init(
+        { handle: (info) => log.error("PANIC!", info) },
+        {
+          debug: (...data) => log.debug(...data),
+          info: (...data) => log.info(...data),
+          warn: (...data) => log.warn(...data),
+          error: (...data) => log.error(...data),
+        },
+        "debug",
+      );
+      wasmPackagesInitialized = true;
+    }
+
+    function createDeviceLinkingSetup(endpoint, logging, options) {
+      const { local, remote } = endpoint.createEndpointPair();
+      const linkingState = {
+        store: {
+          get currentValue() {
+            return { state: "initializing" };
+          },
+          subscribe() {
+            return () => {};
+          },
+          [TRANSFER_HANDLER]: PROXY_HANDLER,
+        },
+        async updateState(state) {
+          await options.onPairingState?.(state);
+        },
+        [TRANSFER_HANDLER]: PROXY_HANDLER,
+      };
+      const deviceLinkingSetup = {
+        linkingState,
+        userPassword: Promise.resolve(options.keyStoragePassword),
+        oldProfilePassword: { value: async () => undefined },
+        continueWithoutRestoring: Promise.resolve(),
+        oppfConfig: new Promise(() => {}),
+        [TRANSFER_HANDLER]: PROXY_HANDLER,
+      };
+      endpoint.exposeProxy(deviceLinkingSetup, local, logging.logger("headless.device-linking"));
+      return endpoint.transfer(remote, [remote]);
+    }
+
+    export async function ${runtimeExportName}(options) {
+      const logging = createLoggerFactory();
+      await initializeWasmPackages(logging);
+      const endpoint = createEndpointService({ logging });
+      const factories = ${factoryExportName}({
+        appPath: options.profileDir,
+        hasIdentity: () => true,
+        loggerFactory: logging,
+      });
+      const services = { endpoint, logging };
+      const { local: localRecoveryEndpoint, remote: remoteRecoveryEndpoint } = endpoint.createEndpointPair();
+      const backendEndpoint = await Backend.createFromKeyStorage(
+        createBackendInit(endpoint, logging),
+        factories,
+        services,
+        options.keyStoragePassword,
+        createLoadingStateSetup(endpoint, logging),
+        endpoint.transfer(remoteRecoveryEndpoint, [remoteRecoveryEndpoint]),
+      );
+
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint };
+    }
+
+    export async function ${pairingRuntimeExportName}(options) {
+      const logging = createLoggerFactory();
+      await initializeWasmPackages(logging);
+      const endpoint = createEndpointService({ logging });
+      const factories = ${factoryExportName}({
+        appPath: options.profileDir,
+        hasIdentity: () => false,
+        loggerFactory: logging,
+      });
+      const services = { endpoint, logging };
+      const backendEndpoint = await Backend.createFromDeviceJoin(
+        createBackendInit(endpoint, logging),
+        factories,
+        services,
+        createDeviceLinkingSetup(endpoint, logging, options),
+        false,
+      );
+
+      return { backendEndpoint };
+    }
+  `;
+}
+
+function createVirtualRuntimeModulePlugin(source: string): Plugin {
+  return {
+    name: "headless-backend-runtime-entrypoint",
+    setup(buildContext) {
+      buildContext.onResolve({ filter: new RegExp(`^${escapeRegExp(runtimeEntrypoint)}$`) }, () => ({
+        namespace: "headless-backend-runtime",
+        path: runtimeEntrypoint
+      }));
+      buildContext.onLoad({ filter: /.*/, namespace: "headless-backend-runtime" }, () => ({
+        contents: source,
+        loader: "ts",
+        resolveDir: getDesktopAppRoot(buildContext.initialOptions.absWorkingDir ?? process.cwd())
+      }));
+    }
+  };
+}
+
+function createAliasBundlingPlugin(
+  aliases: readonly DesktopAliasMapping[],
+  resolvedAliasSpecifiers: Set<string>,
+  unresolvedAliasSpecifiers: Set<string>
+): Plugin {
+  return {
+    name: "headless-runtime-alias-bundler",
+    setup(buildContext) {
+      buildContext.onResolve({ filter: /^~\// }, async (args) => {
+        const resolvedPath = await resolveDesktopAliasImport(args.path, aliases);
+        if (resolvedPath === undefined) {
+          unresolvedAliasSpecifiers.add(args.path);
+          return { path: args.path, external: true };
+        }
+
+        resolvedAliasSpecifiers.add(args.path);
+        return { path: resolvedPath };
+      });
+    }
+  };
+}
+
+async function resolveDesktopAliasImport(
+  specifier: string,
+  aliases: readonly DesktopAliasMapping[]
+): Promise<string | undefined> {
+  const alias = aliases.find((mapping) => specifier === mapping.find || specifier.startsWith(`${mapping.find}/`));
+  if (alias === undefined) {
+    return undefined;
+  }
+
+  const suffix = specifier.slice(alias.find.length).replace(/^\//, "");
+  const basePath = suffix.length === 0 ? alias.replacement : path.join(alias.replacement, suffix);
+  const extensionAliasCandidates = createExtensionAliasCandidates(basePath);
+  const candidates = [
+    basePath,
+    ...extensionAliasCandidates,
+    `${basePath}.ts`,
+    `${basePath}.tsx`,
+    `${basePath}.js`,
+    `${basePath}.mjs`,
+    path.join(basePath, "index.ts"),
+    path.join(basePath, "index.tsx"),
+    path.join(basePath, "index.js"),
+    path.join(basePath, "index.mjs")
+  ];
+
+  for (const candidate of candidates) {
+    if (await fileExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+function createExtensionAliasCandidates(basePath: string): readonly string[] {
+  const extension = path.extname(basePath);
+  if (extension !== ".js" && extension !== ".mjs") {
+    return [];
+  }
+
+  return [`${basePath.slice(0, -extension.length)}.ts`, `${basePath.slice(0, -extension.length)}.tsx`];
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+
+    throw error;
+  }
+}
+
+function getDesktopAppRoot(upstreamRoot: string): string {
+  return path.join(upstreamRoot, "apps", "desktop");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

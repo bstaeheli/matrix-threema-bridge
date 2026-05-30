@@ -67,6 +67,7 @@ export class DesktopBackendRuntimeLoader {
     try {
       const result = await build({
         absWorkingDir: this.#upstreamRoot,
+        banner: { js: "const __headlessImportMetaGlob = () => ({});" },
         bundle: true,
         define: this.#buildWiring.define,
         entryPoints: [this.#entrypoint],

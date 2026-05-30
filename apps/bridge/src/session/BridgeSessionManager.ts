@@ -1,0 +1,219 @@
+import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
+import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
+import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+
+export type UserBridgeSessionStatus = "created" | "starting" | "running" | "stopped" | "error";
+
+export interface UserBridgeSessionSnapshot {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly profileDir: string;
+  readonly loginStatus: UserLogin["status"];
+  readonly sessionStatus: UserBridgeSessionStatus;
+  readonly lastError?: string;
+}
+
+export interface BridgeSessionManagerOptions {
+  readonly logins: UserLoginStore;
+  readonly clientFactory: (login: UserLogin) => ThreemaBridgeClient;
+  readonly keyStoragePasswordForLogin?: (login: UserLogin) => Promise<string>;
+}
+
+export class BridgeSessionManager implements ThreemaClientRegistry {
+  readonly #logins: UserLoginStore;
+  readonly #clientFactory: (login: UserLogin) => ThreemaBridgeClient;
+  readonly #keyStoragePasswordForLogin: (login: UserLogin) => Promise<string>;
+  readonly #sessions = new Map<string, UserBridgeSession>();
+
+  public constructor(options: BridgeSessionManagerOptions) {
+    this.#logins = options.logins;
+    this.#clientFactory = options.clientFactory;
+    this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (async () => "");
+  }
+
+  public async getOrCreateDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin> {
+    return (await this.#logins.getDefaultLogin(ownerMatrixUserId)) ??
+      (await this.#logins.createUserLogin({ ownerMatrixUserId }));
+  }
+
+  public async getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
+    const session = await this.#getSession(ownerMatrixUserId, loginId);
+    return session.client;
+  }
+
+  public async startSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
+    const login =
+      loginId === undefined
+        ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
+        : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
+    const session = this.#getOrCreateSession(login);
+    await session.start(await this.#keyStoragePasswordForLogin(login));
+    return session.snapshot();
+  }
+
+  public async stopSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
+    const login = await this.#getLoginForUser(ownerMatrixUserId, loginId);
+    if (login === undefined) {
+      return undefined;
+    }
+
+    const session = this.#sessions.get(login.loginId);
+    if (session === undefined) {
+      return {
+        ownerMatrixUserId: login.ownerMatrixUserId,
+        loginId: login.loginId,
+        profileDir: login.profileDir,
+        loginStatus: login.status,
+        sessionStatus: "stopped"
+      };
+    }
+
+    session.stop();
+    return session.snapshot();
+  }
+
+  public async reconnectSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
+    const stopped = await this.stopSession(ownerMatrixUserId, loginId);
+    const targetLoginId = loginId ?? stopped?.loginId;
+    return await this.startSession(ownerMatrixUserId, targetLoginId);
+  }
+
+  public async startStoredSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
+    const startedSessions: UserBridgeSessionSnapshot[] = [];
+    for (const login of await this.#logins.listUserLogins()) {
+      if (login.status !== "paired") {
+        continue;
+      }
+      startedSessions.push(await this.startSession(login.ownerMatrixUserId, login.loginId));
+    }
+    return startedSessions;
+  }
+
+  public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
+    const snapshots: UserBridgeSessionSnapshot[] = [];
+    for (const session of this.#sessions.values()) {
+      session.stop();
+      snapshots.push(session.snapshot());
+    }
+    return snapshots;
+  }
+
+  public async getStatus(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
+    const login = await this.#getLoginForUser(ownerMatrixUserId, loginId);
+    if (login === undefined) {
+      return undefined;
+    }
+
+    return this.#sessions.get(login.loginId)?.snapshot() ?? {
+      ownerMatrixUserId: login.ownerMatrixUserId,
+      loginId: login.loginId,
+      profileDir: login.profileDir,
+      loginStatus: login.status,
+      sessionStatus: "stopped"
+    };
+  }
+
+  public async listStatuses(ownerMatrixUserId?: string): Promise<readonly UserBridgeSessionSnapshot[]> {
+    const logins = await this.#logins.listUserLogins(ownerMatrixUserId);
+    return logins.map(
+      (login) =>
+        this.#sessions.get(login.loginId)?.snapshot() ?? {
+          ownerMatrixUserId: login.ownerMatrixUserId,
+          loginId: login.loginId,
+          profileDir: login.profileDir,
+          loginStatus: login.status,
+          sessionStatus: "stopped" as const
+        }
+    );
+  }
+
+  async #getSession(ownerMatrixUserId: string, loginId: string): Promise<UserBridgeSession> {
+    return this.#getOrCreateSession(await this.#requireOwnedLogin(ownerMatrixUserId, loginId));
+  }
+
+  async #getLoginForUser(ownerMatrixUserId: string, loginId?: string): Promise<UserLogin | undefined> {
+    if (loginId !== undefined) {
+      return await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
+    }
+    return await this.#logins.getDefaultLogin(ownerMatrixUserId);
+  }
+
+  async #requireOwnedLogin(ownerMatrixUserId: string, loginId: string): Promise<UserLogin> {
+    const login = await this.#logins.getUserLogin(loginId);
+    if (login === undefined || login.ownerMatrixUserId !== ownerMatrixUserId) {
+      throw new BridgeSessionOwnershipError(ownerMatrixUserId, loginId);
+    }
+    return login;
+  }
+
+  #getOrCreateSession(login: UserLogin): UserBridgeSession {
+    const existing = this.#sessions.get(login.loginId);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const session = new UserBridgeSession(login, this.#clientFactory(login));
+    this.#sessions.set(login.loginId, session);
+    return session;
+  }
+}
+
+export class UserBridgeSession {
+  readonly #login: UserLogin;
+  readonly #client: ThreemaBridgeClient;
+  #status: UserBridgeSessionStatus = "created";
+  #lastError: string | undefined;
+
+  public constructor(login: UserLogin, client: ThreemaBridgeClient) {
+    this.#login = login;
+    this.#client = client;
+  }
+
+  public get client(): ThreemaBridgeClient {
+    return this.#client;
+  }
+
+  public async start(keyStoragePassword: string): Promise<void> {
+    if (this.#status === "running" || this.#status === "starting") {
+      return;
+    }
+
+    this.#status = "starting";
+    this.#lastError = undefined;
+    try {
+      if (await this.#client.hasIdentity()) {
+        await this.#client.loadExistingIdentity({ keyStoragePassword });
+        this.#status = "running";
+        return;
+      }
+
+      this.#status = "created";
+    } catch (error) {
+      this.#status = "error";
+      this.#lastError = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
+
+  public stop(): void {
+    this.#status = "stopped";
+  }
+
+  public snapshot(): UserBridgeSessionSnapshot {
+    return {
+      ownerMatrixUserId: this.#login.ownerMatrixUserId,
+      loginId: this.#login.loginId,
+      profileDir: this.#login.profileDir,
+      loginStatus: this.#login.status,
+      sessionStatus: this.#status,
+      lastError: this.#lastError
+    };
+  }
+}
+
+export class BridgeSessionOwnershipError extends Error {
+  public constructor(ownerMatrixUserId: string, loginId: string) {
+    super(`Login ${loginId} is not owned by Matrix user ${ownerMatrixUserId}`);
+    this.name = "BridgeSessionOwnershipError";
+  }
+}

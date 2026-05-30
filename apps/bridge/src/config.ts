@@ -13,7 +13,11 @@ const configSchema = z.object({
     address: urlString,
     hostname: z.string().min(1),
     port: z.number().int().positive(),
-    registration: z.string().min(1)
+    registration: z.string().min(1),
+    as_token: z.string().min(1),
+    hs_token: z.string().min(1),
+    sender_localpart: z.string().min(1).default("threemabot"),
+    id: z.string().min(1).default("matrix-threema-bridge")
   }),
   database: z.object({
     type: z.enum(["postgres", "sqlite"]),
@@ -23,6 +27,7 @@ const configSchema = z.object({
     username_template: z.string().min(1),
     displayname_template: z.string().min(1),
     command_prefix: z.string().min(1),
+    allowed_users: z.array(z.string().min(1)).optional(),
     management_room_text: z.object({
       welcome: z.string().min(1)
     })
@@ -44,4 +49,22 @@ export async function loadConfig(configPath: string): Promise<BridgeConfig> {
   const parsedConfig: unknown = parse(rawConfig);
 
   return configSchema.parse(parsedConfig);
+}
+
+/**
+ * Creates a matcher function based on the allowed_users patterns from config.
+ * Supports simple glob patterns: `*` matches any characters within a segment.
+ * If no patterns are provided, all users are allowed.
+ */
+export function createAllowedUserMatcher(patterns: readonly string[] | undefined): (matrixUserId: string) => boolean {
+  if (patterns === undefined || patterns.length === 0) {
+    return () => true;
+  }
+
+  const regexes = patterns.map((pattern) => {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`);
+  });
+
+  return (matrixUserId: string) => regexes.some((regex) => regex.test(matrixUserId));
 }

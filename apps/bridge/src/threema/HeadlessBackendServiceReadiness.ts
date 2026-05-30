@@ -25,6 +25,10 @@ export interface HeadlessBackendServiceReadinessReport {
   readonly ready: boolean;
 }
 
+export interface HeadlessBackendServiceReadinessOptions {
+  readonly upstreamFactoryDelegationReady?: boolean;
+}
+
 const implementedMembers = new Map<string, Omit<HeadlessBackendMemberReadinessReport, "member">>([
   [
     "BackendInit.electronEndpoint",
@@ -201,11 +205,12 @@ const upstreamFactoryMembers = new Set([
 
 export function assessHeadlessBackendServiceReadiness(
   contracts: HeadlessBackendContractInventory,
-  factoryInventory?: HeadlessBackendFactoryInventory
+  factoryInventory?: HeadlessBackendFactoryInventory,
+  options: HeadlessBackendServiceReadinessOptions = {}
 ): HeadlessBackendServiceReadinessReport {
   const factorySources = new Map(factoryInventory?.sources.map((source) => [source.member, source]));
   const members = contracts.requiredHeadlessImplementations.map((member) =>
-    createMemberReadinessReport(member, factorySources)
+    createMemberReadinessReport(member, factorySources, options.upstreamFactoryDelegationReady === true)
   );
   const implemented = members
     .filter((member) => member.readiness === "implemented")
@@ -234,7 +239,8 @@ export function assessHeadlessBackendServiceReadiness(
 
 function createMemberReadinessReport(
   member: string,
-  factorySources: ReadonlyMap<string, HeadlessBackendFactorySource>
+  factorySources: ReadonlyMap<string, HeadlessBackendFactorySource>,
+  upstreamFactoryDelegationReady: boolean
 ): HeadlessBackendMemberReadinessReport {
   const implemented = implementedMembers.get(member);
   if (implemented !== undefined) {
@@ -248,6 +254,15 @@ function createMemberReadinessReport(
 
   if (upstreamFactoryMembers.has(member)) {
     const factorySource = factorySources.get(member);
+    if (upstreamFactoryDelegationReady && factorySource?.available === true) {
+      return {
+        member,
+        readiness: "implemented",
+        implementation: `Headless runtime delegates to upstream ${factorySource.implementation} at ${factorySource.sourceFile}`,
+        risk: "high"
+      };
+    }
+
     return {
       member,
       readiness: "upstream-factory-required",

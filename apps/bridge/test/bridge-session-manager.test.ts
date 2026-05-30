@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BridgeSessionManager, BridgeSessionOwnershipError } from "../src/session/BridgeSessionManager.js";
+import { GracefulShutdown } from "../src/session/GracefulShutdown.js";
+import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
+import type {
+  LoadedThreemaIdentity,
+  LoadExistingIdentityOptions,
+  SendTextMessageOptions,
+  StartPairingOptions,
+  ThreemaBridgeClient
+} from "../src/threema/ThreemaBridgeClient.js";
+
+class FakeSessionClient implements ThreemaBridgeClient {
+  public loadCalls: LoadExistingIdentityOptions[] = [];
+  public sentTexts: SendTextMessageOptions[] = [];
+
+  public constructor(private readonly identityExists: boolean) {}
+
+  public async hasIdentity(): Promise<boolean> {
+    return this.identityExists;
+  }
+
+  public async loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
+    this.loadCalls.push(options);
+    return { profileDir: "profiles/fake" };
+  }
+
+  public async startPairing(_options: StartPairingOptions) {
+    throw new Error("not used");
+  }
+
+  public async sendTextMessage(options: SendTextMessageOptions) {
+    this.sentTexts.push(options);
+    return { threemaMessageId: `msg-${this.sentTexts.length}` };
+  }
+}
+
+test("manages one runtime session per Matrix-owned login", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  const aliceLogin = await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const bobLogin = await logins.createUserLogin({ ownerMatrixUserId: "@bob:localhost", loginId: "bob-login" });
+  const clients = new Map<string, FakeSessionClient>();
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: (login) => {
+      const client = new FakeSessionClient(true);
+      clients.set(login.loginId, client);
+      return client;
+    },
+    keyStoragePasswordForLogin: async (login) => `password:${login.loginId}`
+  });
+
+  const aliceStatus = await manager.startSession("@alice:localhost", aliceLogin.loginId);
+  const bobStatus = await manager.startSession("@bob:localhost", bobLogin.loginId);
+
+  assert.equal(aliceStatus.sessionStatus, "running");
+  assert.equal(bobStatus.sessionStatus, "running");
+  assert.deepEqual(clients.get("alice-login")?.loadCalls, [{ keyStoragePassword: "password:alice-login" }]);
+  assert.deepEqual(clients.get("bob-login")?.loadCalls, [{ keyStoragePassword: "password:bob-login" }]);
+  assert.equal(await manager.getClient("@alice:localhost", "alice-login"), clients.get("alice-login"));
+  await assert.rejects(manager.getClient("@alice:localhost", "bob-login"), BridgeSessionOwnershipError);
+});
+
+test("reports created, stopped, and error session states", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => new FakeSessionClient(false)
+  });
+
+  assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "stopped");
+  assert.equal((await manager.startSession("@alice:localhost"))?.sessionStatus, "created");
+  assert.equal((await manager.stopSession("@alice:localhost"))?.sessionStatus, "stopped");
+
+  const failingManager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => ({
+      async hasIdentity() {
+        return true;
+      },
+      async loadExistingIdentity() {
+        throw new Error("keystorage failed");
+      },
+      async startPairing() {
+        throw new Error("not used");
+      },
+      async sendTextMessage() {
+        throw new Error("not used");
+      }
+    })
+  });
+
+  await assert.rejects(failingManager.startSession("@alice:localhost"), /keystorage failed/);
+  const status = await failingManager.getStatus("@alice:localhost");
+  assert.equal(status?.sessionStatus, "error");
+  assert.equal(status?.lastError, "keystorage failed");
+});
+
+test("restores paired sessions at startup and stops runtime sessions on shutdown", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  const aliceLogin = await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const bobLogin = await logins.createUserLogin({ ownerMatrixUserId: "@bob:localhost", loginId: "bob-login" });
+  await logins.updateUserLoginStatus(aliceLogin.loginId, "paired");
+  await logins.updateUserLoginStatus(bobLogin.loginId, "created");
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => new FakeSessionClient(true)
+  });
+
+  assert.deepEqual(
+    (await manager.startStoredSessions()).map((status) => ({
+      loginId: status.loginId,
+      sessionStatus: status.sessionStatus
+    })),
+    [{ loginId: "alice-login", sessionStatus: "running" }]
+  );
+  assert.deepEqual(
+    (await manager.stopAllSessions()).map((status) => ({
+      loginId: status.loginId,
+      sessionStatus: status.sessionStatus
+    })),
+    [{ loginId: "alice-login", sessionStatus: "stopped" }]
+  );
+});
+
+test("runs graceful shutdown tasks in reverse order and reports failures", async () => {
+  const shutdown = new GracefulShutdown();
+  const calls: string[] = [];
+  shutdown.addTask({
+    name: "first",
+    run: () => {
+      calls.push("first");
+    }
+  });
+  shutdown.addTask({
+    name: "second",
+    run: () => {
+      calls.push("second");
+      throw new Error("second failed");
+    }
+  });
+
+  assert.deepEqual(await shutdown.run(), [
+    { taskName: "second", ok: false, error: "second failed" },
+    { taskName: "first", ok: true }
+  ]);
+  assert.deepEqual(calls, ["second", "first"]);
+  assert.throws(
+    () => shutdown.addTask({ name: "late", run: () => undefined }),
+    /Cannot add shutdown tasks/
+  );
+});

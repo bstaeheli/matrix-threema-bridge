@@ -6,8 +6,15 @@ import { test } from "node:test";
 import { ThreemaDesktopAdapter } from "../src/threema/ThreemaDesktopAdapter.js";
 import {
   NoThreemaIdentityError,
+  type PairingQrCode,
   ThreemaBackendIntegrationBlockedError
 } from "../src/threema/ThreemaBridgeClient.js";
+
+const fixtureQrCode: PairingQrCode = {
+  payload: "threema://join-fixture",
+  svg: "<svg />",
+  terminal: "terminal qr"
+};
 
 test("returns false when no Threema key storage exists in the profile", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
@@ -80,6 +87,9 @@ test("reports the exact upstream blocker for loading an existing identity", asyn
         async loadExistingIdentity(options) {
           loadAttemptProfileDir = options.profileDir;
           throw new ThreemaBackendIntegrationBlockedError("Backend.createFromKeyStorage is not wired");
+        },
+        async startPairing() {
+          throw new Error("not used");
         }
       }
     });
@@ -89,6 +99,49 @@ test("reports the exact upstream blocker for loading an existing identity", asyn
       message: /Backend\.createFromKeyStorage/
     });
     assert.equal(loadAttemptProfileDir, profileDir);
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});
+
+test("starts pairing through the headless backend host", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+  let pairingAttemptProfileDir: string | undefined;
+
+  try {
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      backendHost: {
+        async loadExistingIdentity() {
+          throw new Error("not used");
+        },
+        async startPairing(options) {
+          pairingAttemptProfileDir = options.profileDir;
+          await options.onPairingState?.({
+            state: "waiting-for-handshake",
+            joinUri: "threema://join-fixture",
+            qrCode: fixtureQrCode
+          });
+          return {
+            profileDir: options.profileDir,
+            states: [{ state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }]
+          };
+        }
+      }
+    });
+
+    const observedStates: unknown[] = [];
+    assert.deepEqual(
+      await adapter.startPairing({ keyStoragePassword: "", onPairingState: (state) => observedStates.push(state) }),
+      {
+        profileDir,
+        states: [{ state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }]
+      }
+    );
+    assert.equal(pairingAttemptProfileDir, profileDir);
+    assert.deepEqual(observedStates, [
+      { state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }
+    ]);
   } finally {
     await rm(profileDir, { recursive: true, force: true });
   }

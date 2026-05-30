@@ -23,8 +23,9 @@ REGISTRATION_DEST="$APPSERVICES_DIR/registration.yaml"
 if [ ! -f "$REGISTRATION_SOURCE" ]; then
   echo "ERROR: Registration file not found: $REGISTRATION_SOURCE"
   echo ""
-  echo "Generate it first by starting the bridge once:"
-  echo "  node apps/bridge/dist/index.js --config dev/config/bridge.dev.yaml --generate-registration"
+  echo "Generate it first by running:"
+  echo "  cd apps/bridge && npx tsx src/main.ts --generate-registration"
+  echo "  # or after build: node apps/bridge/dist/main.js --generate-registration"
   echo ""
   echo "Usage: $0 [path/to/registration.yaml]"
   exit 1

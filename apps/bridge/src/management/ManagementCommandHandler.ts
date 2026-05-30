@@ -1,0 +1,175 @@
+import type { PairingState, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+
+export interface ManagementCommandEvent {
+  readonly roomId: string;
+  readonly sender: string;
+  readonly body: string;
+}
+
+export interface ManagementMessenger {
+  sendNotice(roomId: string, body: string): Promise<void>;
+  sendImage(roomId: string, image: ManagementImageMessage): Promise<void>;
+}
+
+export interface ManagementImageMessage {
+  readonly body: string;
+  readonly contentType: string;
+  readonly data: string;
+  readonly textFallback: string;
+}
+
+export interface ManagementCommandHandlerOptions {
+  readonly commandPrefix: string;
+  readonly clientForUser: (matrixUserId: string) => Promise<ThreemaBridgeClient>;
+  readonly messenger: ManagementMessenger;
+  readonly keyStoragePasswordForUser?: (matrixUserId: string) => Promise<string>;
+  readonly statusForUser?: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
+  readonly stopPairingForUser?: (matrixUserId: string) => Promise<boolean>;
+}
+
+export interface ManagementUserStatus {
+  readonly loginId: string;
+  readonly loginStatus: string;
+  readonly sessionStatus: string;
+  readonly lastError?: string;
+}
+
+export class ManagementCommandHandler {
+  readonly #commandPrefix: string;
+  readonly #clientForUser: (matrixUserId: string) => Promise<ThreemaBridgeClient>;
+  readonly #messenger: ManagementMessenger;
+  readonly #keyStoragePasswordForUser: (matrixUserId: string) => Promise<string>;
+  readonly #statusForUser: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
+  readonly #stopPairingForUser: (matrixUserId: string) => Promise<boolean>;
+
+  public constructor(options: ManagementCommandHandlerOptions) {
+    this.#commandPrefix = options.commandPrefix;
+    this.#clientForUser = options.clientForUser;
+    this.#messenger = options.messenger;
+    this.#keyStoragePasswordForUser = options.keyStoragePasswordForUser ?? (async () => "");
+    this.#statusForUser = options.statusForUser ?? (async () => undefined);
+    this.#stopPairingForUser = options.stopPairingForUser ?? (async () => false);
+  }
+
+  public async handle(event: ManagementCommandEvent): Promise<boolean> {
+    const command = this.#parseCommand(event.body);
+    if (command === undefined) {
+      return false;
+    }
+
+    if (command === "pair") {
+      await this.#startPairing(event);
+      return true;
+    }
+
+    if (command === "help") {
+      await this.#sendHelp(event.roomId);
+      return true;
+    }
+
+    if (command === "status") {
+      await this.#sendStatus(event);
+      return true;
+    }
+
+    if (command === "stop-pairing") {
+      await this.#stopPairing(event);
+      return true;
+    }
+
+    await this.#messenger.sendNotice(event.roomId, `Unknown command: ${this.#commandPrefix} ${command}`);
+    return true;
+  }
+
+  async #sendHelp(roomId: string): Promise<void> {
+    await this.#messenger.sendNotice(
+      roomId,
+      [
+        "Threema bridge commands:",
+        `${this.#commandPrefix} help - show this help`,
+        `${this.#commandPrefix} status - show your login/session status`,
+        `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
+        `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`
+      ].join("\n")
+    );
+  }
+
+  async #sendStatus(event: ManagementCommandEvent): Promise<void> {
+    const status = await this.#statusForUser(event.sender);
+    if (status === undefined) {
+      await this.#messenger.sendNotice(event.roomId, "No Threema login exists for your Matrix user yet.");
+      return;
+    }
+
+    await this.#messenger.sendNotice(
+      event.roomId,
+      [
+        `Threema login: ${status.loginId}`,
+        `Login status: ${status.loginStatus}`,
+        `Session status: ${status.sessionStatus}`,
+        ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`])
+      ].join("\n")
+    );
+  }
+
+  async #stopPairing(event: ManagementCommandEvent): Promise<void> {
+    if (await this.#stopPairingForUser(event.sender)) {
+      await this.#messenger.sendNotice(event.roomId, "Threema pairing was stopped.");
+      return;
+    }
+
+    await this.#messenger.sendNotice(event.roomId, "No active cancellable Threema pairing attempt is running.");
+  }
+
+  async #startPairing(event: ManagementCommandEvent): Promise<void> {
+    const client = await this.#clientForUser(event.sender);
+    await this.#messenger.sendNotice(
+      event.roomId,
+      "Starting Threema pairing. This development flow requires the Threema Sandbox app/account."
+    );
+
+    await client.startPairing({
+      keyStoragePassword: await this.#keyStoragePasswordForUser(event.sender),
+      onPairingState: async (state) => this.#sendPairingState(event.roomId, state)
+    });
+  }
+
+  async #sendPairingState(roomId: string, state: PairingState): Promise<void> {
+    if (state.state === "waiting-for-handshake") {
+      await this.#messenger.sendImage(roomId, {
+        body: "Threema pairing QR code.svg",
+        contentType: "image/svg+xml",
+        data: state.qrCode.svg,
+        textFallback: "Scan this QR code with the Threema Sandbox app to pair this Matrix login."
+      });
+      return;
+    }
+
+    if (state.state === "nominated") {
+      await this.#messenger.sendNotice(
+        roomId,
+        `Compare this emoji set with the three sets shown on the phone and select the matching one: ${state.emojis
+          .map((emoji) => emoji.emoji)
+          .join(" ")}`
+      );
+      return;
+    }
+
+    if (state.state === "error") {
+      await this.#messenger.sendNotice(roomId, `Threema pairing failed: ${state.message}`);
+      return;
+    }
+
+    await this.#messenger.sendNotice(roomId, `Threema pairing state: ${state.state}`);
+  }
+
+  #parseCommand(body: string): string | undefined {
+    const normalized = body.trim().replace(/\s+/g, " ");
+    const prefix = `${this.#commandPrefix} `;
+    if (!normalized.startsWith(prefix)) {
+      return undefined;
+    }
+
+    return normalized.slice(prefix.length).split(" ")[0]?.toLowerCase();
+  }
+}

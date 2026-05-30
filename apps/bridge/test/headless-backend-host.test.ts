@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { HeadlessThreemaBackendHost } from "../src/threema/HeadlessThreemaBackendHost.js";
-import { ThreemaBackendIntegrationBlockedError } from "../src/threema/ThreemaBridgeClient.js";
+import type { PairingState } from "../src/threema/ThreemaBridgeClient.js";
 
 test("preflight reports missing upstream files", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "empty-threema-upstream-"));
@@ -33,7 +33,7 @@ test("preflight detects the current worker/proxy integration blockers", async ()
 
     assert.equal(report.missingFiles.length, 0);
     assert.equal(report.missingPatterns.length, 0);
-    assert.equal(report.ready, false);
+    assert.equal(report.ready, true);
     assert.deepEqual(report.buildWiring.requiredImportMetaEnvKeys, ["BUILD_HASH", "BUILD_VARIANT"]);
     assert.equal(report.buildWiring.missingImportMetaEnvKeys.length, 0);
     assert.equal(report.buildWiring.appliedToRuntimeLoader, true);
@@ -44,7 +44,7 @@ test("preflight detects the current worker/proxy integration blockers", async ()
     assert.ok(report.serviceReadiness.implementedMembers.includes("FactoriesForBackend.hasIdentity"));
     assert.ok(report.serviceReadiness.implementedMembers.includes("BackendInit.electronEndpoint"));
     assert.ok(report.serviceReadiness.implementedMembers.includes("ServicesForBackendController.endpoint"));
-    assert.ok(report.serviceReadiness.pendingMembers.includes("FactoriesForBackend.keyStorage"));
+    assert.ok(report.serviceReadiness.implementedMembers.includes("FactoriesForBackend.keyStorage"));
     assert.deepEqual(report.factoryDelegation.availableMembers, [
       "FactoriesForBackend.compressor",
       "FactoriesForBackend.db",
@@ -65,9 +65,9 @@ test("preflight detects the current worker/proxy integration blockers", async ()
         ?.profileScopedPaths[0],
       path.join(profileDir, "data", "files")
     );
-    assert.equal(report.serviceReadiness.ready, false);
+    assert.equal(report.serviceReadiness.ready, true);
     assert.doesNotMatch(report.blockers.join(" "), /runtime bundler\/loader/);
-    assert.match(report.blockers.join(" "), /upstream contract members/);
+    assert.deepEqual(report.blockers, []);
     assert.match(
       report.serviceReadiness.members.find((member) => member.member === "FactoriesForBackend.keyStorage")
         ?.implementation ?? "",
@@ -78,19 +78,50 @@ test("preflight detects the current worker/proxy integration blockers", async ()
   }
 });
 
-test("loadExistingIdentity reports Backend.createFromKeyStorage blockers", async () => {
+test("loadExistingIdentity calls Backend.createFromKeyStorage through the headless runtime", async () => {
   const upstreamRoot = await createMinimalUpstreamFixture();
 
   try {
     const host = new HeadlessThreemaBackendHost({ upstreamRoot });
 
-    await assert.rejects(
-      host.loadExistingIdentity({ profileDir: "profiles/login-1", keyStoragePassword: "" }),
-      {
-        name: ThreemaBackendIntegrationBlockedError.name,
-        message: /Factory adapter boundary ready: true/
-      }
-    );
+    assert.deepEqual(await host.loadExistingIdentity({ profileDir: "profiles/login-1", keyStoragePassword: "" }), {
+      profileDir: "profiles/login-1"
+    });
+  } finally {
+    await rm(upstreamRoot, { recursive: true, force: true });
+  }
+});
+
+test("startPairing calls Backend.createFromDeviceJoin through the headless runtime", async () => {
+  const upstreamRoot = await createMinimalUpstreamFixture();
+
+  try {
+    const host = new HeadlessThreemaBackendHost({ upstreamRoot });
+    const observedStates: PairingState[] = [];
+
+    const result = await host.startPairing({
+      keyStoragePassword: "secret",
+      onPairingState: (state) => observedStates.push(state),
+      profileDir: "profiles/login-1"
+    });
+
+    assert.equal(result.profileDir, "profiles/login-1");
+    const handshakeState = observedStates[0];
+    assert.equal(handshakeState?.state, "waiting-for-handshake");
+    assert.equal(handshakeState?.joinUri, "threema://join-fixture");
+    assert.equal(handshakeState?.qrCode.payload, "threema://join-fixture");
+    assert.match(handshakeState?.qrCode.svg, /<svg/);
+    assert.equal(typeof handshakeState?.qrCode.terminal, "string");
+    assert.deepEqual(observedStates[1], {
+      state: "nominated",
+      rph: [0, 1, 127],
+      emojis: [
+        { codepoints: ["1F435"], emoji: "🐵" },
+        { codepoints: ["1F436"], emoji: "🐶" },
+        { codepoints: ["1F463"], emoji: "👣" }
+      ]
+    });
+    assert.deepEqual(result.states, observedStates);
   } finally {
     await rm(upstreamRoot, { recursive: true, force: true });
   }
@@ -111,7 +142,25 @@ async function createMinimalUpstreamFixture(): Promise<string> {
       "  readonly hasIdentity: () => boolean;",
       "  readonly keyStorage: () => KeyStorage;",
       "}",
-      "class Backend { static async createFromKeyStorage() { return import.meta.env.BUILD_VARIANT; } }"
+      "export class Backend {",
+      "  static hasIdentity() { return true; }",
+      "  static async createFromKeyStorage(init, factories, services, keyStoragePassword, loadingStateSetup) {",
+      "    void import.meta.env.BUILD_VARIANT;",
+      "    const { loadingState } = services.endpoint.wrap(loadingStateSetup);",
+      "    loadingState.updateState({ state: 'fixture-loaded', passwordLength: keyStoragePassword.length });",
+      "    factories.keyStorage({ crypto: {}, electron: {}, logging: services.logging, systemInfo: init.systemInfo }, services.logging.logger('key-storage'));",
+      "    return {};",
+      "  }",
+      "  static async createFromDeviceJoin(init, factories, services, deviceLinkingSetup) {",
+      "    void init;",
+      "    void factories;",
+      "    const { linkingState, userPassword } = services.endpoint.wrap(deviceLinkingSetup);",
+      "    await linkingState.updateState({ state: 'waiting-for-handshake', joinUri: 'threema://join-fixture' });",
+      "    await linkingState.updateState({ state: 'nominated', rph: new Uint8Array([0, 1, 127]) });",
+      "    await userPassword;",
+      "    return {};",
+      "  }",
+      "}"
     ].join("\n")
   );
   await writeFixture(
@@ -129,6 +178,32 @@ async function createMinimalUpstreamFixture(): Promise<string> {
     upstreamRoot,
     path.join("apps", "desktop", "src", "common", "network", "protobuf", "index.ts"),
     "export function createEndpointService() {}"
+  );
+  await writeFixture(
+    upstreamRoot,
+    path.join("apps", "desktop", "src", "common", "dom", "utils", "endpoint.ts"),
+    [
+      "export function createEndpointService({ logging }) {",
+      "  return {",
+      "    createEndpointPair() { const endpoint = {}; return { local: endpoint, remote: endpoint }; },",
+      "    exposeProxy(target, endpoint) { endpoint.target = target; },",
+      "    wrap(endpoint) { return endpoint.target ?? {}; },",
+      "    transfer(value) { return value; },",
+      "    logging,",
+      "  };",
+      "}",
+      "export function ensureEndpoint(endpoint) { return endpoint; }"
+    ].join("\n")
+  );
+  await writeFixture(
+    upstreamRoot,
+    path.join("apps", "desktop", "src", "common", "index.ts"),
+    "export const TRANSFER_HANDLER = Symbol('endpoint-transfer-handler');"
+  );
+  await writeFixture(
+    upstreamRoot,
+    path.join("apps", "desktop", "src", "common", "utils", "endpoint.ts"),
+    "export const PROXY_HANDLER = Symbol('proxy-handler');"
   );
   await writeFixture(
     upstreamRoot,

@@ -66,6 +66,11 @@ Database requirements:
   locking behavior.
 - Include `owner_matrix_user_id` and `login_id` in user-specific records.
 
+Current implementation status: bridge metadata now has SQL-backed stores for user logins, remote users,
+portals, and event mappings. PostgreSQL is covered against the devcontainer database, SQLite is covered
+for local development, and SQL access stays behind storage interfaces so routers stay database-dialect
+neutral.
+
 ## Gate-Based Validation Strategy
 
 The implementation must proceed through explicit Go/No-Go gates. A gate failure means the agent must
@@ -196,14 +201,17 @@ Goal: Start the Matrix Application Service side without Threema integration.
 Tasks:
 
 1. Add `matrix-appservice-bridge`.
-2. Initialize the Application Service listener.
-3. Support registration file generation or provide a documented registration template.
-4. Add bridge bot.
-5. Add per-user management room handling.
+2. Initialize the Application Service listener. The bridge now has a `matrix-appservice-bridge`
+   adapter that maps AppService events into `MatrixAppServiceRuntime`; full Synapse reachability remains
+   an environment-level integration test.
+3. Support registration file generation or provide a documented registration template. Implemented via
+   `createMatrixAppServiceRegistration*`.
+4. Add bridge bot. Bot-intent adapter sends notices and QR media.
+5. Add per-user management room handling. Management commands are dispatched per sender.
 6. Implement initial admin commands:
-   - `!threema status`
-   - `!threema help`
-7. Validate allowed users.
+   - `!threema status` implemented
+   - `!threema help` implemented
+7. Validate allowed users. `MatrixAppServiceRuntime` rejects unauthorized senders before routing.
 
 Success criteria:
 
@@ -284,16 +292,16 @@ Goal: Manage multiple independent Threema sessions.
 
 Tasks:
 
-1. Implement `BridgeSessionManager`.
-2. Implement `UserBridgeSession`.
-3. Ensure one runtime session per linked Matrix user.
+1. Implement `BridgeSessionManager`. Implemented.
+2. Implement `UserBridgeSession`. Implemented.
+3. Ensure one runtime session per linked Matrix user. Implemented per Matrix-owned login.
 4. Add session lifecycle:
-   - create
-   - load
-   - start
-   - stop
-   - reconnect
-5. Add status reporting per user.
+   - create implemented through login store
+   - load implemented via `ThreemaBridgeClient.loadExistingIdentity`
+   - start implemented
+   - stop implemented
+   - reconnect implemented
+5. Add status reporting per user. Implemented and wired to `!threema status`.
 
 Success criteria:
 
@@ -310,14 +318,20 @@ Tasks:
 1. Use existing Threema Desktop device join logic.
 2. Implement a headless `DeviceLinkingSetup`.
 3. Expose pairing through `!threema pair`.
-4. Return QR code, pairing URL, or equivalent pairing data in the user's management room.
+4. Return a QR code in the user's management room/admin channel. The raw join URI is secret
+   transport material and must not be exposed as the primary UX or written to structured logs.
+   Development pairing uses Threema's sandbox/test infrastructure and therefore requires a
+   Sandbox-capable mobile app/account; do not switch the MVP test setup to live infrastructure.
+   If no Sandbox-capable device is available, keep the real G4 proof blocked and continue bridge-side
+   development with fake/simulated pairing states.
 5. Store the resulting Threema profile in that user's profile directory.
 6. Handle pairing failure states:
    - expired pairing
    - cancellation
    - network failure
    - invalid or incompatible pairing data
-7. Add `!threema stop-pairing`.
+7. Add `!threema stop-pairing`. Implemented as management UX; real cancellation depends on the
+   underlying Threema pairing operation exposing a cancellable handle.
 
 Success criteria:
 
@@ -333,12 +347,15 @@ Goal: Bridge incoming Threema 1:1 text messages to Matrix.
 Tasks:
 
 1. Identify the existing Threema Desktop event source for new messages.
-2. Normalize incoming text messages into a bridge-owned event type.
+2. Normalize incoming text messages into a bridge-owned event type. A fake-input router now covers
+   the bridge-owned core for incoming text.
 3. Resolve the owner Matrix user from the active Threema session.
 4. Create or reuse the Matrix room for the owner's Threema conversation.
 5. Create or reuse a ghost user for the Threema contact.
-6. Send the message to Matrix using `matrix-appservice-bridge` intents.
-7. Store event mappings.
+6. Send the message to Matrix using the bridge-owned AppService intent adapter. The fake E2E path now
+   creates direct rooms from the ghost intent and sends incoming text as the ghost user.
+7. Store event mappings. The fake-input router records Matrix/Threema mappings after Matrix send, and
+   the mapping can be persisted through the SQL-backed event store.
 
 Success criteria:
 
@@ -352,13 +369,15 @@ Goal: Bridge Matrix text messages to Threema.
 
 Tasks:
 
-1. Receive Matrix `m.room.message` events.
-2. Ignore bridge bot events.
-3. Ignore ghost user events.
+1. Receive Matrix `m.room.message` events. `MatrixAppServiceRuntime` now dispatches AppService-style
+   Matrix events to management commands or outgoing text routing.
+2. Ignore bridge bot events. Covered before outgoing routing.
+3. Ignore ghost user events. Covered before outgoing routing.
 4. Resolve `matrix_room_id` and sender to an owner Matrix user and Threema conversation.
 5. Send text through that owner's `ThreemaBridgeClient`.
-6. Store event mappings.
-7. Report delivery failures to the Matrix room or management room.
+6. Store event mappings through the same in-memory or SQL-backed event store interface.
+7. Report delivery failures to the Matrix room or management room. Runtime sends a user-actionable
+   Matrix notice and rethrows the error so failures remain visible to operators.
 
 Success criteria:
 
@@ -373,13 +392,15 @@ Goal: Make the MVP suitable for long-running operation.
 
 Tasks:
 
-1. Add graceful shutdown.
-2. Add reconnect behavior.
-3. Add startup restoration of linked users.
-4. Add config validation.
-5. Add structured logs.
-6. Add error reporting for user-actionable failures.
-7. Add minimal operational documentation.
+1. Add graceful shutdown. Implemented as ordered shutdown tasks and session stop support.
+2. Add reconnect behavior. Implemented in `BridgeSessionManager`.
+3. Add startup restoration of linked users. Implemented for stored `paired` logins.
+4. Add config validation. Already covered by the existing config loader tests.
+5. Add structured logs. Existing bridge entrypoint uses structured logging.
+6. Add error reporting for user-actionable failures. Implemented for Matrix delivery failures and
+   management pairing failures.
+7. Add minimal operational documentation. README, architecture, and plan are kept in sync with the
+   implemented gates.
 8. Add Dockerfile or systemd example if desired.
 
 Success criteria:
@@ -488,18 +509,19 @@ Current G3 finding:
 - `dev/scripts/install-threema-upstream-deps.mjs` provides the controlled upstream install command and
   refuses to run unless the expected Node/toolchain/lockfile prerequisites are present.
 
-Continue the feasibility spike:
+Current next implementation focus:
 
 ```text
-Use the bridge devcontainer or an equivalent Linux VM to run the controlled upstream dependency
-install. Then re-run the executable factory module preflight until the real factory module imports
-successfully.
-Then wire HeadlessThreemaBackendHost.loadExistingIdentity() to Backend.createFromKeyStorage.
-Keep any upstream changes limited to small exports or build hooks.
-Do not start Electron.
-Do not implement Matrix message bridging yet.
-Do not copy Threema protocol logic.
+Keep the real Threema gates blocked unless a Sandbox-capable Threema mobile app/account is available.
+Do not switch the development setup to live infrastructure.
+
+Bridge-side MVP work may continue against fake/simulated ThreemaBridgeClient instances:
+- wire the AppService server adapter into the real CLI/config entrypoint,
+- run a local Synapse/AppService registration integration test,
+- identify the real Desktop incoming-message event source behind ThreemaDesktopAdapter,
+- keep all direct Desktop internals behind bridge-owned adapters,
+- do not start Electron and do not copy Threema protocol logic.
 ```
 
-This continues validation of the most important technical assumption before broader implementation
-begins.
+This keeps progress focused on the Matrix/runtime surfaces while the external G4 pairing proof remains
+blocked by missing Sandbox device access.

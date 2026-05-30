@@ -32,14 +32,16 @@ const commonTables = [
     updated_at TEXT NOT NULL,
     PRIMARY KEY (owner_matrix_user_id, login_id, threema_conversation_id)
   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS portals_matrix_room_id_idx
+    ON portals (matrix_room_id)`,
   `CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY,
     owner_matrix_user_id TEXT NOT NULL,
     login_id TEXT NOT NULL,
     threema_message_id TEXT,
     matrix_event_id TEXT,
     direction TEXT NOT NULL,
-    timestamp TEXT NOT NULL,
-    PRIMARY KEY (owner_matrix_user_id, login_id, direction, timestamp)
+    timestamp TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS bridge_state (
     owner_matrix_user_id TEXT NOT NULL,

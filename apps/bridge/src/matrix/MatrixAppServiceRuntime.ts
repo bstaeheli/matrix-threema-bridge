@@ -1,0 +1,253 @@
+import type {
+  ManagementCommandEvent,
+  ManagementCommandHandler,
+  ManagementImageMessage,
+  ManagementMessenger
+} from "../management/ManagementCommandHandler.js";
+import type { AppServiceTextMessageRouter, MatrixTextMessageEvent } from "./AppServiceTextMessageRouter.js";
+import type {
+  EnsureDirectRoomOptions,
+  MatrixRoomService,
+  SendTextAsGhostOptions,
+  ThreemaIncomingTextEvent,
+  ThreemaIncomingTextRouter
+} from "./ThreemaIncomingTextRouter.js";
+
+export interface MatrixAppServiceMessageEvent {
+  readonly eventId: string;
+  readonly roomId: string;
+  readonly sender: string;
+  readonly type: string;
+  readonly content: {
+    readonly msgtype?: string;
+    readonly body?: string;
+  };
+}
+
+export type MatrixAppServiceRuntimeResult =
+  | {
+      readonly kind: "ignored";
+      readonly reason: "unsupported-event" | "bridge-sender" | "ghost-sender" | "unauthorized-user";
+    }
+  | { readonly kind: "management-command" }
+  | { readonly kind: "matrix-to-threema" };
+
+export interface MatrixAppServiceRuntimeOptions {
+  readonly botUserId: string;
+  readonly isAllowedUser?: (matrixUserId: string) => boolean | Promise<boolean>;
+  readonly isGhostUser: (matrixUserId: string) => boolean;
+  readonly managementCommands: ManagementCommandHandler;
+  readonly outgoingText: AppServiceTextMessageRouter;
+  readonly failureMessenger?: ManagementMessenger;
+}
+
+export class MatrixAppServiceRuntime {
+  readonly #botUserId: string;
+  readonly #isAllowedUser: (matrixUserId: string) => boolean | Promise<boolean>;
+  readonly #isGhostUser: (matrixUserId: string) => boolean;
+  readonly #managementCommands: ManagementCommandHandler;
+  readonly #outgoingText: AppServiceTextMessageRouter;
+  readonly #failureMessenger: ManagementMessenger | undefined;
+
+  public constructor(options: MatrixAppServiceRuntimeOptions) {
+    this.#botUserId = options.botUserId;
+    this.#isAllowedUser = options.isAllowedUser ?? (() => true);
+    this.#isGhostUser = options.isGhostUser;
+    this.#managementCommands = options.managementCommands;
+    this.#outgoingText = options.outgoingText;
+    this.#failureMessenger = options.failureMessenger;
+  }
+
+  public async handleMatrixEvent(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+    if (event.type !== "m.room.message") {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+    if (event.sender === this.#botUserId) {
+      return { kind: "ignored", reason: "bridge-sender" };
+    }
+    if (this.#isGhostUser(event.sender)) {
+      return { kind: "ignored", reason: "ghost-sender" };
+    }
+    if (!(await this.#isAllowedUser(event.sender))) {
+      await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
+      return { kind: "ignored", reason: "unauthorized-user" };
+    }
+
+    const body = event.content.body;
+    if (typeof body !== "string") {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+
+    const handledAsCommand = await this.#managementCommands.handle({
+      body,
+      roomId: event.roomId,
+      sender: event.sender
+    });
+    if (handledAsCommand) {
+      return { kind: "management-command" };
+    }
+
+    const msgtype = event.content.msgtype;
+    if (typeof msgtype !== "string") {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+
+    try {
+      await this.#outgoingText.routeMatrixEvent({
+        eventId: event.eventId,
+        roomId: event.roomId,
+        sender: event.sender,
+        content: { msgtype, body }
+      });
+    } catch (error) {
+      await this.#failureMessenger?.sendNotice(event.roomId, `Threema delivery failed: ${errorMessage(error)}`);
+      throw error;
+    }
+    return { kind: "matrix-to-threema" };
+  }
+}
+
+export interface MatrixAppServiceIntentProvider {
+  getIntent(matrixUserId?: string): MatrixAppServiceIntent;
+}
+
+export interface MatrixAppServiceIntent {
+  sendEvent(roomId: string, eventType: string, content: MatrixEventContent): Promise<{ readonly event_id: string }>;
+  createRoom?(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }>;
+  uploadContent?(
+    data: string,
+    options: MatrixUploadContentOptions
+  ): Promise<{ readonly content_uri: string }>;
+}
+
+export type MatrixEventContent = Readonly<Record<string, unknown>>;
+
+export interface MatrixUploadContentOptions {
+  readonly name: string;
+  readonly type: string;
+}
+
+export interface MatrixCreateRoomOptions {
+  readonly invite: readonly string[];
+  readonly is_direct: boolean;
+  readonly preset: "trusted_private_chat";
+  readonly name: string;
+}
+
+export class MatrixAppServiceMessenger implements ManagementMessenger {
+  readonly #intents: MatrixAppServiceIntentProvider;
+  readonly #botUserId: string;
+
+  public constructor(options: { readonly intents: MatrixAppServiceIntentProvider; readonly botUserId: string }) {
+    this.#intents = options.intents;
+    this.#botUserId = options.botUserId;
+  }
+
+  public async sendNotice(roomId: string, body: string): Promise<void> {
+    await this.#botIntent().sendEvent(roomId, "m.room.message", {
+      msgtype: "m.notice",
+      body
+    });
+  }
+
+  public async sendImage(roomId: string, image: ManagementImageMessage): Promise<void> {
+    const botIntent = this.#botIntent();
+    if (botIntent.uploadContent === undefined) {
+      throw new Error("Matrix AppService intent does not support media uploads");
+    }
+    const uploaded = await botIntent.uploadContent(image.data, {
+      name: image.body,
+      type: image.contentType
+    });
+
+    await botIntent.sendEvent(roomId, "m.room.message", {
+      msgtype: "m.image",
+      body: image.body,
+      url: uploaded.content_uri,
+      info: {
+        mimetype: image.contentType
+      },
+      "org.matrix.msc1767.text": image.textFallback
+    });
+  }
+
+  #botIntent(): MatrixAppServiceIntent {
+    return this.#intents.getIntent(this.#botUserId);
+  }
+}
+
+export class MatrixAppServiceRoomService implements MatrixRoomService {
+  readonly #intents: MatrixAppServiceIntentProvider;
+
+  public constructor(options: { readonly intents: MatrixAppServiceIntentProvider }) {
+    this.#intents = options.intents;
+  }
+
+  public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
+    const ghostIntent = this.#intents.getIntent(options.ghostMatrixUserId);
+    if (ghostIntent.createRoom === undefined) {
+      throw new Error("Matrix AppService intent does not support room creation");
+    }
+
+    const room = await ghostIntent.createRoom({
+      invite: [options.ownerMatrixUserId],
+      is_direct: true,
+      preset: "trusted_private_chat",
+      name: options.suggestedName
+    });
+    return room.room_id;
+  }
+
+  public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    const sent = await this.#intents.getIntent(options.ghostMatrixUserId).sendEvent(options.roomId, "m.room.message", {
+      msgtype: "m.text",
+      body: options.text
+    });
+    return { matrixEventId: sent.event_id };
+  }
+}
+
+export class MatrixBridgeApplication {
+  readonly #runtime: MatrixAppServiceRuntime;
+  readonly #incomingText: ThreemaIncomingTextRouter;
+
+  public constructor(options: {
+    readonly runtime: MatrixAppServiceRuntime;
+    readonly incomingText: ThreemaIncomingTextRouter;
+  }) {
+    this.#runtime = options.runtime;
+    this.#incomingText = options.incomingText;
+  }
+
+  public async handleMatrixEvent(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+    return await this.#runtime.handleMatrixEvent(event);
+  }
+
+  public async handleIncomingThreemaText(event: ThreemaIncomingTextEvent): Promise<void> {
+    await this.#incomingText.routeIncomingText(event);
+  }
+}
+
+export function isBridgeGhostUser(homeserverDomain: string, matrixUserId: string): boolean {
+  return matrixUserId.startsWith("@threema_") && matrixUserId.endsWith(`:${homeserverDomain}`);
+}
+
+export function toMatrixTextMessageEvent(event: MatrixAppServiceMessageEvent): MatrixTextMessageEvent | undefined {
+  if (event.type !== "m.room.message" || typeof event.content.msgtype !== "string" || typeof event.content.body !== "string") {
+    return undefined;
+  }
+
+  return {
+    eventId: event.eventId,
+    roomId: event.roomId,
+    sender: event.sender,
+    content: {
+      msgtype: event.content.msgtype,
+      body: event.content.body
+    }
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

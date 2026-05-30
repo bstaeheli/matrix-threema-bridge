@@ -1,0 +1,52 @@
+import YAML from "yaml";
+
+export interface MatrixAppServiceRegistrationOptions {
+  readonly id: string;
+  readonly homeserverToken: string;
+  readonly appserviceToken: string;
+  readonly senderLocalpart: string;
+  readonly url: string;
+  readonly ghostUserLocalpartPrefix?: string;
+  readonly rateLimited?: boolean;
+}
+
+export interface MatrixAppServiceRegistration {
+  readonly id: string;
+  readonly hs_token: string;
+  readonly as_token: string;
+  readonly url: string;
+  readonly sender_localpart: string;
+  readonly rate_limited: boolean;
+  readonly namespaces: {
+    readonly users: readonly [{ readonly regex: string; readonly exclusive: true }];
+    readonly aliases: readonly [];
+    readonly rooms: readonly [];
+  };
+}
+
+export function createMatrixAppServiceRegistration(
+  options: MatrixAppServiceRegistrationOptions
+): MatrixAppServiceRegistration {
+  const ghostPrefix = options.ghostUserLocalpartPrefix ?? "threema_";
+  return {
+    id: options.id,
+    hs_token: options.homeserverToken,
+    as_token: options.appserviceToken,
+    url: options.url,
+    sender_localpart: options.senderLocalpart,
+    rate_limited: options.rateLimited ?? false,
+    namespaces: {
+      users: [{ regex: `@${escapeRegex(ghostPrefix)}.*`, exclusive: true }],
+      aliases: [],
+      rooms: []
+    }
+  };
+}
+
+export function createMatrixAppServiceRegistrationYaml(options: MatrixAppServiceRegistrationOptions): string {
+  return YAML.stringify(createMatrixAppServiceRegistration(options));
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

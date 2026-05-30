@@ -70,18 +70,22 @@ export function createDesktopBackendBuildWiring(
       DB: false,
       WEBRTC: false
     },
-    BLOB_SERVER_URL: "https://blob-{deviceGroupIdPrefix4}.sandbox.threema.ch/",
-    CHAT_SERVER_KEY: Array.from({ length: 32 }, () => 0),
-    DIRECTORY_SERVER_URL: "https://directory.sandbox.threema.ch/",
-    MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.sandbox.threema.ch/",
-    RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.sandbox.threema.ch/",
+    BLOB_SERVER_URL: "https://blob-mirror-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
+    CHAT_SERVER_KEY: [
+      0x5a, 0x98, 0xf2, 0x3d, 0xe6, 0x56, 0x05, 0xd0, 0x50, 0xdc, 0x00, 0x64, 0xbe, 0x07, 0xdd, 0xdd, 0x81, 0x1d,
+      0xa1, 0x16, 0xa5, 0x43, 0xce, 0x43, 0xaa, 0x26, 0x87, 0xd1, 0x9f, 0x20, 0xaf, 0x3c
+    ],
+    DIRECTORY_SERVER_URL: "https://ds-apip.test.threema.ch/",
+    MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
+    RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.test.threema.ch/{rendezvousPathPrefix8}/",
     SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.sandbox.threema.ch/",
-    WORK_SERVER_URL: "https://work.sandbox.threema.ch/"
+    WORK_SERVER_URL: "https://ds-apip-work.test.threema.ch/"
   };
 
   return {
     aliases: [
       { find: "~/electron", replacement: path.join(desktopSrc, "electron") },
+      { find: "~/common/dom/crypto/random", replacement: path.join(desktopSrc, "common", "node", "crypto", "random") },
       { find: "~/common", replacement: path.join(desktopSrc, "common") },
       { find: "~/app", replacement: path.join(desktopSrc, "app") },
       { find: "~/test", replacement: path.join(desktopSrc, "test") },
@@ -97,7 +101,7 @@ export function extractImportMetaEnvKeys(source: string): readonly string[] {
   const keys = new Set<string>();
   const pattern = /import\.meta\.env\.([A-Z0-9_]+)/g;
   let match: RegExpExecArray | null;
-  const sourceWithoutComments = stripJavaScriptComments(source);
+  const sourceWithoutComments = stripJavaScriptCommentsAndStrings(source);
 
   while ((match = pattern.exec(sourceWithoutComments)) !== null) {
     const key = match[1];
@@ -110,9 +114,11 @@ export function extractImportMetaEnvKeys(source: string): readonly string[] {
 }
 
 function createImportMetaEnvDefines(importMetaEnv: Readonly<Record<string, unknown>>): Readonly<Record<string, string>> {
-  return Object.fromEntries(
-    Object.entries(importMetaEnv).flatMap(([key, value]) => createDefineEntries(`import.meta.env.${key}`, value))
-  );
+  return Object.fromEntries([
+    ["import.meta.env", JSON.stringify(importMetaEnv)],
+    ["import.meta.glob", "__headlessImportMetaGlob"],
+    ...Object.entries(importMetaEnv).flatMap(([key, value]) => createDefineEntries(`import.meta.env.${key}`, value))
+  ]);
 }
 
 function createDefineEntries(pathPrefix: string, value: unknown): readonly [string, string][] {
@@ -132,6 +138,9 @@ function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stripJavaScriptComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+function stripJavaScriptCommentsAndStrings(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1")
+    .replace(/(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, "");
 }

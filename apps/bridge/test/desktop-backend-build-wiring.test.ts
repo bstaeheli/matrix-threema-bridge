@@ -12,7 +12,7 @@ test("creates Desktop alias mappings for a headless bridge build", () => {
 
   assert.deepEqual(
     wiring.aliases.map((alias) => alias.find),
-    ["~/electron", "~/common", "~/app", "~/test", "~/worker", "~/translations"]
+    ["~/electron", "~/common/dom/crypto/random", "~/common", "~/app", "~/test", "~/worker", "~/translations"]
   );
   assert.equal(
     wiring.aliases.find((alias) => alias.find === "~/common")?.replacement,

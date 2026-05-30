@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  ManagementCommandHandler,
+  type ManagementImageMessage,
+  type ManagementMessenger
+} from "../src/management/ManagementCommandHandler.js";
+import type {
+  LoadedThreemaIdentity,
+  PairingState,
+  StartPairingOptions,
+  ThreemaBridgeClient
+} from "../src/threema/ThreemaBridgeClient.js";
+
+class RecordingMessenger implements ManagementMessenger {
+  public readonly notices: { readonly roomId: string; readonly body: string }[] = [];
+  public readonly images: { readonly roomId: string; readonly image: ManagementImageMessage }[] = [];
+
+  public async sendNotice(roomId: string, body: string): Promise<void> {
+    this.notices.push({ roomId, body });
+  }
+
+  public async sendImage(roomId: string, image: ManagementImageMessage): Promise<void> {
+    this.images.push({ roomId, image });
+  }
+}
+
+class FakeThreemaBridgeClient implements ThreemaBridgeClient {
+  public startPairingCalls: StartPairingOptions[] = [];
+
+  public async hasIdentity(): Promise<boolean> {
+    return false;
+  }
+
+  public async loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
+    throw new Error("not used");
+  }
+
+  public async startPairing(options: StartPairingOptions) {
+    this.startPairingCalls.push(options);
+    await options.onPairingState?.({
+      state: "waiting-for-handshake",
+      joinUri: "threema://secret-join-uri",
+      qrCode: {
+        payload: "threema://secret-join-uri",
+        svg: "<svg>qr</svg>",
+        terminal: "terminal qr"
+      }
+    });
+    await options.onPairingState?.({
+      state: "nominated",
+      rph: [0, 1, 127],
+      emojis: [
+        { codepoints: ["1F435"], emoji: "🐵" },
+        { codepoints: ["1F436"], emoji: "🐶" },
+        { codepoints: ["1F463"], emoji: "👣" }
+      ]
+    });
+
+    return { profileDir: "profiles/alice", states: [] };
+  }
+
+  public async sendTextMessage() {
+    throw new Error("not used");
+  }
+}
+
+test("handles !threema pair by sending QR image and emoji comparison states", async () => {
+  const messenger = new RecordingMessenger();
+  const client = new FakeThreemaBridgeClient();
+  const handler = new ManagementCommandHandler({
+    clientForUser: async (matrixUserId) => {
+      assert.equal(matrixUserId, "@alice:localhost");
+      return client;
+    },
+    commandPrefix: "!threema",
+    keyStoragePasswordForUser: async () => "password",
+    messenger
+  });
+
+  assert.equal(
+    await handler.handle({
+      body: "!threema pair",
+      roomId: "!admin:localhost",
+      sender: "@alice:localhost"
+    }),
+    true
+  );
+
+  assert.equal(client.startPairingCalls.length, 1);
+  assert.equal(client.startPairingCalls[0]?.keyStoragePassword, "password");
+  assert.deepEqual(messenger.images, [
+    {
+      roomId: "!admin:localhost",
+      image: {
+        body: "Threema pairing QR code.svg",
+        contentType: "image/svg+xml",
+        data: "<svg>qr</svg>",
+        textFallback: "Scan this QR code with the Threema Sandbox app to pair this Matrix login."
+      }
+    }
+  ]);
+  assert.match(messenger.notices[0]?.body ?? "", /requires the Threema Sandbox app/);
+  assert.match(messenger.notices[1]?.body ?? "", /🐵 🐶 👣/);
+  assert.doesNotMatch(JSON.stringify([...messenger.notices, ...messenger.images]), /secret-join-uri/);
+});
+
+test("ignores non-management messages", async () => {
+  const messenger = new RecordingMessenger();
+  const handler = new ManagementCommandHandler({
+    clientForUser: async () => new FakeThreemaBridgeClient(),
+    commandPrefix: "!threema",
+    messenger
+  });
+
+  assert.equal(
+    await handler.handle({
+      body: "hello",
+      roomId: "!admin:localhost",
+      sender: "@alice:localhost"
+    }),
+    false
+  );
+  assert.deepEqual(messenger.notices, []);
+  assert.deepEqual(messenger.images, []);
+});
+
+test("handles help, status, and stop-pairing management commands", async () => {
+  const messenger = new RecordingMessenger();
+  let stopPairingCalled = false;
+  const handler = new ManagementCommandHandler({
+    clientForUser: async () => new FakeThreemaBridgeClient(),
+    commandPrefix: "!threema",
+    messenger,
+    statusForUser: async (matrixUserId) => {
+      assert.equal(matrixUserId, "@alice:localhost");
+      return {
+        loginId: "alice-login",
+        loginStatus: "paired",
+        sessionStatus: "running"
+      };
+    },
+    stopPairingForUser: async (matrixUserId) => {
+      assert.equal(matrixUserId, "@alice:localhost");
+      stopPairingCalled = true;
+      return true;
+    }
+  });
+
+  assert.equal(
+    await handler.handle({
+      body: "!threema help",
+      roomId: "!admin:localhost",
+      sender: "@alice:localhost"
+    }),
+    true
+  );
+  assert.equal(
+    await handler.handle({
+      body: "!threema status",
+      roomId: "!admin:localhost",
+      sender: "@alice:localhost"
+    }),
+    true
+  );
+  assert.equal(
+    await handler.handle({
+      body: "!threema stop-pairing",
+      roomId: "!admin:localhost",
+      sender: "@alice:localhost"
+    }),
+    true
+  );
+
+  assert.match(messenger.notices[0]?.body ?? "", /Threema bridge commands/);
+  assert.match(messenger.notices[1]?.body ?? "", /Session status: running/);
+  assert.equal(messenger.notices[2]?.body, "Threema pairing was stopped.");
+  assert.equal(stopPairingCalled, true);
+});
+
+test("reports missing status and absent cancellable pairing attempts", async () => {
+  const messenger = new RecordingMessenger();
+  const handler = new ManagementCommandHandler({
+    clientForUser: async () => new FakeThreemaBridgeClient(),
+    commandPrefix: "!threema",
+    messenger
+  });
+
+  await handler.handle({
+    body: "!threema status",
+    roomId: "!admin:localhost",
+    sender: "@alice:localhost"
+  });
+  await handler.handle({
+    body: "!threema stop-pairing",
+    roomId: "!admin:localhost",
+    sender: "@alice:localhost"
+  });
+
+  assert.equal(messenger.notices[0]?.body, "No Threema login exists for your Matrix user yet.");
+  assert.equal(messenger.notices[1]?.body, "No active cancellable Threema pairing attempt is running.");
+});
+
+test("reports pairing errors to the management room", async () => {
+  const messenger = new RecordingMessenger();
+  const errorState: PairingState = {
+    state: "error",
+    type: { kind: "rendezvous-error" },
+    message: "Rendezvous failed"
+  };
+  const client: ThreemaBridgeClient = {
+    async hasIdentity() {
+      return false;
+    },
+    async loadExistingIdentity() {
+      throw new Error("not used");
+    },
+    async startPairing(options) {
+      await options.onPairingState?.(errorState);
+      return { profileDir: "profiles/alice", states: [errorState] };
+    },
+    async sendTextMessage() {
+      throw new Error("not used");
+    }
+  };
+  const handler = new ManagementCommandHandler({
+    clientForUser: async () => client,
+    commandPrefix: "!threema",
+    messenger
+  });
+
+  await handler.handle({
+    body: "!threema pair",
+    roomId: "!admin:localhost",
+    sender: "@alice:localhost"
+  });
+
+  assert.match(messenger.notices.at(-1)?.body ?? "", /Rendezvous failed/);
+});

@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import {
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
+  type PairingResult,
+  type StartPairingOptions,
   ThreemaBackendIntegrationBlockedError
 } from "./ThreemaBridgeClient.js";
 import {
@@ -35,6 +37,7 @@ import {
   assessHeadlessBackendServiceReadiness,
   type HeadlessBackendServiceReadinessReport
 } from "./HeadlessBackendServiceReadiness.js";
+import { HeadlessBackendRuntimeLoader } from "./HeadlessBackendRuntimeLoader.js";
 import {
   inspectUpstreamDesktopDependencySetup,
   type UpstreamDesktopDependencySetupReport
@@ -87,6 +90,10 @@ export interface HeadlessThreemaBackendHostOptions {
 }
 
 export interface BackendLoadInput extends LoadExistingIdentityOptions {
+  readonly profileDir: string;
+}
+
+export interface BackendPairInput extends StartPairingOptions {
   readonly profileDir: string;
 }
 
@@ -296,9 +303,13 @@ export class HeadlessThreemaBackendHost {
         : emptyFactoryExecutableReport;
     const dependencySetup =
       missingFiles.length === 0 ? await inspectUpstreamDesktopDependencySetup(this.#upstreamRoot) : emptyDependencySetupReport;
+    const upstreamFactoryDelegationReady =
+      factoryAdapter?.readyForAdapterImplementation === true && factoryExecutable.canImportFactoryModule;
     const serviceReadiness =
       missingFiles.length === 0
-        ? assessHeadlessBackendServiceReadiness(contracts, factoryDelegation)
+        ? assessHeadlessBackendServiceReadiness(contracts, factoryDelegation, {
+            upstreamFactoryDelegationReady
+          })
         : emptyServiceReadiness;
     const blockers = createIntegrationBlockers({
       sourceReady: missingFiles.length === 0 && missingPatterns.length === 0,
@@ -341,10 +352,25 @@ export class HeadlessThreemaBackendHost {
   public async loadExistingIdentity(input: BackendLoadInput): Promise<LoadedThreemaIdentity> {
     const report = await this.preflight({ profileDir: input.profileDir });
     if (report.ready) {
-      return { profileDir: input.profileDir };
+      return await new HeadlessBackendRuntimeLoader({
+        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot),
+        upstreamRoot: this.#upstreamRoot
+      }).loadExistingIdentity(input);
     }
 
     throw new ThreemaBackendIntegrationBlockedError(formatBlockedLoadMessage(report));
+  }
+
+  public async startPairing(input: BackendPairInput): Promise<PairingResult> {
+    const report = await this.preflight({ profileDir: input.profileDir });
+    if (report.ready) {
+      return await new HeadlessBackendRuntimeLoader({
+        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot),
+        upstreamRoot: this.#upstreamRoot
+      }).startPairing(input);
+    }
+
+    throw new ThreemaBackendIntegrationBlockedError(formatBlockedPairingMessage(report));
   }
 }
 
@@ -368,6 +394,13 @@ function formatBlockedLoadMessage(report: HeadlessBackendPreflightReport): strin
       : ` Missing import.meta.env definitions: ${report.buildWiring.missingImportMetaEnvKeys.join(", ")}.`;
 
   return `Cannot load an existing Threema identity via Backend.createFromKeyStorage yet.${missingFiles}${missingPatterns}${missingEnv}${factoryAdapter}${blockers}`;
+}
+
+function formatBlockedPairingMessage(report: HeadlessBackendPreflightReport): string {
+  return formatBlockedLoadMessage(report).replace(
+    "Cannot load an existing Threema identity via Backend.createFromKeyStorage yet.",
+    "Cannot start Threema device pairing via Backend.createFromDeviceJoin yet."
+  );
 }
 
 function createBuildWiringReport(
@@ -444,7 +477,9 @@ function createIntegrationBlockers(options: {
       blockers.push(`The upstream dependency setup is not ready: ${options.dependencySetup.blockers.join(" ")}`);
     }
   }
-  blockers.push(...backendServiceBlockers);
+  if (!options.serviceReadiness.ready) {
+    blockers.push(...backendServiceBlockers);
+  }
   return blockers;
 }
 

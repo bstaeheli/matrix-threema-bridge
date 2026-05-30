@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  ThreemaIncomingTextRouter,
+  type EnsureDirectRoomOptions,
+  type MatrixRoomService,
+  type SendTextAsGhostOptions
+} from "../src/matrix/ThreemaIncomingTextRouter.js";
+import { InMemoryBridgeEventStore } from "../src/storage/events.js";
+import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
+
+class FakeMatrixRoomService implements MatrixRoomService {
+  public readonly ensuredRooms: EnsureDirectRoomOptions[] = [];
+  public readonly sentTexts: SendTextAsGhostOptions[] = [];
+
+  public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
+    this.ensuredRooms.push(options);
+    return `!room-${this.ensuredRooms.length}:localhost`;
+  }
+
+  public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    this.sentTexts.push(options);
+    return { matrixEventId: `$matrix-${this.sentTexts.length}` };
+  }
+}
+
+test("creates ghost user and portal, sends incoming Threema text to the correct Matrix room", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  const result = await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-message-1",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "hello matrix"
+  });
+
+  assert.equal(result.portal.matrixRoomId, "!room-1:localhost");
+  assert.equal(result.remoteUser.matrixUserId, "@threema_alice-login_echoecho:localhost");
+  assert.deepEqual(matrixRooms.ensuredRooms, [
+    {
+      ownerMatrixUserId: "@alice:localhost",
+      ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+      suggestedName: "ECHOECHO"
+    }
+  ]);
+  assert.deepEqual(matrixRooms.sentTexts, [
+    {
+      roomId: "!room-1:localhost",
+      ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+      text: "hello matrix"
+    }
+  ]);
+  assert.deepEqual(
+    (await events.listEvents()).map((event) => ({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      direction: event.direction,
+      matrixEventId: event.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    })),
+    [
+      {
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "threema-to-matrix",
+        matrixEventId: "$matrix-1",
+        threemaMessageId: "threema-message-1"
+      }
+    ]
+  );
+});
+
+test("reuses an existing portal for subsequent incoming messages", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-message-1",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "first"
+  });
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-message-2",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "second"
+  });
+
+  assert.equal(matrixRooms.ensuredRooms.length, 1);
+  assert.deepEqual(
+    matrixRooms.sentTexts.map((message) => ({ roomId: message.roomId, text: message.text })),
+    [
+      { roomId: "!room-1:localhost", text: "first" },
+      { roomId: "!room-1:localhost", text: "second" }
+    ]
+  );
+});
+
+test("keeps incoming routes isolated by owning Matrix user and login", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "alice-message",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "alice"
+  });
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@bob:localhost",
+    loginId: "bob-login",
+    threemaMessageId: "bob-message",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "bob"
+  });
+
+  assert.deepEqual(
+    matrixRooms.sentTexts.map((message) => ({
+      roomId: message.roomId,
+      ghostMatrixUserId: message.ghostMatrixUserId,
+      text: message.text
+    })),
+    [
+      {
+        roomId: "!room-1:localhost",
+        ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+        text: "alice"
+      },
+      {
+        roomId: "!room-2:localhost",
+        ghostMatrixUserId: "@threema_bob-login_echoecho:localhost",
+        text: "bob"
+      }
+    ]
+  );
+});

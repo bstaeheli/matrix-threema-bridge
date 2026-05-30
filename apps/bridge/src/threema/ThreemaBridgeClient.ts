@@ -1,6 +1,8 @@
 export interface ThreemaBridgeClient {
   hasIdentity(): Promise<boolean>;
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
+  startPairing(options: StartPairingOptions): Promise<PairingResult>;
+  sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
 }
 
 export interface ThreemaDesktopAdapterOptions {
@@ -9,6 +11,7 @@ export interface ThreemaDesktopAdapterOptions {
     loadExistingIdentity(
       options: LoadExistingIdentityOptions & { readonly profileDir: string }
     ): Promise<LoadedThreemaIdentity>;
+    startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;
   };
 }
 
@@ -18,6 +21,52 @@ export interface LoadExistingIdentityOptions {
 
 export interface LoadedThreemaIdentity {
   readonly profileDir: string;
+}
+
+export interface SendTextMessageOptions {
+  readonly conversationId: string;
+  readonly text: string;
+}
+
+export interface SentThreemaMessage {
+  readonly threemaMessageId: string;
+}
+
+export interface StartPairingOptions {
+  readonly keyStoragePassword: string;
+  readonly onPairingState?: (state: PairingState) => void | Promise<void>;
+}
+
+export interface PairingResult {
+  readonly profileDir: string;
+  readonly states: readonly PairingState[];
+}
+
+export type PairingState =
+  | { readonly state: "initializing" }
+  | { readonly state: "oppf" }
+  | { readonly state: "waiting-for-handshake"; readonly joinUri: string; readonly qrCode: PairingQrCode }
+  | { readonly state: "nominated"; readonly rph: readonly number[]; readonly emojis: readonly PairingEmoji[] }
+  | { readonly state: "syncing"; readonly phase: "receiving" | "loading" | "encrypting" | "restoring" }
+  | { readonly state: "waiting-for-password" }
+  | {
+      readonly state: "waiting-for-old-profile-password";
+      readonly previouslyEnteredPassword?: string;
+      readonly type: "default" | "skipped" | "restoring";
+    }
+  | { readonly state: "restoration-identity-mismatch" }
+  | { readonly state: "registered" }
+  | { readonly state: "error"; readonly type: unknown; readonly message: string };
+
+export interface PairingEmoji {
+  readonly codepoints: readonly string[];
+  readonly emoji: string;
+}
+
+export interface PairingQrCode {
+  readonly payload: string;
+  readonly svg: string;
+  readonly terminal: string;
 }
 
 export class NoThreemaIdentityError extends Error {
