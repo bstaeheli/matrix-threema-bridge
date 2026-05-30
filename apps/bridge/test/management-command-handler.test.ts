@@ -100,7 +100,7 @@ test("handles !threema pair by sending QR image and emoji comparison states", as
       }
     }
   ]);
-  assert.match(messenger.notices[0]?.body ?? "", /requires the Threema Sandbox app/);
+  assert.match(messenger.notices[0]?.body ?? "", /Scan the QR code with/);
   assert.match(messenger.notices[1]?.body ?? "", /🐵 🐶 👣/);
   assert.doesNotMatch(JSON.stringify([...messenger.notices, ...messenger.images]), /secret-join-uri/);
 });
@@ -217,7 +217,7 @@ test("reports pairing errors to the management room", async () => {
     },
     async startPairing(options) {
       await options.onPairingState?.(errorState);
-      return { profileDir: "profiles/alice", states: [errorState] };
+      throw new Error("Rendezvous failed");
     },
     async sendTextMessage() {
       throw new Error("not used");

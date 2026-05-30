@@ -1,6 +1,6 @@
 import { HeadlessThreemaBackendHost } from "../src/threema/HeadlessThreemaBackendHost.js";
 
-const PROFILE_DIR = "/tmp/threema-bridge-profile";
+const PROFILE_DIR = process.env.PROFILE_DIR || "/tmp/threema-bridge-profiles/testuser-login";
 
 // Monkey-patch WebSocket to log connection attempts
 const OriginalWebSocket = globalThis.WebSocket;

@@ -51,6 +51,20 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return session.snapshot();
   }
 
+  public async completePairing(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
+    const login = loginId === undefined
+      ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
+      : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
+
+    // Mark login as paired in the database
+    const updatedLogin = await this.#logins.updateUserLoginStatus(login.loginId, "paired");
+
+    // Start the session (load identity + connect)
+    const session = this.#getOrCreateSession(updatedLogin);
+    await session.start(await this.#keyStoragePasswordForLogin(updatedLogin));
+    return session.snapshot();
+  }
+
   public async stopSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
     const login = await this.#getLoginForUser(ownerMatrixUserId, loginId);
     if (login === undefined) {
@@ -84,7 +98,18 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       if (login.status !== "paired") {
         continue;
       }
-      startedSessions.push(await this.startSession(login.ownerMatrixUserId, login.loginId));
+      try {
+        startedSessions.push(await this.startSession(login.ownerMatrixUserId, login.loginId));
+      } catch (error) {
+        startedSessions.push({
+          ownerMatrixUserId: login.ownerMatrixUserId,
+          loginId: login.loginId,
+          profileDir: login.profileDir,
+          loginStatus: login.status,
+          sessionStatus: "error",
+          lastError: error instanceof Error ? error.message : String(error)
+        });
+      }
     }
     return startedSessions;
   }
@@ -187,7 +212,10 @@ export class UserBridgeSession {
         return;
       }
 
-      this.#status = "created";
+      const message = `No Threema identity found in profile directory: ${this.#login.profileDir}`;
+      this.#status = "error";
+      this.#lastError = message;
+      throw new Error(message);
     } catch (error) {
       this.#status = "error";
       this.#lastError = error instanceof Error ? error.message : String(error);

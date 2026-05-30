@@ -223,7 +223,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
       {
         roomId: "!admin:localhost",
         msgtype: "m.notice",
-        body: "Starting Threema pairing. This development flow requires the Threema Sandbox app/account.",
+        body: "Starting Threema pairing. Scan the QR code with: Threema → ⋮ → Anderes Gerät verknüpfen",
         url: undefined
       },
       {
@@ -236,6 +236,12 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
         roomId: "!admin:localhost",
         msgtype: "m.notice",
         body: "Compare this emoji set with the three sets shown on the phone and select the matching one: 🐵 🐶 👣",
+        url: undefined
+      },
+      {
+        roomId: "!admin:localhost",
+        msgtype: "m.notice",
+        body: "✅ Threema pairing successful! Session is now active.",
         url: undefined
       }
     ]

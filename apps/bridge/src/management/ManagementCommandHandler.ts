@@ -25,6 +25,7 @@ export interface ManagementCommandHandlerOptions {
   readonly keyStoragePasswordForUser?: (matrixUserId: string) => Promise<string>;
   readonly statusForUser?: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
   readonly stopPairingForUser?: (matrixUserId: string) => Promise<boolean>;
+  readonly onPairingComplete?: (matrixUserId: string) => Promise<void>;
 }
 
 export interface ManagementUserStatus {
@@ -41,6 +42,7 @@ export class ManagementCommandHandler {
   readonly #keyStoragePasswordForUser: (matrixUserId: string) => Promise<string>;
   readonly #statusForUser: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
   readonly #stopPairingForUser: (matrixUserId: string) => Promise<boolean>;
+  readonly #onPairingComplete: (matrixUserId: string) => Promise<void>;
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -49,6 +51,7 @@ export class ManagementCommandHandler {
     this.#keyStoragePasswordForUser = options.keyStoragePasswordForUser ?? (async () => "");
     this.#statusForUser = options.statusForUser ?? (async () => undefined);
     this.#stopPairingForUser = options.stopPairingForUser ?? (async () => false);
+    this.#onPairingComplete = options.onPairingComplete ?? (async () => {});
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -125,13 +128,21 @@ export class ManagementCommandHandler {
     const client = await this.#clientForUser(event.sender);
     await this.#messenger.sendNotice(
       event.roomId,
-      "Starting Threema pairing. This development flow requires the Threema Sandbox app/account."
+      "Starting Threema pairing. Scan the QR code with: Threema → ⋮ → Anderes Gerät verknüpfen"
     );
 
-    await client.startPairing({
-      keyStoragePassword: await this.#keyStoragePasswordForUser(event.sender),
-      onPairingState: async (state) => this.#sendPairingState(event.roomId, state)
-    });
+    try {
+      await client.startPairing({
+        keyStoragePassword: await this.#keyStoragePasswordForUser(event.sender),
+        onPairingState: async (state) => this.#sendPairingState(event.roomId, state)
+      });
+
+      await this.#onPairingComplete(event.sender);
+      await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await this.#messenger.sendNotice(event.roomId, `❌ Threema pairing failed: ${message}`);
+    }
   }
 
   async #sendPairingState(roomId: string, state: PairingState): Promise<void> {

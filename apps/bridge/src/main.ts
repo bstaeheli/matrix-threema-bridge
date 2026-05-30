@@ -243,6 +243,7 @@ async function main(): Promise<void> {
         return await sessionManager.getClient(matrixUserId, login.loginId);
       },
       messenger,
+      keyStoragePasswordForUser: async () => process.env.THREEMA_KEY_STORAGE_PASSWORD ?? "",
       statusForUser: async (matrixUserId) => {
         const status = await sessionManager.getStatus(matrixUserId);
         if (status === undefined) return undefined;
@@ -252,6 +253,10 @@ async function main(): Promise<void> {
           sessionStatus: status.sessionStatus,
           lastError: status.lastError
         };
+      },
+      onPairingComplete: async (matrixUserId) => {
+        const snapshot = await sessionManager.completePairing(matrixUserId);
+        logger.info({ loginId: snapshot.loginId, matrixUserId }, "Pairing completed, session started");
       }
     });
 
@@ -301,8 +306,13 @@ async function main(): Promise<void> {
 
     // --- Restore stored sessions ---
     const restoredSessions = await sessionManager.startStoredSessions();
-    if (restoredSessions.length > 0) {
-      logger.info({ count: restoredSessions.length }, "Restored stored Threema sessions");
+    const running = restoredSessions.filter(s => s.sessionStatus === "running");
+    const failed = restoredSessions.filter(s => s.sessionStatus === "error");
+    if (running.length > 0) {
+      logger.info({ count: running.length }, "Restored stored Threema sessions");
+    }
+    for (const f of failed) {
+      logger.error({ loginId: f.loginId, error: f.lastError }, "Failed to restore Threema session");
     }
 
     // --- Graceful shutdown ---

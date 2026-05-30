@@ -71,7 +71,8 @@ test("reports created, stopped, and error session states", async () => {
   });
 
   assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "stopped");
-  assert.equal((await manager.startSession("@alice:localhost"))?.sessionStatus, "created");
+  await assert.rejects(manager.startSession("@alice:localhost"), /No Threema identity found/);
+  assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "error");
   assert.equal((await manager.stopSession("@alice:localhost"))?.sessionStatus, "stopped");
 
   const failingManager = new BridgeSessionManager({
