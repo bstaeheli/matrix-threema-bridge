@@ -1,4 +1,5 @@
 import { mkdtemp, rm, writeFile, stat } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
@@ -74,10 +75,12 @@ export class HeadlessBackendRuntimeLoader {
     const resolvedAliasSpecifiers = new Set<string>();
     const unresolvedAliasSpecifiers = new Set<string>();
     const externalDependencySpecifiers = new Set<string>();
+    const migrationGlobJs = buildMigrationGlobFunction(this.#upstreamRoot);
+    const navigatorShim = `if (typeof self === "undefined") { globalThis.self = globalThis; } if (!self.navigator) { self.navigator = { userAgent: "ThreemaBridge/1.0", onLine: true, language: "en" }; } else if (self.navigator.onLine === undefined) { Object.defineProperty(self.navigator, "onLine", { get() { return true; } }); }`;
     const result = await build({
       absWorkingDir: this.#upstreamRoot,
       banner: {
-        js: 'import { createRequire as __headlessCreateRequire } from "node:module"; const require = __headlessCreateRequire(import.meta.url); const __headlessImportMetaGlob = () => ({});'
+        js: `import { createRequire as __headlessCreateRequire } from "node:module"; const require = __headlessCreateRequire(import.meta.url); ${navigatorShim}; ${migrationGlobJs}`
       },
       bundle: true,
       define: this.#buildWiring.define,
@@ -205,6 +208,13 @@ function createVirtualRuntimeSource(): string {
           }
           if (property === "then" || typeof property === "symbol") {
             return undefined;
+          }
+          // For the electron service, allow non-critical cleanup calls as no-ops
+          if (serviceName === "electron") {
+            return (...args) => {
+              console.debug(\`[headless] \${serviceName}.\${String(property)} called (no-op)\`);
+              return undefined;
+            };
           }
           return () => {
             throw new Error(\`\${serviceName}.\${String(property)} is not available in the headless backend host\`);
@@ -473,4 +483,30 @@ function getDesktopAppRoot(upstreamRoot: string): string {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Builds a JavaScript string defining `__headlessImportMetaGlob` that returns
+ * the actual Threema Desktop migration SQL files. This replaces the Vite-specific
+ * `import.meta.glob('/migrations/*.sql', { eager: true, query: '?raw', import: 'default' })`
+ * call that esbuild cannot handle natively.
+ */
+function buildMigrationGlobFunction(upstreamRoot: string): string {
+  const migrationsDir = path.join(upstreamRoot, "apps", "desktop", "src", "migrations");
+  let files: string[];
+  try {
+    files = readdirSync(migrationsDir).filter(f => f.endsWith(".sql")).sort();
+  } catch {
+    // If migrations dir doesn't exist, fall back to empty
+    return "const __headlessImportMetaGlob = () => ({});";
+  }
+
+  const entries: string[] = [];
+  for (const file of files) {
+    const content = readFileSync(path.join(migrationsDir, file), "utf8");
+    const key = `/migrations/${file}`;
+    entries.push(`${JSON.stringify(key)}: ${JSON.stringify(content)}`);
+  }
+
+  return `const __headlessImportMetaGlob = () => ({${entries.join(",")}});`;
 }

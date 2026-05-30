@@ -70,16 +70,7 @@ export function createDesktopBackendBuildWiring(
       DB: false,
       WEBRTC: false
     },
-    BLOB_SERVER_URL: "https://blob-mirror-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
-    CHAT_SERVER_KEY: [
-      0x5a, 0x98, 0xf2, 0x3d, 0xe6, 0x56, 0x05, 0xd0, 0x50, 0xdc, 0x00, 0x64, 0xbe, 0x07, 0xdd, 0xdd, 0x81, 0x1d,
-      0xa1, 0x16, 0xa5, 0x43, 0xce, 0x43, 0xaa, 0x26, 0x87, 0xd1, 0x9f, 0x20, 0xaf, 0x3c
-    ],
-    DIRECTORY_SERVER_URL: "https://ds-apip.test.threema.ch/",
-    MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
-    RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.test.threema.ch/{rendezvousPathPrefix8}/",
-    SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.sandbox.threema.ch/",
-    WORK_SERVER_URL: "https://ds-apip-work.test.threema.ch/"
+    ...getEnvironmentUrls(environment)
   };
 
   return {
@@ -94,6 +85,51 @@ export function createDesktopBackendBuildWiring(
     ],
     importMetaEnv,
     define: createImportMetaEnvDefines(importMetaEnv)
+  };
+}
+
+interface EnvironmentUrls {
+  readonly BLOB_SERVER_URL: string;
+  readonly CHAT_SERVER_KEY: readonly number[];
+  readonly DIRECTORY_SERVER_URL: string;
+  readonly MEDIATOR_SERVER_URL: string;
+  readonly RENDEZVOUS_SERVER_URL: string;
+  readonly SAFE_SERVER_URL: string;
+  readonly WORK_SERVER_URL: string;
+}
+
+function getEnvironmentUrls(environment: string): EnvironmentUrls {
+  if (environment === "live") {
+    return {
+      BLOB_SERVER_URL: "https://blob-mirror-{deviceGroupIdPrefix4}.threema.ch/{deviceGroupIdPrefix8}/",
+      CHAT_SERVER_KEY: [
+        0x45, 0x0b, 0x97, 0x57, 0x35, 0x27, 0x9f, 0xde,
+        0xcb, 0x33, 0x13, 0x64, 0x8f, 0x5f, 0xc6, 0xee,
+        0x9f, 0xf4, 0x36, 0x0e, 0xa9, 0x2a, 0x8c, 0x17,
+        0x51, 0xc6, 0x61, 0xe4, 0xc0, 0xd8, 0xc9, 0x09
+      ],
+      DIRECTORY_SERVER_URL: "https://ds-apip.threema.ch/",
+      MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.threema.ch/{deviceGroupIdPrefix8}/",
+      RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.threema.ch/{rendezvousPathPrefix8}/",
+      SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.threema.ch/",
+      WORK_SERVER_URL: "https://ds-apip-work.threema.ch/"
+    };
+  }
+
+  // Sandbox / test environment (default)
+  return {
+    BLOB_SERVER_URL: "https://blob-mirror-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
+    CHAT_SERVER_KEY: [
+      0x5a, 0x98, 0xf2, 0x3d, 0xe6, 0x56, 0x05, 0xd0,
+      0x50, 0xdc, 0x00, 0x64, 0xbe, 0x07, 0xdd, 0xdd,
+      0x81, 0x1d, 0xa1, 0x16, 0xa5, 0x43, 0xce, 0x43,
+      0xaa, 0x26, 0x87, 0xd1, 0x9f, 0x20, 0xaf, 0x3c
+    ],
+    DIRECTORY_SERVER_URL: "https://ds-apip.test.threema.ch/",
+    MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
+    RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.test.threema.ch/{rendezvousPathPrefix8}/",
+    SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.sandbox.threema.ch/",
+    WORK_SERVER_URL: "https://ds-apip-work.test.threema.ch/"
   };
 }
 
