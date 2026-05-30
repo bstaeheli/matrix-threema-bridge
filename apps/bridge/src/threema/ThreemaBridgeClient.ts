@@ -5,11 +5,22 @@ export interface ThreemaBridgeClient {
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
 }
 
+export interface IncomingThreemaMessageEvent {
+  readonly senderIdentity?: string;
+  readonly senderName?: string;
+  readonly body?: string;
+  readonly conversationTag: string;
+  readonly messageId: string;
+}
+
 export interface ThreemaDesktopAdapterOptions {
   readonly profileDir: string;
+  readonly ownerMatrixUserId?: string;
+  readonly loginId?: string;
+  readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly backendHost?: {
     loadExistingIdentity(
-      options: LoadExistingIdentityOptions & { readonly profileDir: string }
+      options: LoadExistingIdentityOptions & { readonly profileDir: string; readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void> }
     ): Promise<LoadedThreemaIdentity>;
     startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;
   };

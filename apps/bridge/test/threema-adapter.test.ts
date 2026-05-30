@@ -146,3 +146,75 @@ test("starts pairing through the headless backend host", async () => {
     await rm(profileDir, { recursive: true, force: true });
   }
 });
+
+test("sendTextMessage delegates to loaded identity and extracts identity from conversation ID", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+
+  try {
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.bin"), "");
+
+    const sentMessages: Array<{ identity: string; text: string }> = [];
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      backendHost: {
+        async loadExistingIdentity() {
+          return {
+            profileDir,
+            sendTextMessage: async (recipientIdentity: string, text: string) => {
+              sentMessages.push({ identity: recipientIdentity, text });
+              return { messageId: "msg-123" };
+            }
+          };
+        },
+        async startPairing() {
+          throw new Error("not used");
+        }
+      }
+    });
+
+    // Before loading identity, sendTextMessage throws
+    await assert.rejects(
+      adapter.sendTextMessage({ conversationId: "contact-ABCD1234", text: "hello" }),
+      /Cannot send.*not loaded/
+    );
+
+    // After loading identity
+    await adapter.loadExistingIdentity({ keyStoragePassword: "" });
+    const result = await adapter.sendTextMessage({ conversationId: "contact-ABCD1234", text: "hello" });
+
+    assert.equal(result.threemaMessageId, "msg-123");
+    assert.deepEqual(sentMessages, [{ identity: "ABCD1234", text: "hello" }]);
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});
+
+test("incoming message callback is passed through to backend host", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+
+  try {
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.bin"), "");
+
+    let capturedCallback: unknown;
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      onIncomingMessage: () => {},
+      backendHost: {
+        async loadExistingIdentity(options) {
+          capturedCallback = options.onIncomingMessage;
+          return { profileDir };
+        },
+        async startPairing() {
+          throw new Error("not used");
+        }
+      }
+    });
+
+    await adapter.loadExistingIdentity({ keyStoragePassword: "" });
+    assert.equal(typeof capturedCallback, "function");
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});

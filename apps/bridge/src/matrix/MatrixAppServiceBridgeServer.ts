@@ -26,13 +26,15 @@ export function createMatrixAppServiceBridgeOptions(options: MatrixAppServiceBri
     },
     controller: {
       onEvent: (request) => {
-        const event = toRuntimeEvent(request.getData());
-        if (event === undefined) {
+        const event = request.getData();
+
+        const runtimeEvent = toRuntimeEvent(event);
+        if (runtimeEvent === undefined) {
           request.resolve("ignored unsupported Matrix event");
           return;
         }
 
-        request.outcomeFrom(options.runtime.handleMatrixEvent(event));
+        request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
       }
     }
   };
@@ -46,8 +48,51 @@ export async function runMatrixAppServiceBridge(options: MatrixAppServiceBridgeS
   readonly port: number;
   readonly hostname?: string;
 }): Promise<Bridge> {
-  const bridge = createMatrixAppServiceBridge(options);
+  // We need the bridge reference for auto-join, but the bridge needs the controller.
+  // Solution: use a deferred reference in the controller closure.
+  let bridgeRef: Bridge | undefined;
+
+  const bridgeOpts: BridgeOpts = {
+    registration: options.registration,
+    homeserverUrl: options.homeserverUrl,
+    domain: options.domain,
+    disableStores: true,
+    suppressEcho: true,
+    queue: {
+      type: "per_room",
+      perRequest: true
+    },
+    controller: {
+      onEvent: (request) => {
+        const event = request.getData();
+
+        // Auto-join rooms when a bridge-managed user is invited
+        if (event.type === "m.room.member" && event.content["membership"] === "invite" && bridgeRef !== undefined) {
+          const target = event.state_key as string | undefined;
+          if (target !== undefined) {
+            request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
+            return;
+          }
+        }
+
+        const runtimeEvent = toRuntimeEvent(event);
+        if (runtimeEvent === undefined) {
+          request.resolve("ignored unsupported Matrix event");
+          return;
+        }
+
+        request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
+      }
+    }
+  };
+
+  const bridge = new Bridge(bridgeOpts);
   await bridge.run(options.port, undefined, options.hostname);
+  bridgeRef = bridge;
+
+  // Ensure the bot user exists in Synapse
+  await bridge.getIntent().ensureRegistered();
+
   return bridge;
 }
 

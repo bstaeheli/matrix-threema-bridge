@@ -1,6 +1,8 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 import {
+  type IncomingThreemaMessageEvent,
+  type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
   NoThreemaIdentityError,
   type SendTextMessageOptions,
@@ -20,10 +22,13 @@ const keyStoragePaths = [
 export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #profileDir: string;
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
+  readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
+  #loadedIdentity: LoadedThreemaIdentity | undefined;
 
   public constructor(options: ThreemaDesktopAdapterOptions) {
     this.#profileDir = options.profileDir;
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
+    this.#onIncomingMessage = options.onIncomingMessage;
   }
 
   public async hasIdentity(): Promise<boolean> {
@@ -41,16 +46,42 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       throw new NoThreemaIdentityError(this.#profileDir);
     }
 
-    return await this.#backendHost.loadExistingIdentity({ ...options, profileDir: this.#profileDir });
+    const identity = await this.#backendHost.loadExistingIdentity({
+      ...options,
+      profileDir: this.#profileDir,
+      onIncomingMessage: this.#onIncomingMessage
+    });
+    this.#loadedIdentity = identity;
+    return identity;
   }
 
   public async startPairing(options: StartPairingOptions) {
     return await this.#backendHost.startPairing({ ...options, profileDir: this.#profileDir });
   }
 
-  public async sendTextMessage(_options: SendTextMessageOptions): Promise<SentThreemaMessage> {
-    throw new ThreemaBackendIntegrationBlockedError("Matrix-to-Threema text sending is not wired yet");
+  public async sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {
+    const sendFn = this.#loadedIdentity?.sendTextMessage;
+    if (sendFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot send: Threema identity not loaded or sendTextMessage not available"
+      );
+    }
+
+    const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
+    const result = await sendFn(recipientIdentity, options.text);
+    return { threemaMessageId: result.messageId };
   }
+}
+
+/**
+ * Extracts the Threema identity from a conversation ID.
+ * Format: "contact-XXXXXXXX" → "XXXXXXXX"
+ */
+export function extractIdentityFromConversationId(conversationId: string): string {
+  if (conversationId.startsWith("contact-")) {
+    return conversationId.slice("contact-".length);
+  }
+  return conversationId;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

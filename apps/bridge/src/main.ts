@@ -145,12 +145,36 @@ async function main(): Promise<void> {
 
     // --- Session Manager ---
     const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment });
-    const clientFactory = (login: { profileDir: string }): ThreemaBridgeClient =>
-      new ThreemaDesktopAdapter({ profileDir: login.profileDir, backendHost });
+
+    // The incoming text router is created after the deferred intent provider,
+    // but the clientFactory closure only uses it at runtime (after bridge start).
+    let incomingText: ThreemaIncomingTextRouter;
+
+    const clientFactory = (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }): ThreemaBridgeClient =>
+      new ThreemaDesktopAdapter({
+        profileDir: login.profileDir,
+        backendHost,
+        onIncomingMessage: (message) => {
+          if (message.body === undefined || message.senderIdentity === undefined) {
+            return;
+          }
+          void incomingText.routeIncomingText({
+            ownerMatrixUserId: login.ownerMatrixUserId,
+            loginId: login.loginId,
+            threemaMessageId: message.messageId,
+            threemaConversationId: message.conversationTag,
+            senderThreemaIdentity: message.senderIdentity,
+            text: message.body
+          }).catch((error) => {
+            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema message to Matrix");
+          });
+        }
+      });
 
     const sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
-      clientFactory
+      clientFactory,
+      keyStoragePasswordForLogin: async () => process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""
     });
 
     // --- Matrix Bot identity ---
@@ -203,6 +227,14 @@ async function main(): Promise<void> {
     const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
     const roomService = new MatrixAppServiceRoomService({ intents: deferredIntentProvider });
 
+    // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
+    incomingText = new ThreemaIncomingTextRouter({
+      portals: portalStore,
+      remoteUsers: remoteUserStore,
+      matrixRooms: roomService,
+      events: eventStore
+    });
+
     // --- Management Commands ---
     const managementCommands = new ManagementCommandHandler({
       commandPrefix: config.bridge.command_prefix,
@@ -227,14 +259,6 @@ async function main(): Promise<void> {
     const outgoingText = new AppServiceTextMessageRouter({
       portals: portalStore,
       clients: sessionManager,
-      events: eventStore
-    });
-
-    // --- Incoming text router ---
-    const incomingText = new ThreemaIncomingTextRouter({
-      portals: portalStore,
-      remoteUsers: remoteUserStore,
-      matrixRooms: roomService,
       events: eventStore
     });
 
