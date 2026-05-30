@@ -44,12 +44,16 @@ export class HeadlessBackendRuntimeLoader {
       throw new Error(`Headless backend runtime did not export ${runtimeExportName}.`);
     }
 
-    await loadExistingIdentity({
+    const result = await loadExistingIdentity({
       keyStoragePassword: input.keyStoragePassword,
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage
-    });
-    return { profileDir: input.profileDir };
+    }) as { sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }> };
+
+    return {
+      profileDir: input.profileDir,
+      sendTextMessage: result.sendTextMessage
+    };
   }
 
   public async startPairing(input: BackendPairInput): Promise<PairingResult> {
@@ -375,6 +379,17 @@ function createVirtualRuntimeSource(): string {
       });
       const services = { endpoint, logging };
       const { local: localRecoveryEndpoint, remote: remoteRecoveryEndpoint } = endpoint.createEndpointPair();
+
+      // Intercept exposeProxy to capture the BackendHandle object directly
+      let capturedHandle = null;
+      const origExposeProxy = endpoint.exposeProxy.bind(endpoint);
+      endpoint.exposeProxy = (obj, port, log) => {
+        if (obj && obj.model && obj.connectionManager) {
+          capturedHandle = obj;
+        }
+        return origExposeProxy(obj, port, log);
+      };
+
       const backendEndpoint = await Backend.createFromKeyStorage(
         createBackendInit(endpoint, logging, options),
         factories,
@@ -384,7 +399,38 @@ function createVirtualRuntimeSource(): string {
         endpoint.transfer(remoteRecoveryEndpoint, [remoteRecoveryEndpoint]),
       );
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint };
+      // Restore original
+      endpoint.exposeProxy = origExposeProxy;
+
+      async function sendTextMessage(recipientIdentity, text) {
+        if (!capturedHandle) {
+          throw new Error("Backend handle not captured - cannot send messages");
+        }
+        const contact = capturedHandle.model.contacts.getByIdentity(recipientIdentity);
+        if (!contact) {
+          throw new Error(\`Contact not found: \${recipientIdentity}\`);
+        }
+        // ModelStore has .type (ReceiverType.CONTACT) and .ctx (DbContactUid)
+        const receiverLookup = { type: contact.type, uid: contact.ctx };
+        const conversation = capturedHandle.model.conversations.getForReceiver(receiverLookup);
+        if (!conversation) {
+          throw new Error(\`Conversation not found for contact: \${recipientIdentity}\`);
+        }
+        // Generate a random u64 message ID
+        const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
+        const view = new DataView(bytes.buffer);
+        const id = view.getBigUint64(0, true);
+        await conversation.get().controller.addMessage.fromLocal({
+          direction: 1, // MessageDirection.OUTBOUND = 1
+          id,
+          createdAt: new Date(),
+          type: "text",
+          text,
+        });
+        return { messageId: id.toString() };
+      }
+
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage };
     }
 
     export async function ${pairingRuntimeExportName}(options) {

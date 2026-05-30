@@ -21,6 +21,7 @@ export interface LoadExistingIdentityOptions {
 
 export interface LoadedThreemaIdentity {
   readonly profileDir: string;
+  readonly sendTextMessage?: (recipientIdentity: string, text: string) => Promise<{ messageId: string }>;
 }
 
 export interface SendTextMessageOptions {

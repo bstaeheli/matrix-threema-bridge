@@ -84,9 +84,9 @@ test("loadExistingIdentity calls Backend.createFromKeyStorage through the headle
   try {
     const host = new HeadlessThreemaBackendHost({ upstreamRoot });
 
-    assert.deepEqual(await host.loadExistingIdentity({ profileDir: "profiles/login-1", keyStoragePassword: "" }), {
-      profileDir: "profiles/login-1"
-    });
+    const result = await host.loadExistingIdentity({ profileDir: "profiles/login-1", keyStoragePassword: "" });
+    assert.equal(result.profileDir, "profiles/login-1");
+    assert.equal(typeof result.sendTextMessage, "function");
   } finally {
     await rm(upstreamRoot, { recursive: true, force: true });
   }
