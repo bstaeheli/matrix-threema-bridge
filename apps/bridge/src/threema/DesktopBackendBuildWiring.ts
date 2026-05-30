@@ -28,7 +28,7 @@ export function createDesktopBackendBuildWiring(
   const buildFlavor = `${variant}-${environment}`;
 
   const importMetaEnv: Record<string, unknown> = {
-    APP_NAME: "Threema Desktop Bridge",
+    APP_NAME: "Matrix-Bridge",
     ARGON2_MIN_MEMORY_BYTES: 128 * 1024 * 1024,
     BUILD_ENVIRONMENT: environment,
     BUILD_FLAVOR: buildFlavor,
@@ -37,7 +37,7 @@ export function createDesktopBackendBuildWiring(
     BUILD_PLATFORM: process.platform,
     BUILD_TARGET: "browser",
     BUILD_VARIANT: variant,
-    BUILD_VERSION: "0.0.0-bridge",
+    BUILD_VERSION: "1.0.0",
     BUILD_VERSION_CODE: 0,
     DATABASE_PATH: ["data", "threema.sqlite"],
     DEBUG: mode !== "production",
