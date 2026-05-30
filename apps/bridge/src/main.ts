@@ -144,7 +144,7 @@ async function main(): Promise<void> {
     const eventStore = new SqlBridgeEventStore({ executor: database });
 
     // --- Session Manager ---
-    const backendHost = new HeadlessThreemaBackendHost();
+    const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment });
     const clientFactory = (login: { profileDir: string }): ThreemaBridgeClient =>
       new ThreemaDesktopAdapter({ profileDir: login.profileDir, backendHost });
 

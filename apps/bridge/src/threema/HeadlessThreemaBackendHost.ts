@@ -87,6 +87,7 @@ export interface HeadlessBackendBuildWiringReport {
 
 export interface HeadlessThreemaBackendHostOptions {
   readonly upstreamRoot?: string;
+  readonly environment?: "sandbox" | "live";
 }
 
 export interface BackendLoadInput extends LoadExistingIdentityOptions {
@@ -230,9 +231,11 @@ const emptyDependencySetupReport: UpstreamDesktopDependencySetupReport = {
 
 export class HeadlessThreemaBackendHost {
   readonly #upstreamRoot: string;
+  readonly #environment: "sandbox" | "live";
 
   public constructor(options: HeadlessThreemaBackendHostOptions = {}) {
     this.#upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
+    this.#environment = options.environment ?? "sandbox";
   }
 
   public async preflight(options: HeadlessBackendPreflightOptions = {}): Promise<HeadlessBackendPreflightReport> {
@@ -240,7 +243,7 @@ export class HeadlessThreemaBackendHost {
     const missingFiles: string[] = [];
     const missingPatterns: MissingSourcePattern[] = [];
     const requiredImportMetaEnvKeys = new Set<string>();
-    const buildWiring = createDesktopBackendBuildWiring(this.#upstreamRoot);
+    const buildWiring = createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment });
 
     for (const sourceFile of requiredSourceFiles) {
       const filePath = path.join(this.#upstreamRoot, sourceFile.path);
@@ -353,7 +356,7 @@ export class HeadlessThreemaBackendHost {
     const report = await this.preflight({ profileDir: input.profileDir });
     if (report.ready) {
       return await new HeadlessBackendRuntimeLoader({
-        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot),
+        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot
       }).loadExistingIdentity(input);
     }
@@ -365,7 +368,7 @@ export class HeadlessThreemaBackendHost {
     const report = await this.preflight({ profileDir: input.profileDir });
     if (report.ready) {
       return await new HeadlessBackendRuntimeLoader({
-        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot),
+        buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot
       }).startPairing(input);
     }

@@ -33,7 +33,7 @@ const configSchema = z.object({
     })
   }),
   threema: z.object({
-    environment: z.enum(["sandbox"])
+    environment: z.enum(["sandbox", "live"])
   }),
   profiles_dir: z.string().min(1),
   logging: z.object({
