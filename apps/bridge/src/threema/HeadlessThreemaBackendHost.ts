@@ -90,8 +90,17 @@ export interface HeadlessThreemaBackendHostOptions {
   readonly environment?: "sandbox" | "live";
 }
 
+export interface IncomingThreemaMessage {
+  readonly senderIdentity?: string;
+  readonly senderName?: string;
+  readonly body?: string;
+  readonly conversationTag: string;
+  readonly messageId: string;
+}
+
 export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly profileDir: string;
+  readonly onIncomingMessage?: (message: IncomingThreemaMessage) => void | Promise<void>;
 }
 
 export interface BackendPairInput extends StartPairingOptions {

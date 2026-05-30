@@ -46,7 +46,8 @@ export class HeadlessBackendRuntimeLoader {
 
     await loadExistingIdentity({
       keyStoragePassword: input.keyStoragePassword,
-      profileDir: input.profileDir
+      profileDir: input.profileDir,
+      onIncomingMessage: input.onIncomingMessage
     });
     return { profileDir: input.profileDir };
   }
@@ -229,12 +230,38 @@ function createVirtualRuntimeSource(): string {
       return endpoint.transfer(remote, [remote]);
     }
 
-    function createBackendInit(endpoint, logging) {
+    function createNotificationCreator(options) {
+      return {
+        [TRANSFER_HANDLER]: PROXY_HANDLER,
+        create(notification) {
+          if (notification.type === "new-message" && options?.onIncomingMessage) {
+            const tag = notification.options?.tag ?? "";
+            // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-GROUPID" for groups
+            const senderIdentity = tag.startsWith("contact-") ? tag.slice(8) : undefined;
+            options.onIncomingMessage({
+              senderIdentity,
+              senderName: notification.senderName ?? notification.receiverConversation,
+              body: notification.options?.body,
+              conversationTag: tag,
+              messageId: notification.identifier,
+            });
+          }
+          return undefined;
+        },
+        update(notification) {
+          return undefined;
+        },
+      };
+    }
+
+    function createBackendInit(endpoint, logging, options) {
+      const { local: notifLocal, remote: notifRemote } = endpoint.createEndpointPair();
+      endpoint.exposeProxy(createNotificationCreator(options), notifLocal, logging.logger("headless.notification"));
       return endpoint.transfer(
         {
           electronEndpoint: exposeFrontendEndpoint(endpoint, logging, "electron"),
           mediaEndpoint: exposeFrontendEndpoint(endpoint, logging, "media"),
-          notificationEndpoint: exposeFrontendEndpoint(endpoint, logging, "notification"),
+          notificationEndpoint: endpoint.transfer(notifRemote, [notifRemote]),
           systemDialogEndpoint: exposeFrontendEndpoint(endpoint, logging, "systemDialog"),
           webRtcEndpoint: exposeFrontendEndpoint(endpoint, logging, "webRtc"),
           systemInfo: {
@@ -349,7 +376,7 @@ function createVirtualRuntimeSource(): string {
       const services = { endpoint, logging };
       const { local: localRecoveryEndpoint, remote: remoteRecoveryEndpoint } = endpoint.createEndpointPair();
       const backendEndpoint = await Backend.createFromKeyStorage(
-        createBackendInit(endpoint, logging),
+        createBackendInit(endpoint, logging, options),
         factories,
         services,
         options.keyStoragePassword,
@@ -371,7 +398,7 @@ function createVirtualRuntimeSource(): string {
       });
       const services = { endpoint, logging };
       const backendEndpoint = await Backend.createFromDeviceJoin(
-        createBackendInit(endpoint, logging),
+        createBackendInit(endpoint, logging, options),
         factories,
         services,
         createDeviceLinkingSetup(endpoint, logging, options),
