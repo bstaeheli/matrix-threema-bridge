@@ -8,6 +8,7 @@ import {
   createMatrixAppServiceRegistrationYaml
 } from "../src/matrix/MatrixAppServiceRegistration.js";
 import {
+  MatrixBridgeApplication,
   MatrixAppServiceMessenger,
   MatrixAppServiceRoomService,
   MatrixAppServiceRuntime,
@@ -273,6 +274,102 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
         direction: "threema-to-matrix",
         matrixEventId: "$1:!room-1:localhost",
         threemaMessageId: "threema-incoming"
+      }
+    ]
+  );
+});
+
+test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient and routes incoming Threema to Matrix", async () => {
+  const intents = new RecordingIntentProvider();
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.setClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "contact:ECHOECHO",
+    conversationType: "direct"
+  });
+  const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
+  const app = new MatrixBridgeApplication({
+    runtime: new MatrixAppServiceRuntime({
+      botUserId: "@bridgebot:localhost",
+      isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
+      managementCommands: new ManagementCommandHandler({
+        clientForUser: async (matrixUserId) => {
+          assert.equal(matrixUserId, "@alice:localhost");
+          return client;
+        },
+        commandPrefix: "!threema",
+        messenger
+      }),
+      outgoingText: new AppServiceTextMessageRouter({ clients, events, portals })
+    }),
+    incomingText: new ThreemaIncomingTextRouter({
+      events,
+      matrixRooms: new MatrixAppServiceRoomService({ intents }),
+      portals,
+      remoteUsers
+    })
+  });
+
+  assert.deepEqual(
+    await app.handleMatrixEvent({
+      eventId: "$outgoing-g7",
+      roomId: "!alice-threema:localhost",
+      sender: "@alice:localhost",
+      type: "m.room.message",
+      content: { msgtype: "m.text", body: "hello threema" }
+    }),
+    { kind: "matrix-to-threema" }
+  );
+  assert.deepEqual(client.sentTexts, [{ conversationId: "contact:ECHOECHO", text: "hello threema" }]);
+
+  await app.handleIncomingThreemaText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-incoming-g7",
+    threemaConversationId: "contact:NEWSENDER",
+    senderThreemaIdentity: "NEWSENDER",
+    text: "hello matrix"
+  });
+
+  const ghostIntent = intents.getIntent("@threema_alice-login_newsender:localhost");
+  assert.deepEqual(ghostIntent.createdRooms, [
+    {
+      invite: ["@alice:localhost"],
+      is_direct: true,
+      preset: "trusted_private_chat",
+      name: "NEWSENDER"
+    }
+  ]);
+  assert.deepEqual(ghostIntent.sentEvents, [
+    {
+      roomId: "!room-1:localhost",
+      eventType: "m.room.message",
+      content: { msgtype: "m.text", body: "hello matrix" }
+    }
+  ]);
+  assert.deepEqual(
+    (await events.listEvents()).map((event) => ({
+      direction: event.direction,
+      matrixEventId: event.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    })),
+    [
+      {
+        direction: "matrix-to-threema",
+        matrixEventId: "$outgoing-g7",
+        threemaMessageId: "threema-1"
+      },
+      {
+        direction: "threema-to-matrix",
+        matrixEventId: "$1:!room-1:localhost",
+        threemaMessageId: "threema-incoming-g7"
       }
     ]
   );
