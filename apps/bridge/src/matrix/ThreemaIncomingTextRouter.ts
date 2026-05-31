@@ -1,6 +1,7 @@
 import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBackendHost.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
+import { DuplicatePortalError } from "../storage/portals.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
 
 export interface ThreemaIncomingTextEvent {
@@ -52,6 +53,8 @@ export interface MatrixRoomService {
   sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
+  /** Update a room's name. Called by the ghost user (room creator/admin). Non-fatal if it fails. */
+  setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void>;
 }
 
 export interface EnsureDirectRoomOptions {
@@ -133,6 +136,8 @@ export class ThreemaIncomingTextRouter {
   readonly #matrixRooms: MatrixRoomService;
   readonly #events: BridgeEventStore;
   readonly #displaynameTemplate: string;
+  /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
+  readonly #knownDisplayNames = new Map<string, string>();
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
@@ -143,13 +148,17 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage> {
-    const { remoteUser, portal } = await this.#ensureGhostAndPortal(event);
+    const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
 
-    const sent = await this.#matrixRooms.sendTextAsGhost({
-      roomId: portal.matrixRoomId,
-      ghostMatrixUserId: remoteUser.matrixUserId,
-      text: event.text
-    });
+    const { result: sent, portal } = await this.#sendWithPortalRecovery(
+      initialPortal,
+      () => this.#createDirectPortal(event, remoteUser),
+      (p) => this.#matrixRooms.sendTextAsGhost({
+        roomId: p.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        text: event.text
+      })
+    );
 
     await this.#events.recordEvent({
       ownerMatrixUserId: event.ownerMatrixUserId,
@@ -163,13 +172,17 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage> {
-    const { remoteUser, portal } = await this.#ensureGhostAndPortal(event);
+    const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
 
-    const sent = await this.#matrixRooms.uploadAndSendMediaAsGhost({
-      roomId: portal.matrixRoomId,
-      ghostMatrixUserId: remoteUser.matrixUserId,
-      media: event.media
-    });
+    const { result: sent, portal } = await this.#sendWithPortalRecovery(
+      initialPortal,
+      () => this.#createDirectPortal(event, remoteUser),
+      (p) => this.#matrixRooms.uploadAndSendMediaAsGhost({
+        roomId: p.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        media: event.media
+      })
+    );
 
     await this.#events.recordEvent({
       ownerMatrixUserId: event.ownerMatrixUserId,
@@ -183,13 +196,17 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingGroupText(event: ThreemaIncomingGroupTextEvent): Promise<RoutedThreemaTextMessage> {
-    const { remoteUser, portal } = await this.#ensureGroupGhostAndPortal(event);
+    const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
 
-    const sent = await this.#matrixRooms.sendTextAsGhost({
-      roomId: portal.matrixRoomId,
-      ghostMatrixUserId: remoteUser.matrixUserId,
-      text: event.text
-    });
+    const { result: sent, portal } = await this.#sendWithPortalRecovery(
+      initialPortal,
+      () => this.#createGroupPortal(event, remoteUser),
+      (p) => this.#matrixRooms.sendTextAsGhost({
+        roomId: p.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        text: event.text
+      })
+    );
 
     await this.#events.recordEvent({
       ownerMatrixUserId: event.ownerMatrixUserId,
@@ -203,13 +220,17 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingGroupMedia(event: ThreemaIncomingGroupMediaEvent): Promise<RoutedThreemaTextMessage> {
-    const { remoteUser, portal } = await this.#ensureGroupGhostAndPortal(event);
+    const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
 
-    const sent = await this.#matrixRooms.uploadAndSendMediaAsGhost({
-      roomId: portal.matrixRoomId,
-      ghostMatrixUserId: remoteUser.matrixUserId,
-      media: event.media
-    });
+    const { result: sent, portal } = await this.#sendWithPortalRecovery(
+      initialPortal,
+      () => this.#createGroupPortal(event, remoteUser),
+      (p) => this.#matrixRooms.uploadAndSendMediaAsGhost({
+        roomId: p.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        media: event.media
+      })
+    );
 
     await this.#events.recordEvent({
       ownerMatrixUserId: event.ownerMatrixUserId,
@@ -220,6 +241,40 @@ export class ThreemaIncomingTextRouter {
     });
 
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+  }
+
+  /**
+   * Try to send via sendFn. If the ghost user is forbidden from the room (stale portal),
+   * delete the portal record, recreate the room, and retry once.
+   */
+  async #sendWithPortalRecovery<T>(
+    portal: Portal,
+    recreateFn: () => Promise<Portal>,
+    sendFn: (p: Portal) => Promise<T>
+  ): Promise<{ result: T; portal: Portal }> {
+    try {
+      return { result: await sendFn(portal), portal };
+    } catch (error: unknown) {
+      if (!isRoomForbiddenError(error)) throw error;
+      // Stale portal: ghost can no longer send to the persisted room. Delete and recreate.
+      await this.#portals.deletePortal(portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId);
+      let newPortal: Portal;
+      try {
+        newPortal = await recreateFn();
+      } catch (createErr: unknown) {
+        if (createErr instanceof DuplicatePortalError) {
+          // Another concurrent message already recreated the portal; fetch and use it.
+          const fetched = await this.#portals.getPortalByConversation(
+            portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId
+          );
+          if (fetched === undefined) throw createErr;
+          newPortal = fetched;
+        } else {
+          throw createErr;
+        }
+      }
+      return { result: await sendFn(newPortal), portal: newPortal };
+    }
   }
 
   async #ensureGhostAndPortal(
@@ -248,6 +303,17 @@ export class ThreemaIncomingTextRouter {
       existingPortal ??
       (await this.#createDirectPortal(event, remoteUser));
 
+    // Update the DM room name when the contact's display name changes.
+    if (existingPortal !== undefined) {
+      const cachedName = this.#knownDisplayNames.get(remoteUser.matrixUserId);
+      if (cachedName !== formattedDisplayName) {
+        await this.#matrixRooms
+          .setRoomName(portal.matrixRoomId, remoteUser.matrixUserId, formattedDisplayName)
+          .catch(() => {});
+      }
+    }
+    this.#knownDisplayNames.set(remoteUser.matrixUserId, formattedDisplayName);
+
     return { remoteUser, portal };
   }
 
@@ -267,6 +333,7 @@ export class ThreemaIncomingTextRouter {
       event.senderThreemaIdentity
     );
     await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
+    this.#knownDisplayNames.set(remoteUser.matrixUserId, formattedDisplayName);
 
     const existingPortal = await this.#portals.getPortalByConversation(
       event.ownerMatrixUserId,
@@ -316,4 +383,10 @@ export class ThreemaIncomingTextRouter {
       conversationType: "group"
     });
   }
+}
+
+function isRoomForbiddenError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const e = error as Record<string, unknown>;
+  return e["errcode"] === "M_FORBIDDEN" || e["httpStatus"] === 403 || e["statusCode"] === 403;
 }

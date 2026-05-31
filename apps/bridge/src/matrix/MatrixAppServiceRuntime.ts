@@ -121,6 +121,7 @@ export interface MatrixAppServiceIntent {
     options: MatrixUploadContentOptions
   ): Promise<{ readonly content_uri: string }>;
   setDisplayName?(displayName: string): Promise<void>;
+  setRoomName?(roomId: string, name: string): Promise<void>;
 }
 
 export type MatrixEventContent = Readonly<Record<string, unknown>>;
@@ -183,9 +184,11 @@ export class MatrixAppServiceMessenger implements ManagementMessenger {
 
 export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #intents: MatrixAppServiceIntentProvider;
+  readonly #botMatrixUserId: string;
 
-  public constructor(options: { readonly intents: MatrixAppServiceIntentProvider }) {
+  public constructor(options: { readonly intents: MatrixAppServiceIntentProvider; readonly botMatrixUserId: string }) {
     this.#intents = options.intents;
+    this.#botMatrixUserId = options.botMatrixUserId;
   }
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
@@ -195,7 +198,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
 
     const room = await ghostIntent.createRoom({
-      invite: [options.ownerMatrixUserId],
+      invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       is_direct: true,
       preset: "trusted_private_chat",
       name: options.suggestedName
@@ -210,7 +213,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
 
     const room = await ghostIntent.createRoom({
-      invite: [options.ownerMatrixUserId],
+      invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       preset: "trusted_private_chat",
       name: options.roomName
     });
@@ -261,6 +264,11 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     const intent = this.#intents.getIntent(ghostUserId);
     await intent.setDisplayName?.(displayName);
+  }
+
+  public async setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    await intent.setRoomName?.(roomId, name);
   }
 }
 

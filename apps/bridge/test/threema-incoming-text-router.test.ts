@@ -19,6 +19,7 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public readonly sentTexts: SendTextAsGhostOptions[] = [];
   public readonly sentMedia: SendMediaAsGhostOptions[] = [];
   public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
+  public readonly renamedRooms: Array<{ roomId: string; ghostMatrixUserId: string; name: string }> = [];
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
@@ -42,6 +43,10 @@ class FakeMatrixRoomService implements MatrixRoomService {
 
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     this.ensuredProfiles.push({ ghostUserId, displayName });
+  }
+
+  public async setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
+    this.renamedRooms.push({ roomId, ghostMatrixUserId, name });
   }
 }
 
@@ -252,6 +257,9 @@ test("updates ghost display name on subsequent messages without re-creating the 
   assert.equal(matrixRooms.ensuredRooms.length, 1, "portal room created only once");
   assert.equal(matrixRooms.ensuredProfiles.length, 2, "profile updated on each message");
   assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed (Threema)");
+  assert.deepEqual(matrixRooms.renamedRooms, [
+    { roomId: "!room-1:localhost", ghostMatrixUserId: "@threema_echoecho:localhost", name: "Echo Echo Renamed (Threema)" }
+  ], "room renamed when display name changes");
 });
 
 test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaAsGhost", async () => {
@@ -458,4 +466,94 @@ test("routes incoming Threema group media to Matrix group room", async () => {
   assert.equal(result.portal.conversationType, "group");
   assert.equal(matrixRooms.sentMedia.length, 1);
   assert.equal(matrixRooms.sentTexts.length, 0);
+});
+
+// --- Stale portal recovery tests ---
+
+class ForbiddenOnFirstSendRoomService extends FakeMatrixRoomService {
+  public failNextSend = false;
+
+  public override async sendTextAsGhost(
+    options: SendTextAsGhostOptions
+  ): Promise<{ readonly matrixEventId: string }> {
+    if (this.failNextSend) {
+      this.failNextSend = false;
+      const err = Object.assign(new Error("You are not invited to this room."), {
+        errcode: "M_FORBIDDEN"
+      });
+      throw err;
+    }
+    return super.sendTextAsGhost(options);
+  }
+}
+
+test("recreates stale portal and retries send when M_FORBIDDEN is thrown", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new ForbiddenOnFirstSendRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  // Create an initial portal (simulates a persisted-across-restart stale portal).
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    matrixRoomId: "!stale-room:localhost",
+    conversationType: "direct"
+  });
+
+  // Make the first send attempt fail with M_FORBIDDEN.
+  matrixRooms.failNextSend = true;
+
+  const result = await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "hello"
+  });
+
+  // A new room should have been created (the recovery path creates a new portal).
+  assert.equal(matrixRooms.ensuredRooms.length, 1, "new room created after stale portal recovery");
+  assert.equal(result.portal.matrixRoomId, "!room-1:localhost", "message routed to the new room");
+  assert.equal(matrixRooms.sentTexts.length, 1, "message was delivered after recovery");
+  assert.equal(matrixRooms.sentTexts[0]?.text, "hello");
+
+  // Old stale portal should be gone from the store; the new one is used.
+  const portalInDb = await portals.getPortalByConversation("@alice:localhost", "alice-login", "contact-ECHOECHO");
+  assert.equal(portalInDb?.matrixRoomId, "!room-1:localhost", "portal store updated to new room");
+});
+
+test("does not suppress non-M_FORBIDDEN errors during send", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new class extends FakeMatrixRoomService {
+    public override async sendTextAsGhost(): Promise<never> {
+      throw Object.assign(new Error("Internal Server Error"), { httpStatus: 500 });
+    }
+  }();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await assert.rejects(
+    () => router.routeIncomingText({
+      ownerMatrixUserId: "@alice:localhost",
+      loginId: "alice-login",
+      threemaMessageId: "msg-1",
+      threemaConversationId: "contact-ECHOECHO",
+      senderThreemaIdentity: "ECHOECHO",
+      text: "hello"
+    }),
+    /Internal Server Error/
+  );
 });

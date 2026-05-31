@@ -285,13 +285,17 @@ async function main(): Promise<void> {
           async setDisplayName(displayName: string) {
             await intent.ensureRegistered();
             await intent.setDisplayName(displayName);
+          },
+          async setRoomName(roomId: string, name: string) {
+            await intent.ensureRegistered();
+            await intent.sendStateEvent(roomId, "m.room.name", "", { name });
           }
         };
       }
     };
 
     const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
-    const roomService = new MatrixAppServiceRoomService({ intents: deferredIntentProvider });
+    const roomService = new MatrixAppServiceRoomService({ intents: deferredIntentProvider, botMatrixUserId: botUserId });
 
     // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
     incomingText = new ThreemaIncomingTextRouter({

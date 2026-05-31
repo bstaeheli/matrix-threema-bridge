@@ -216,7 +216,7 @@ test("proves G6 multi-user isolation across session ownership, portal routing, i
     }),
     incomingText: new ThreemaIncomingTextRouter({
       events,
-      matrixRooms: new MatrixAppServiceRoomService({ intents }),
+      matrixRooms: new MatrixAppServiceRoomService({ intents, botMatrixUserId: "@bridgebot:localhost" }),
       portals,
       remoteUsers
     })
@@ -334,7 +334,7 @@ test("proves G6 multi-user isolation across session ownership, portal routing, i
   const bobGhostIntent = intents.getIntent("@threema_bobin:localhost");
   assert.deepEqual(aliceGhostIntent.createdRooms, [
     {
-      invite: ["@alice:localhost"],
+      invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
       name: "ALICEIN"
@@ -342,7 +342,7 @@ test("proves G6 multi-user isolation across session ownership, portal routing, i
   ]);
   assert.deepEqual(bobGhostIntent.createdRooms, [
     {
-      invite: ["@bob:localhost"],
+      invite: ["@bob:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
       name: "BOBIN"

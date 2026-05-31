@@ -167,7 +167,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   });
   const incoming = new ThreemaIncomingTextRouter({
     events,
-    matrixRooms: new MatrixAppServiceRoomService({ intents }),
+    matrixRooms: new MatrixAppServiceRoomService({ intents, botMatrixUserId: "@bridgebot:localhost" }),
     portals,
     remoteUsers
   });
@@ -251,7 +251,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   const ghostIntent = intents.getIntent("@threema_newsender:localhost");
   assert.deepEqual(ghostIntent.createdRooms, [
     {
-      invite: ["@alice:localhost"],
+      invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
       name: "NEWSENDER"
@@ -317,7 +317,7 @@ test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient 
     }),
     incomingText: new ThreemaIncomingTextRouter({
       events,
-      matrixRooms: new MatrixAppServiceRoomService({ intents }),
+      matrixRooms: new MatrixAppServiceRoomService({ intents, botMatrixUserId: "@bridgebot:localhost" }),
       portals,
       remoteUsers
     })
@@ -347,7 +347,7 @@ test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient 
   const ghostIntent = intents.getIntent("@threema_newsender:localhost");
   assert.deepEqual(ghostIntent.createdRooms, [
     {
-      invite: ["@alice:localhost"],
+      invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
       name: "NEWSENDER"

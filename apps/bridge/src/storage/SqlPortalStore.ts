@@ -79,6 +79,13 @@ export class SqlPortalStore implements PortalStore {
     );
     return portal;
   }
+
+  public async deletePortal(ownerMatrixUserId: string, loginId: string, threemaConversationId: string): Promise<void> {
+    await this.#executor.run(
+      `DELETE FROM portals WHERE owner_matrix_user_id = ? AND login_id = ? AND threema_conversation_id = ?`,
+      [ownerMatrixUserId, loginId, threemaConversationId]
+    );
+  }
 }
 
 function portalFromRow(row: PortalRow): Portal {
@@ -94,8 +101,6 @@ function portalFromRow(row: PortalRow): Portal {
 }
 
 function parseConversationType(value: string): PortalConversationType {
-  if (value === "direct") {
-    return value;
-  }
+  if (value === "direct" || value === "group") return value;
   throw new TypeError(`Unknown portal conversation type in database: ${value}`);
 }
