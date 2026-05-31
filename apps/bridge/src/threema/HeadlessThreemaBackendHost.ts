@@ -114,7 +114,10 @@ export interface HeadlessBackendPreflightOptions {
 }
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
-const defaultUpstreamRoot = path.join(workspaceRoot, "vendor", "threema-desktop");
+// Allow override via env var for Docker deployments where vendor sources are at a non-default location.
+const defaultUpstreamRoot = process.env.UPSTREAM_ROOT
+  ? path.resolve(process.env.UPSTREAM_ROOT, "vendor", "threema-desktop")
+  : path.join(workspaceRoot, "vendor", "threema-desktop");
 
 const requiredSourceFiles: readonly RequiredSourceFile[] = [
   {
