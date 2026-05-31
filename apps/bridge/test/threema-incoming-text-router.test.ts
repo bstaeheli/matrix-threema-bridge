@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  formatGhostDisplayName,
   ThreemaIncomingTextRouter,
   type EnsureDirectRoomOptions,
   type MatrixRoomService,
@@ -184,7 +185,8 @@ test("sets ghost display name from senderName and uses it as room name", async (
     events: new InMemoryBridgeEventStore(),
     matrixRooms,
     portals,
-    remoteUsers
+    remoteUsers,
+    displaynameTemplate: "{{.Name}} (Threema)"
   });
 
   await router.routeIncomingText({
@@ -201,11 +203,11 @@ test("sets ghost display name from senderName and uses it as room name", async (
     {
       ownerMatrixUserId: "@alice:localhost",
       ghostMatrixUserId: "@threema_echoecho:localhost",
-      suggestedName: "Echo Echo"
+      suggestedName: "Echo Echo (Threema)"
     }
   ]);
   assert.deepEqual(matrixRooms.ensuredProfiles, [
-    { ghostUserId: "@threema_echoecho:localhost", displayName: "Echo Echo" }
+    { ghostUserId: "@threema_echoecho:localhost", displayName: "Echo Echo (Threema)" }
   ]);
 });
 
@@ -217,7 +219,8 @@ test("updates ghost display name on subsequent messages without re-creating the 
     events: new InMemoryBridgeEventStore(),
     matrixRooms,
     portals,
-    remoteUsers
+    remoteUsers,
+    displaynameTemplate: "{{.Name}} (Threema)"
   });
 
   await router.routeIncomingText({
@@ -241,7 +244,7 @@ test("updates ghost display name on subsequent messages without re-creating the 
 
   assert.equal(matrixRooms.ensuredRooms.length, 1, "portal room created only once");
   assert.equal(matrixRooms.ensuredProfiles.length, 2, "profile updated on each message");
-  assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed");
+  assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed (Threema)");
 });
 
 test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaAsGhost", async () => {
@@ -323,4 +326,26 @@ test("reuses portal for media messages after text messages", async () => {
   assert.equal(matrixRooms.sentTexts.length, 1);
   assert.equal(matrixRooms.sentMedia.length, 1);
   assert.equal(matrixRooms.sentMedia[0]?.roomId, "!room-1:localhost");
+});
+
+// --- formatGhostDisplayName unit tests ---
+
+test("formatGhostDisplayName: uses name when available", () => {
+  assert.equal(formatGhostDisplayName("{{.Name}} (Threema)", "Alice", "AAAAAAAA"), "Alice (Threema)");
+});
+
+test("formatGhostDisplayName: falls back to identity when name is undefined", () => {
+  assert.equal(formatGhostDisplayName("{{.Name}} (Threema)", undefined, "AAAAAAAA"), "AAAAAAAA (Threema)");
+});
+
+test("formatGhostDisplayName: supports {{.Identity}} placeholder", () => {
+  assert.equal(formatGhostDisplayName("{{.Name}} [{{.Identity}}]", "Alice", "AAAAAAAA"), "Alice [AAAAAAAA]");
+});
+
+test("formatGhostDisplayName: default template {{.Name}} returns name as-is", () => {
+  assert.equal(formatGhostDisplayName("{{.Name}}", "Alice", "AAAAAAAA"), "Alice");
+});
+
+test("formatGhostDisplayName: identity-only template ignores name", () => {
+  assert.equal(formatGhostDisplayName("{{.Identity}}", "Alice", "AAAAAAAA"), "AAAAAAAA");
 });

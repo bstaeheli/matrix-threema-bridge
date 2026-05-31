@@ -54,6 +54,23 @@ export interface ThreemaIncomingTextRouterOptions {
   readonly remoteUsers: RemoteUserStore;
   readonly matrixRooms: MatrixRoomService;
   readonly events: BridgeEventStore;
+  /** Go-style template string, e.g. "{{.Name}} (Threema)". Defaults to "{{.Name}}". */
+  readonly displaynameTemplate?: string;
+}
+
+/**
+ * Format a ghost display name using the configured template.
+ * Supports {{.Name}} and {{.Identity}} placeholders.
+ * Falls back to identity when name is not available.
+ */
+export function formatGhostDisplayName(
+  template: string,
+  name: string | undefined,
+  identity: string
+): string {
+  return template
+    .replaceAll("{{.Name}}", name ?? identity)
+    .replaceAll("{{.Identity}}", identity);
 }
 
 export interface RoutedThreemaTextMessage {
@@ -76,12 +93,14 @@ export class ThreemaIncomingTextRouter {
   readonly #remoteUsers: RemoteUserStore;
   readonly #matrixRooms: MatrixRoomService;
   readonly #events: BridgeEventStore;
+  readonly #displaynameTemplate: string;
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
     this.#remoteUsers = options.remoteUsers;
     this.#matrixRooms = options.matrixRooms;
     this.#events = options.events;
+    this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage> {
@@ -134,9 +153,12 @@ export class ThreemaIncomingTextRouter {
       displayName: event.senderName
     });
 
-    if (remoteUser.displayName !== undefined) {
-      await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, remoteUser.displayName);
-    }
+    const formattedDisplayName = formatGhostDisplayName(
+      this.#displaynameTemplate,
+      remoteUser.displayName,
+      event.senderThreemaIdentity
+    );
+    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
 
     const existingPortal = await this.#portals.getPortalByConversation(
       event.ownerMatrixUserId,
@@ -151,10 +173,15 @@ export class ThreemaIncomingTextRouter {
   }
 
   async #createDirectPortal(event: ThreemaIncomingBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
+    const displayName = formatGhostDisplayName(
+      this.#displaynameTemplate,
+      remoteUser.displayName,
+      event.senderThreemaIdentity
+    );
     const roomId = await this.#matrixRooms.ensureDirectRoom({
       ownerMatrixUserId: event.ownerMatrixUserId,
       ghostMatrixUserId: remoteUser.matrixUserId,
-      suggestedName: remoteUser.displayName ?? event.senderThreemaIdentity
+      suggestedName: displayName
     });
 
     return await this.#portals.createPortal({

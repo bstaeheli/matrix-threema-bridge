@@ -267,7 +267,8 @@ async function main(): Promise<void> {
       portals: portalStore,
       remoteUsers: remoteUserStore,
       matrixRooms: roomService,
-      events: eventStore
+      events: eventStore,
+      displaynameTemplate: config.bridge.displayname_template
     });
 
     // --- Management Commands ---
