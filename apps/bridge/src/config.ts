@@ -48,7 +48,14 @@ export async function loadConfig(configPath: string): Promise<BridgeConfig> {
   const rawConfig = await readFile(configPath, "utf8");
   const parsedConfig: unknown = parse(rawConfig);
 
-  return configSchema.parse(parsedConfig);
+  const config = configSchema.parse(parsedConfig);
+
+  // Allow env vars to override specific config values (useful for Docker deployments).
+  if (process.env.BRIDGE_DB_URI) {
+    config.database.uri = process.env.BRIDGE_DB_URI;
+  }
+
+  return config;
 }
 
 /**

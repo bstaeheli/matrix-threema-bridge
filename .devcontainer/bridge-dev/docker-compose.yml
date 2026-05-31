@@ -80,7 +80,7 @@ services:
       sh -c "corepack enable && pnpm install --frozen-lockfile && npx tsx apps/bridge/src/main.ts"
     volumes:
       # Mount full repo so vendor/threema-desktop is available to esbuild at runtime.
-      - ../..:/workspace:ro
+      - ../..:/workspace
       # Writable overlay for node_modules (cache across restarts).
       - bridge-node-modules:/workspace/node_modules
       # Persistent Threema profile storage (set profiles_dir: /data/profiles in config).
@@ -97,11 +97,11 @@ services:
       synapse:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:9000/health || exit 1"]
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:9000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 20s
       timeout: 5s
       retries: 5
-      start_period: 60s
+      start_period: 90s
 
 volumes:
   config-persistent:
