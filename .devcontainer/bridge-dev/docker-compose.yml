@@ -58,7 +58,7 @@ services:
       # AppService registrations are dropped here after running register-bridge.sh.
       - ../../dev/synapse/appservices:/data/appservices:ro
     ports:
-      - "127.0.0.1:8008:8008"
+      - "0.0.0.0:8008:8008"
     healthcheck:
       test: ["CMD-SHELL", "curl -fSs http://localhost:8008/health || exit 1"]
       interval: 15s

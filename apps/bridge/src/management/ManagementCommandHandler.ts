@@ -177,10 +177,18 @@ export class ManagementCommandHandler {
   #parseCommand(body: string): string | undefined {
     const normalized = body.trim().replace(/\s+/g, " ");
     const prefix = `${this.#commandPrefix} `;
-    if (!normalized.startsWith(prefix)) {
-      return undefined;
+    if (normalized.startsWith(prefix)) {
+      return normalized.slice(prefix.length).split(" ")[0]?.toLowerCase();
     }
 
-    return normalized.slice(prefix.length).split(" ")[0]?.toLowerCase();
+    // In management rooms, allow commands without prefix
+    const bare = normalized.split(" ")[0]?.toLowerCase();
+    if (bare !== undefined && this.#knownCommands.has(bare)) {
+      return bare;
+    }
+
+    return undefined;
   }
+
+  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing"]);
 }
