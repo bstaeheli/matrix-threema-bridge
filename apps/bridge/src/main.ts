@@ -158,20 +158,36 @@ async function main(): Promise<void> {
         profileDir: login.profileDir,
         backendHost,
         onIncomingMessage: (message) => {
-          if (message.body === undefined || message.senderIdentity === undefined) {
+          if (message.senderIdentity === undefined) {
             return;
           }
-          void incomingText.routeIncomingText({
-            ownerMatrixUserId: login.ownerMatrixUserId,
-            loginId: login.loginId,
-            threemaMessageId: message.messageId,
-            threemaConversationId: message.conversationTag,
-            senderThreemaIdentity: message.senderIdentity,
-            senderName: message.senderName,
-            text: message.body
-          }).catch((error) => {
-            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema message to Matrix");
-          });
+          if (message.body !== undefined) {
+            void incomingText.routeIncomingText({
+              ownerMatrixUserId: login.ownerMatrixUserId,
+              loginId: login.loginId,
+              threemaMessageId: message.messageId,
+              threemaConversationId: message.conversationTag,
+              senderThreemaIdentity: message.senderIdentity,
+              senderName: message.senderName,
+              text: message.body
+            }).catch((error) => {
+              logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
+            });
+          } else if (message.media !== undefined) {
+            void incomingText.routeIncomingMedia({
+              ownerMatrixUserId: login.ownerMatrixUserId,
+              loginId: login.loginId,
+              threemaMessageId: message.messageId,
+              threemaConversationId: message.conversationTag,
+              senderThreemaIdentity: message.senderIdentity,
+              senderName: message.senderName,
+              media: message.media
+            }).catch((error) => {
+              logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema media to Matrix");
+            });
+          } else {
+            logger.debug({ loginId: login.loginId, messageId: message.messageId }, "Ignoring unsupported incoming Threema message type");
+          }
         },
         onConnectionError: (error) => {
           logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — reconnecting in 5s");
@@ -226,9 +242,10 @@ async function main(): Promise<void> {
               }
             });
           },
-          async uploadContent(data: string, opts: { name: string; type: string }) {
+          async uploadContent(data: string | Buffer, opts: { name: string; type: string }) {
             await intent.ensureRegistered();
-            const uploaded = await intent.uploadContent(Buffer.from(data, "utf8"), {
+            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+            const uploaded = await intent.uploadContent(buf, {
               name: opts.name,
               type: opts.type
             });

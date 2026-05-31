@@ -235,18 +235,64 @@ function createVirtualRuntimeSource(): string {
       return endpoint.transfer(remote, [remote]);
     }
 
-    function createNotificationCreator(options) {
+    async function fetchMessageMedia(handle, conversationTag, messageIdStr) {
+      if (!conversationTag.startsWith("contact-")) {
+        return undefined; // group media not yet supported
+      }
+      const identity = conversationTag.slice(8);
+      const contact = handle.model.contacts.getByIdentity(identity);
+      if (!contact) return undefined;
+      const receiverLookup = { type: contact.type, uid: contact.ctx };
+      const conversation = handle.model.conversations.getForReceiver(receiverLookup);
+      if (!conversation) return undefined;
+
+      const messageId = BigInt(messageIdStr);
+      const messageStore = conversation.get().controller.getMessage(messageId);
+      if (!messageStore) return undefined;
+
+      const message = messageStore.get();
+      const type = message.type;
+      if (!["file", "image", "video", "audio"].includes(type)) return undefined;
+
+      try {
+        const view = message.view;
+        const { bytes, mediaType } = await message.controller.blob();
+        return {
+          type,
+          mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
+          fileName: view.fileName,
+          caption: view.caption,
+          bytes: Buffer.from(bytes),
+        };
+      } catch (err) {
+        console.warn("[headless] media blob fetch failed:", err?.message ?? err);
+        return undefined;
+      }
+    }
+
+    function createNotificationCreator(options, getHandle) {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
-        create(notification) {
+        async create(notification) {
           if (notification.type === "new-message" && options?.onIncomingMessage) {
             const tag = notification.options?.tag ?? "";
             // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-GROUPID" for groups
             const senderIdentity = tag.startsWith("contact-") ? tag.slice(8) : undefined;
+            const body = notification.options?.body;
+
+            let media = undefined;
+            if (body === undefined && notification.identifier) {
+              const handle = getHandle?.();
+              if (handle) {
+                media = await fetchMessageMedia(handle, tag, notification.identifier);
+              }
+            }
+
             options.onIncomingMessage({
               senderIdentity,
               senderName: notification.senderName ?? notification.receiverConversation,
-              body: notification.options?.body,
+              body,
+              media,
               conversationTag: tag,
               messageId: notification.identifier,
             });
@@ -259,9 +305,9 @@ function createVirtualRuntimeSource(): string {
       };
     }
 
-    function createBackendInit(endpoint, logging, options) {
+    function createBackendInit(endpoint, logging, options, getHandle) {
       const { local: notifLocal, remote: notifRemote } = endpoint.createEndpointPair();
-      endpoint.exposeProxy(createNotificationCreator(options), notifLocal, logging.logger("headless.notification"));
+      endpoint.exposeProxy(createNotificationCreator(options, getHandle), notifLocal, logging.logger("headless.notification"));
       return endpoint.transfer(
         {
           electronEndpoint: exposeFrontendEndpoint(endpoint, logging, "electron"),
@@ -404,7 +450,7 @@ function createVirtualRuntimeSource(): string {
       };
 
       const backendEndpoint = await Backend.createFromKeyStorage(
-        createBackendInit(endpoint, logging, options),
+        createBackendInit(endpoint, logging, options, () => capturedHandle),
         factories,
         services,
         options.keyStoragePassword,

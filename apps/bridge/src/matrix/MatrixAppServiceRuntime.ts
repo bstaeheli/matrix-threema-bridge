@@ -8,6 +8,7 @@ import type { AppServiceTextMessageRouter, MatrixTextMessageEvent } from "./AppS
 import type {
   EnsureDirectRoomOptions,
   MatrixRoomService,
+  SendMediaAsGhostOptions,
   SendTextAsGhostOptions,
   ThreemaIncomingTextEvent,
   ThreemaIncomingTextRouter
@@ -115,7 +116,7 @@ export interface MatrixAppServiceIntent {
   sendEvent(roomId: string, eventType: string, content: MatrixEventContent): Promise<{ readonly event_id: string }>;
   createRoom?(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }>;
   uploadContent?(
-    data: string,
+    data: string | Buffer,
     options: MatrixUploadContentOptions
   ): Promise<{ readonly content_uri: string }>;
   setDisplayName?(displayName: string): Promise<void>;
@@ -209,9 +210,44 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     return { matrixEventId: sent.event_id };
   }
 
+  public async uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    const { media, roomId, ghostMatrixUserId } = options;
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+
+    if (intent.uploadContent === undefined) {
+      throw new Error("Matrix intent does not support uploadContent");
+    }
+
+    const uploaded = await intent.uploadContent(media.bytes, {
+      name: media.fileName ?? `threema-media.${media.mimeType.split("/")[1] ?? "bin"}`,
+      type: media.mimeType
+    });
+
+    const msgtype = mediaMsgtype(media.type);
+    const body = media.caption ?? media.fileName ?? uploaded.content_uri;
+
+    const sent = await intent.sendEvent(roomId, "m.room.message", {
+      msgtype,
+      body,
+      url: uploaded.content_uri,
+      info: { mimetype: media.mimeType, size: media.bytes.length }
+    });
+
+    return { matrixEventId: sent.event_id };
+  }
+
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     const intent = this.#intents.getIntent(ghostUserId);
     await intent.setDisplayName?.(displayName);
+  }
+}
+
+function mediaMsgtype(type: string): string {
+  switch (type) {
+    case "image": return "m.image";
+    case "video": return "m.video";
+    case "audio": return "m.audio";
+    default:      return "m.file";
   }
 }
 

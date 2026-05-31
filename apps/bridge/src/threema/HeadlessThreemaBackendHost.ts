@@ -90,10 +90,20 @@ export interface HeadlessThreemaBackendHostOptions {
   readonly environment?: "sandbox" | "live";
 }
 
+export interface IncomingThreemaMediaContent {
+  readonly type: "image" | "video" | "audio" | "file";
+  readonly mimeType: string;
+  readonly fileName?: string;
+  readonly caption?: string;
+  readonly bytes: Buffer;
+}
+
 export interface IncomingThreemaMessage {
   readonly senderIdentity?: string;
   readonly senderName?: string;
   readonly body?: string;
+  /** Present for image/video/audio/file messages; undefined for text-only messages. */
+  readonly media?: IncomingThreemaMediaContent;
   readonly conversationTag: string;
   readonly messageId: string;
 }

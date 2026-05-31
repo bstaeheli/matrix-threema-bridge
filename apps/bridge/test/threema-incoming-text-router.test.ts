@@ -4,6 +4,7 @@ import {
   ThreemaIncomingTextRouter,
   type EnsureDirectRoomOptions,
   type MatrixRoomService,
+  type SendMediaAsGhostOptions,
   type SendTextAsGhostOptions
 } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -13,6 +14,7 @@ import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 class FakeMatrixRoomService implements MatrixRoomService {
   public readonly ensuredRooms: EnsureDirectRoomOptions[] = [];
   public readonly sentTexts: SendTextAsGhostOptions[] = [];
+  public readonly sentMedia: SendMediaAsGhostOptions[] = [];
   public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
@@ -23,6 +25,11 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
     this.sentTexts.push(options);
     return { matrixEventId: `$matrix-${this.sentTexts.length}` };
+  }
+
+  public async uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    this.sentMedia.push(options);
+    return { matrixEventId: `$media-${this.sentMedia.length}` };
   }
 
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
@@ -235,4 +242,85 @@ test("updates ghost display name on subsequent messages without re-creating the 
   assert.equal(matrixRooms.ensuredRooms.length, 1, "portal room created only once");
   assert.equal(matrixRooms.ensuredProfiles.length, 2, "profile updated on each message");
   assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed");
+});
+
+test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaAsGhost", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const fakeImageBytes = Buffer.from("fake-image-data");
+
+  const result = await router.routeIncomingMedia({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "media-msg-1",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "Echo Echo",
+    media: {
+      type: "image",
+      mimeType: "image/jpeg",
+      fileName: "photo.jpg",
+      caption: "Look at this!",
+      bytes: fakeImageBytes
+    }
+  });
+
+  assert.equal(result.portal.matrixRoomId, "!room-1:localhost");
+  assert.equal(result.remoteUser.matrixUserId, "@threema_echoecho:localhost");
+  assert.equal(matrixRooms.sentTexts.length, 0, "no text sent");
+  assert.equal(matrixRooms.sentMedia.length, 1);
+  assert.deepEqual(matrixRooms.sentMedia[0], {
+    roomId: "!room-1:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    media: {
+      type: "image",
+      mimeType: "image/jpeg",
+      fileName: "photo.jpg",
+      caption: "Look at this!",
+      bytes: fakeImageBytes
+    }
+  });
+});
+
+test("reuses portal for media messages after text messages", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "hello"
+  });
+
+  await router.routeIncomingMedia({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-2",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    media: { type: "file", mimeType: "application/pdf", fileName: "doc.pdf", bytes: Buffer.from("pdf") }
+  });
+
+  assert.equal(matrixRooms.ensuredRooms.length, 1, "portal created only once");
+  assert.equal(matrixRooms.sentTexts.length, 1);
+  assert.equal(matrixRooms.sentMedia.length, 1);
+  assert.equal(matrixRooms.sentMedia[0]?.roomId, "!room-1:localhost");
 });

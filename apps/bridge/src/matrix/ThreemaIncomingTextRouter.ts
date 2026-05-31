@@ -1,3 +1,4 @@
+import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBackendHost.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
@@ -13,9 +14,20 @@ export interface ThreemaIncomingTextEvent {
   readonly text: string;
 }
 
+export interface ThreemaIncomingMediaEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaMessageId: string;
+  readonly threemaConversationId: string;
+  readonly senderThreemaIdentity: string;
+  readonly senderName?: string;
+  readonly media: IncomingThreemaMediaContent;
+}
+
 export interface MatrixRoomService {
   ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string>;
   sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
+  uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
 }
 
@@ -31,6 +43,12 @@ export interface SendTextAsGhostOptions {
   readonly text: string;
 }
 
+export interface SendMediaAsGhostOptions {
+  readonly roomId: string;
+  readonly ghostMatrixUserId: string;
+  readonly media: IncomingThreemaMediaContent;
+}
+
 export interface ThreemaIncomingTextRouterOptions {
   readonly portals: PortalStore;
   readonly remoteUsers: RemoteUserStore;
@@ -42,6 +60,15 @@ export interface RoutedThreemaTextMessage {
   readonly portal: Portal;
   readonly remoteUser: RemoteUser;
   readonly matrixEventId: string;
+}
+
+/** Shared base for both text and media incoming events. */
+interface ThreemaIncomingBaseEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  readonly senderThreemaIdentity: string;
+  readonly senderName?: string;
 }
 
 export class ThreemaIncomingTextRouter {
@@ -58,6 +85,48 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage> {
+    const { remoteUser, portal } = await this.#ensureGhostAndPortal(event);
+
+    const sent = await this.#matrixRooms.sendTextAsGhost({
+      roomId: portal.matrixRoomId,
+      ghostMatrixUserId: remoteUser.matrixUserId,
+      text: event.text
+    });
+
+    await this.#events.recordEvent({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      direction: "threema-to-matrix",
+      matrixEventId: sent.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    });
+
+    return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+  }
+
+  public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage> {
+    const { remoteUser, portal } = await this.#ensureGhostAndPortal(event);
+
+    const sent = await this.#matrixRooms.uploadAndSendMediaAsGhost({
+      roomId: portal.matrixRoomId,
+      ghostMatrixUserId: remoteUser.matrixUserId,
+      media: event.media
+    });
+
+    await this.#events.recordEvent({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      direction: "threema-to-matrix",
+      matrixEventId: sent.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    });
+
+    return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+  }
+
+  async #ensureGhostAndPortal(
+    event: ThreemaIncomingBaseEvent
+  ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
     const remoteUser = await this.#remoteUsers.upsertRemoteUser({
       ownerMatrixUserId: event.ownerMatrixUserId,
       loginId: event.loginId,
@@ -78,24 +147,10 @@ export class ThreemaIncomingTextRouter {
       existingPortal ??
       (await this.#createDirectPortal(event, remoteUser));
 
-    const sent = await this.#matrixRooms.sendTextAsGhost({
-      roomId: portal.matrixRoomId,
-      ghostMatrixUserId: remoteUser.matrixUserId,
-      text: event.text
-    });
-
-    await this.#events.recordEvent({
-      ownerMatrixUserId: event.ownerMatrixUserId,
-      loginId: event.loginId,
-      direction: "threema-to-matrix",
-      matrixEventId: sent.matrixEventId,
-      threemaMessageId: event.threemaMessageId
-    });
-
-    return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+    return { remoteUser, portal };
   }
 
-  async #createDirectPortal(event: ThreemaIncomingTextEvent, remoteUser: RemoteUser): Promise<Portal> {
+  async #createDirectPortal(event: ThreemaIncomingBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
     const roomId = await this.#matrixRooms.ensureDirectRoom({
       ownerMatrixUserId: event.ownerMatrixUserId,
       ghostMatrixUserId: remoteUser.matrixUserId,

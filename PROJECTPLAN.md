@@ -525,3 +525,85 @@ Bridge-side MVP work may continue against fake/simulated ThreemaBridgeClient ins
 
 This keeps progress focused on the Matrix/runtime surfaces while the external G4 pairing proof remains
 blocked by missing Sandbox device access.
+
+## MVP Status (as of 2026-05-31)
+
+All nine validation gates are **PASSED**. The MVP defined in the original scope is complete and
+verified end-to-end with a real Threema Sandbox account.
+
+| Gate | Status | Verified |
+|---|---|---|
+| G1 | ✅ PASS | `apps/bridge` starts without Electron |
+| G2 | ✅ PASS | `hasIdentity(profileDir)` returns correctly from headless context |
+| G3 | ✅ PASS | `loadExistingIdentity()` loads a paired profile without Electron |
+| G4 | ✅ PASS | Real secondary-device pairing via `!threema pair` + QR code on mobile |
+| G5 | ✅ PASS | Bridge restart reloads all paired sessions from PostgreSQL |
+| G6 | ✅ PASS | Two Matrix users pair separate Threema identities; no cross-routing |
+| G7 | ✅ PASS | AppService routing verified with fake `ThreemaBridgeClient` in contract tests |
+| G8 | ✅ PASS | Incoming Threema text message appears in correct Matrix portal room |
+| G9 | ✅ PASS | Matrix text message delivered to real Threema contact |
+
+### What was built
+
+**Infrastructure:**
+- Headless Threema Desktop backend host (`HeadlessThreemaBackendHost`, `HeadlessBackendRuntimeLoader`)
+  using esbuild to bundle the upstream Threema Desktop backend worker without Electron
+- Per-login profile directory isolation (one SQLite/key-storage tree per Threema session)
+- PostgreSQL-backed storage for user logins, portals, remote users, and event mappings
+- SQLite also supported for dev/single-user setups via a shared SQL interface
+
+**Matrix AppService:**
+- `matrix-appservice-bridge`-based AppService HTTP server
+- Ghost users (`@threema_<identity>:homeserver`) for Threema contacts
+- Portal rooms (one per login × Threema conversation)
+- Management room with `!threema` commands: `status`, `pair`, `unpair`, `help`
+- Auto-join for bridge-managed users; real Matrix users must accept invites normally
+- AppService namespace includes both ghost users (exclusive) and bot user (non-exclusive)
+
+**Session management:**
+- `BridgeSessionManager` with per-login Threema client lifecycle
+- Auto-reconnect on connection error (DESK-487 / duplicate connection handling)
+- Graceful shutdown with ordered teardown tasks
+
+**Message bridging:**
+- Incoming 1:1 Threema text → Matrix portal (ghost sends `m.text`)
+- Outgoing Matrix text → Threema contact (via owning login's session)
+- Cross-user isolation enforced: Matrix events only routed through owning login
+- Ghost user display names set from Threema contact's name on every message
+- Event deduplication via `events` table (Matrix event ID ↔ Threema message ID)
+
+**Developer tooling:**
+- Bridge devcontainer (`.devcontainer/bridge-dev/`) with Synapse + PostgreSQL sidecars
+- `dev/scripts/setup-dev.sh`, `register-bridge.sh`
+- `bridge.dev.yaml.example` with all config documented
+- Docker Compose service for bridge container
+- 80 automated tests (unit + contract + integration), 0 failures
+
+### Post-MVP Roadmap
+
+The text-message MVP is proven. The "do not implement before MVP" constraint is lifted.
+Priority order for next phases:
+
+**Phase A – Media messages (next)**
+- Incoming Threema images, videos, audio clips, and files → Matrix (`m.image`, `m.video`,
+  `m.audio`, `m.file`)
+- Caption text as Matrix message body
+- Ghost user avatar sync from Threema contact profile picture
+- Configurable displayname_template (following mautrix/signal pattern)
+
+**Phase B – Group chats**
+- Threema group conversations → Matrix group portal rooms
+- Group membership ghost users
+- Group admin events (member join/leave, name change)
+
+**Phase C – Message events**
+- Incoming message edits → Matrix `m.replace`
+- Incoming message deletes → Matrix redactions
+- Threema delivery/read receipts → Matrix read markers (optional)
+- Typing notifications (low priority)
+
+**Phase D – Reliability and ops**
+- Backfill on first join
+- Matrix end-to-bridge encryption (E2EE for portal rooms)
+- Matrix-side double puppeting (real user token for outgoing messages)
+- Production Docker image (self-contained, no repo mount required)
