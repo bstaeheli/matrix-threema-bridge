@@ -465,3 +465,36 @@ test("rejects media messages when downloader is not configured", async () => {
     (err: Error) => err.name === "MatrixMediaDownloadUnavailableError"
   );
 });
+
+test("routes text message to a group portal via conversationId", async () => {
+  const fakeClient = new FakeTextClient();
+  const clients = new FakeClientRegistry();
+  clients.addClient("@alice:localhost", "login-1", fakeClient);
+
+  const portals = new InMemoryPortalStore();
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "login-1",
+    threemaConversationId: "group-OWNER001-ab12cd34ef567890",
+    matrixRoomId: "!group-room:localhost",
+    conversationType: "group"
+  });
+
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events: new InMemoryBridgeEventStore(),
+    portals
+  });
+
+  const result = await router.routeMatrixEvent({
+    eventId: "$group-msg-1",
+    roomId: "!group-room:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "Hello group!" }
+  });
+
+  assert.equal(result.portal.conversationType, "group");
+  assert.equal(fakeClient.sentTexts.length, 1);
+  assert.equal(fakeClient.sentTexts[0]!.conversationId, "group-OWNER001-ab12cd34ef567890");
+  assert.equal(fakeClient.sentTexts[0]!.text, "Hello group!");
+});

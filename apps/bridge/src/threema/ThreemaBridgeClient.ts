@@ -61,6 +61,11 @@ export interface LoadedThreemaIdentity {
     recipientIdentity: string,
     media: BackfillMessageMedia
   ) => Promise<{ messageId: string }>;
+  readonly sendGroupTextMessage?: (conversationTag: string, text: string) => Promise<{ messageId: string }>;
+  readonly sendGroupMediaMessage?: (
+    conversationTag: string,
+    media: BackfillMessageMedia
+  ) => Promise<{ messageId: string }>;
   readonly backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly BackfillMessage[]>;
 }
 

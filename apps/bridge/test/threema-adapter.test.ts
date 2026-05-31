@@ -218,3 +218,83 @@ test("incoming message callback is passed through to backend host", async () => 
     await rm(profileDir, { recursive: true, force: true });
   }
 });
+
+test("sendTextMessage routes group conversations to sendGroupTextMessage", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+
+  try {
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.bin"), "");
+
+    const sentGroupTexts: Array<{ tag: string; text: string }> = [];
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      backendHost: {
+        async loadExistingIdentity() {
+          return {
+            profileDir,
+            sendTextMessage: async () => { throw new Error("should not be called for groups"); },
+            sendGroupTextMessage: async (conversationTag: string, text: string) => {
+              sentGroupTexts.push({ tag: conversationTag, text });
+              return { messageId: "grp-msg-1" };
+            }
+          };
+        },
+        async startPairing() {
+          throw new Error("not used");
+        }
+      }
+    });
+
+    await adapter.loadExistingIdentity({ keyStoragePassword: "" });
+    const result = await adapter.sendTextMessage({
+      conversationId: "group-OWNER001-ab12cd34ef567890",
+      text: "Hello group!"
+    });
+
+    assert.equal(result.threemaMessageId, "grp-msg-1");
+    assert.deepEqual(sentGroupTexts, [{ tag: "group-OWNER001-ab12cd34ef567890", text: "Hello group!" }]);
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});
+
+test("sendMediaMessage routes group conversations to sendGroupMediaMessage", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+
+  try {
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.bin"), "");
+
+    const sentGroupMedia: Array<{ tag: string; fileName: string | undefined }> = [];
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      backendHost: {
+        async loadExistingIdentity() {
+          return {
+            profileDir,
+            sendMediaMessage: async () => { throw new Error("should not be called for groups"); },
+            sendGroupMediaMessage: async (conversationTag: string, media: { fileName?: string }) => {
+              sentGroupMedia.push({ tag: conversationTag, fileName: media.fileName });
+              return { messageId: "grp-media-1" };
+            }
+          };
+        },
+        async startPairing() {
+          throw new Error("not used");
+        }
+      }
+    });
+
+    await adapter.loadExistingIdentity({ keyStoragePassword: "" });
+    const result = await adapter.sendMediaMessage({
+      conversationId: "group-ABCD1234-1122334455667788",
+      media: { type: "image", mimeType: "image/jpeg", fileName: "photo.jpg", bytes: Buffer.from("fake") }
+    });
+
+    assert.equal(result.threemaMessageId, "grp-media-1");
+    assert.deepEqual(sentGroupMedia, [{ tag: "group-ABCD1234-1122334455667788", fileName: "photo.jpg" }]);
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});

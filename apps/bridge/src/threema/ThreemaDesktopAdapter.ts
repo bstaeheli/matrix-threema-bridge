@@ -68,6 +68,17 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   }
 
   public async sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {
+    if (isGroupConversation(options.conversationId)) {
+      const sendFn = this.#loadedIdentity?.sendGroupTextMessage;
+      if (sendFn === undefined) {
+        throw new ThreemaBackendIntegrationBlockedError(
+          "Cannot send group text: Threema identity not loaded or sendGroupTextMessage not available"
+        );
+      }
+      const result = await sendFn(options.conversationId, options.text);
+      return { threemaMessageId: result.messageId };
+    }
+
     const sendFn = this.#loadedIdentity?.sendTextMessage;
     if (sendFn === undefined) {
       throw new ThreemaBackendIntegrationBlockedError(
@@ -81,6 +92,17 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   }
 
   public async sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage> {
+    if (isGroupConversation(options.conversationId)) {
+      const sendFn = this.#loadedIdentity?.sendGroupMediaMessage;
+      if (sendFn === undefined) {
+        throw new ThreemaBackendIntegrationBlockedError(
+          "Cannot send group media: Threema identity not loaded or sendGroupMediaMessage not available"
+        );
+      }
+      const result = await sendFn(options.conversationId, options.media);
+      return { threemaMessageId: result.messageId };
+    }
+
     const sendFn = this.#loadedIdentity?.sendMediaMessage;
     if (sendFn === undefined) {
       throw new ThreemaBackendIntegrationBlockedError(
@@ -111,6 +133,10 @@ export function extractIdentityFromConversationId(conversationId: string): strin
     return conversationId.slice("contact-".length);
   }
   return conversationId;
+}
+
+function isGroupConversation(conversationId: string): boolean {
+  return conversationId.startsWith("group-");
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

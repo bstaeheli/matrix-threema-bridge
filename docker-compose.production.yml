@@ -1,0 +1,57 @@
+# Matrix-Threema Bridge — Production Docker Compose
+#
+# For standalone deployment or integration with matrix-docker-ansible-deploy.
+#
+# Usage:
+#   1. Copy docker/config.production.yaml.example to ./config/config.yaml and edit
+#   2. Set THREEMA_KEY_STORAGE_PASSWORD in environment or .env file
+#   3. docker compose up -d
+#   4. Register the appservice with Synapse (see docs/DEPLOYMENT.md)
+
+services:
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: matrix-threema-bridge:latest
+    container_name: matrix-threema-bridge
+    restart: unless-stopped
+    environment:
+      - BRIDGE_CONFIG=/data/config/config.yaml
+      - THREEMA_KEY_STORAGE_PASSWORD=${THREEMA_KEY_STORAGE_PASSWORD}
+    volumes:
+      - ./config:/data/config
+      - bridge-profiles:/data/profiles
+    ports:
+      - "9000:9000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - default
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: matrix-threema-bridge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: matrix_threema_bridge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: matrix_threema_bridge
+    volumes:
+      - bridge-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U matrix_threema_bridge"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - default
+
+volumes:
+  bridge-profiles:
+  bridge-postgres:
+
+networks:
+  default:
+    name: matrix-threema-bridge

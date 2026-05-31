@@ -1,0 +1,57 @@
+# Matrix-Threema Bridge — Production Configuration
+#
+# This file is designed for deployment with matrix-docker-ansible-deploy.
+# Adjust the values below to match your environment.
+
+homeserver:
+  # Your Matrix server_name (the part after : in @user:example.com)
+  domain: example.com
+  # Internal URL where the bridge can reach Synapse.
+  # With matrix-docker-ansible-deploy, Synapse is on the same Docker network.
+  address: http://matrix-synapse:8008
+
+appservice:
+  # URL that Synapse will use to push events to the bridge.
+  # Must be reachable from the Synapse container.
+  address: http://matrix-threema-bridge:9000
+  hostname: 0.0.0.0
+  port: 9000
+  # Path to the generated AppService registration YAML.
+  registration: /data/config/registration.yaml
+  # Shared tokens (generate with: openssl rand -hex 32)
+  as_token: GENERATE_ME
+  hs_token: GENERATE_ME
+  # Bridge bot's Matrix localpart
+  sender_localpart: threemabot
+  # Unique appservice registration ID
+  id: matrix-threema-bridge
+
+database:
+  # PostgreSQL connection string.
+  # With matrix-docker-ansible-deploy's integrated Postgres:
+  type: postgres
+  uri: postgresql://matrix_threema_bridge:CHANGE_ME@matrix-postgres:5432/matrix_threema_bridge
+
+bridge:
+  # Template for ghost user Matrix IDs (Threema contacts).
+  username_template: "threema_{{.Identity}}"
+  displayname_template: "{{.Name}} (Threema)"
+  # Bot command prefix in management room.
+  command_prefix: "!threema"
+  # Which Matrix users are allowed to use this bridge.
+  allowed_users:
+    - "@*:example.com"
+  management_room_text:
+    welcome: "Hello! I'm the Threema bridge bot. Send !threema help to get started."
+
+threema:
+  # "live" for real Threema, "sandbox" for testing with Threema Sandbox app.
+  environment: live
+
+# Directory for per-user Threema Desktop profile storage (key storage, SQLite, blobs).
+# Mounted as a Docker volume for persistence.
+profiles_dir: /data/profiles
+
+logging:
+  level: info
+  format: json

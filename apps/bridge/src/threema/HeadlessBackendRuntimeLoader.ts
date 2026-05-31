@@ -61,6 +61,17 @@ export class HeadlessBackendRuntimeLoader {
           readonly bytes: Buffer;
         }
       ) => Promise<{ messageId: string }>;
+      sendGroupTextMessage?: (conversationTag: string, text: string) => Promise<{ messageId: string }>;
+      sendGroupMediaMessage?: (
+        conversationTag: string,
+        media: {
+          readonly type: "image" | "video" | "audio" | "file";
+          readonly mimeType: string;
+          readonly fileName?: string;
+          readonly caption?: string;
+          readonly bytes: Buffer;
+        }
+      ) => Promise<{ messageId: string }>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
     };
 
@@ -68,6 +79,8 @@ export class HeadlessBackendRuntimeLoader {
       profileDir: input.profileDir,
       sendTextMessage: result.sendTextMessage,
       sendMediaMessage: result.sendMediaMessage,
+      sendGroupTextMessage: result.sendGroupTextMessage,
+      sendGroupMediaMessage: result.sendGroupMediaMessage,
       backfillMessagesSince: result.backfillMessagesSince
         ? async (sinceMs: number, maxMessages?: number) =>
             (await result.backfillMessagesSince!(sinceMs, maxMessages)) as readonly BackfillMessage[]
@@ -907,12 +920,101 @@ function createVirtualRuntimeSource(): string {
         return { messageId: newestMessage.view.id.toString() };
       }
 
+      function getGroupConversation(conversationTag) {
+        if (!capturedHandle) {
+          throw new Error("Backend handle not captured - cannot send group messages");
+        }
+        // tag format: "group-CREATOR-HEXLE_GROUPID"
+        const rest = conversationTag.slice(6); // skip "group-"
+        const dashPos = rest.indexOf("-");
+        if (dashPos === -1) {
+          throw new Error(\`Invalid group conversation tag: \${conversationTag}\`);
+        }
+        const creatorIdentity = rest.slice(0, dashPos);
+        const hexGroupId = rest.slice(dashPos + 1);
+        const groupId = hexLeToU64(hexGroupId);
+        const group = capturedHandle.model.groups.getByGroupIdAndCreator(groupId, creatorIdentity);
+        if (!group) {
+          throw new Error(\`Group not found: \${conversationTag}\`);
+        }
+        // ReceiverType.GROUP = 2
+        const receiverLookup = { type: 2, uid: group.ctx };
+        const conversation = capturedHandle.model.conversations.getForReceiver(receiverLookup);
+        if (!conversation) {
+          throw new Error(\`Group conversation not found: \${conversationTag}\`);
+        }
+        return { conversation, receiverLookup };
+      }
+
+      async function sendGroupTextMessage(conversationTag, text) {
+        const { conversation } = getGroupConversation(conversationTag);
+        const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
+        const view = new DataView(bytes.buffer);
+        const id = view.getBigUint64(0, true);
+        await conversation.get().controller.addMessage.fromLocal({
+          direction: 1, // MessageDirection.OUTBOUND = 1
+          id,
+          createdAt: new Date(),
+          type: "text",
+          text,
+        });
+        return { messageId: id.toString() };
+      }
+
+      async function sendGroupMediaMessage(conversationTag, media) {
+        const { conversation, receiverLookup } = getGroupConversation(conversationTag);
+        const conversationViewModel = capturedHandle.viewModel.conversation(receiverLookup);
+        if (!conversationViewModel) {
+          throw new Error(\`Group conversation view model not found: \${conversationTag}\`);
+        }
+
+        const beforeIds = new Set();
+        for (const messageStore of conversation.get().controller.getAllMessages().get()) {
+          beforeIds.add(messageStore.get().view.id.toString());
+        }
+
+        await conversationViewModel.viewModelController.sendMessage({
+          type: "files",
+          files: [
+            {
+              bytes: media.bytes,
+              caption: media.caption,
+              fileName: media.fileName ?? "attachment",
+              fileSize: media.bytes.length,
+              mediaType: media.mimeType,
+              sendAsFile: media.type !== "image",
+            },
+          ],
+        });
+
+        let newestMessage = undefined;
+        for (const messageStore of conversation.get().controller.getAllMessages().get()) {
+          const message = messageStore.get();
+          const messageId = message.view.id.toString();
+          if (beforeIds.has(messageId) || message.view.direction !== 1) {
+            continue;
+          }
+          if (
+            newestMessage === undefined ||
+            newestMessage.view.createdAt.getTime() < message.view.createdAt.getTime()
+          ) {
+            newestMessage = message;
+          }
+        }
+
+        if (newestMessage === undefined) {
+          throw new Error(\`Sent group media message could not be located for: \${conversationTag}\`);
+        }
+
+        return { messageId: newestMessage.view.id.toString() };
+      }
+
       async function backfillMessagesSince(sinceMs, maxMessages = 500) {
         if (!capturedHandle) return [];
         return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, sendMediaMessage, backfillMessagesSince };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, backfillMessagesSince };
     }
 
     export async function ${pairingRuntimeExportName}(options) {
