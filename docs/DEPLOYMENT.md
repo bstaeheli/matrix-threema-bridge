@@ -4,94 +4,87 @@ This guide covers deploying the bridge with [matrix-docker-ansible-deploy](https
 
 ## Prerequisites
 
-- A working matrix-docker-ansible-deploy setup
-- PostgreSQL database (provided by the playbook)
-- Docker image built and available (see below)
+- A working matrix-docker-ansible-deploy setup (with Synapse + Traefik)
+- PostgreSQL database (provided by the playbook's integrated Postgres)
+- Docker image built and available
 
-## Step 1: Build and Push the Docker Image
+## Step 1: Build the Docker Image
 
-On your build machine:
+On the target server (or a build machine with Docker):
 
 ```bash
 git clone --recursive https://github.com/YOUR_ORG/matrix-threema-bridge.git
 cd matrix-threema-bridge
-docker build -t your-registry.example.com/matrix-threema-bridge:latest .
-docker push your-registry.example.com/matrix-threema-bridge:latest
+docker build -t localhost/matrix-threema-bridge:latest .
 ```
 
-Or build directly on the target server and tag locally:
+Or push to a registry:
 
 ```bash
-docker build -t localhost/matrix-threema-bridge:latest .
+docker build -t ghcr.io/YOUR_ORG/matrix-threema-bridge:latest .
+docker push ghcr.io/YOUR_ORG/matrix-threema-bridge:latest
 ```
 
 ## Step 2: Configure the Ansible Playbook
 
-Add the following to your `inventory/host_vars/matrix.example.com/vars.yml`:
+Add the following to your `inventory/host_vars/matrix.example.com/vars.yml`.
+
+### 2a. Variables and Secrets
 
 ```yaml
 # ──────────────────────────────────────────────────────────────────────────────
-# Matrix-Threema Bridge (auxiliary container via aux role)
+# Matrix-Threema Bridge
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Database setup
-matrix_threema_bridge_db_name: "matrix_threema_bridge"
-matrix_threema_bridge_db_user: "matrix_threema_bridge"
-matrix_threema_bridge_db_password: "GENERATE_A_STRONG_PASSWORD"
-
-aux_postgres_databases:
-  - name: "{{ matrix_threema_bridge_db_name }}"
-    username: "{{ matrix_threema_bridge_db_user }}"
-    password: "{{ matrix_threema_bridge_db_password }}"
-
-# Shared tokens (generate with: openssl rand -hex 32)
-matrix_threema_bridge_as_token: "GENERATE_WITH_openssl_rand_hex_32"
-matrix_threema_bridge_hs_token: "GENERATE_WITH_openssl_rand_hex_32"
+# Tokens (generate with: openssl rand -hex 32)
+matrix_threema_bridge_as_token: "CHANGE_ME_openssl_rand_hex_32"
+matrix_threema_bridge_hs_token: "CHANGE_ME_openssl_rand_hex_32"
 
 # Threema key storage password (encrypts Threema profile data at rest)
-matrix_threema_bridge_key_storage_password: "GENERATE_A_STRONG_PASSWORD"
+matrix_threema_bridge_key_storage_password: "CHANGE_ME_strong_password"
 
-# Container definition
-aux_container_definitions:
-  - id: matrix-threema-bridge
-    image: "your-registry.example.com/matrix-threema-bridge:latest"
-    # Or if built locally:
-    # image: "localhost/matrix-threema-bridge:latest"
-    restart: unless-stopped
-    environment:
-      BRIDGE_CONFIG: "/data/config/config.yaml"
-      THREEMA_KEY_STORAGE_PASSWORD: "{{ matrix_threema_bridge_key_storage_password }}"
-    volumes:
-      - "{{ matrix_base_data_path }}/threema-bridge/config:/data/config"
-      - "{{ matrix_base_data_path }}/threema-bridge/profiles:/data/profiles"
-    networks:
-      - traefik
-    labels:
-      traefik.enable: "false"
+# Database credentials (playbook-managed Postgres creates this automatically)
+matrix_threema_bridge_db_name: "matrix_threema_bridge"
+matrix_threema_bridge_db_user: "matrix_threema_bridge"
+matrix_threema_bridge_db_password: "CHANGE_ME_strong_password"
 
-# AppService registration (Synapse needs to know about the bridge)
-matrix_synapse_configuration_extension_yaml: |
-  app_service_config_files:
-    - /matrix-appservices/matrix-threema-bridge.yaml
+# Image reference
+matrix_threema_bridge_image: "localhost/matrix-threema-bridge:latest"
+# Or from a registry:
+# matrix_threema_bridge_image: "ghcr.io/YOUR_ORG/matrix-threema-bridge:latest"
+```
 
-# Generate the registration file
-aux_file_definitions:
-  - dest: "{{ matrix_base_data_path }}/synapse/config/matrix-appservices/matrix-threema-bridge.yaml"
-    content: |
-      id: matrix-threema-bridge
-      url: "http://matrix-threema-bridge:9000"
-      as_token: "{{ matrix_threema_bridge_as_token }}"
-      hs_token: "{{ matrix_threema_bridge_hs_token }}"
-      sender_localpart: threemabot
-      rate_limited: false
-      namespaces:
-        users:
-          - regex: "@threema_.*:{{ matrix_domain }}"
-            exclusive: true
-          - regex: "@threemabot:{{ matrix_domain }}"
-            exclusive: true
-        aliases: []
+### 2b. Database Setup (Postgres)
 
+The playbook's integrated Postgres can create the database automatically:
+
+```yaml
+# Add to your existing devture_postgres_managed_databases list:
+devture_postgres_managed_databases: |
+  {{
+    ([{
+      'name': matrix_threema_bridge_db_name,
+      'username': matrix_threema_bridge_db_user,
+      'password': matrix_threema_bridge_db_password,
+    }])
+    +
+    (devture_postgres_managed_databases_auto | default([]))
+  }}
+```
+
+### 2c. Directories and Config Files (aux role)
+
+```yaml
+# Create required directories
+aux_directory_definitions_custom:
+  - dest: "{{ matrix_base_data_path }}/threema-bridge/config"
+  - dest: "{{ matrix_base_data_path }}/threema-bridge/profiles"
+    owner: "1000"
+    group: "1000"
+
+# Create config and registration files
+aux_file_definitions_custom:
+  # Bridge config
   - dest: "{{ matrix_base_data_path }}/threema-bridge/config/config.yaml"
     content: |
       homeserver:
@@ -123,69 +116,206 @@ aux_file_definitions:
       logging:
         level: info
         format: json
+
+  # AppService registration (shared with Synapse)
+  - dest: "{{ matrix_base_data_path }}/threema-bridge/config/registration.yaml"
+    content: |
+      id: matrix-threema-bridge
+      url: "http://matrix-threema-bridge:9000"
+      as_token: "{{ matrix_threema_bridge_as_token }}"
+      hs_token: "{{ matrix_threema_bridge_hs_token }}"
+      sender_localpart: threemabot
+      rate_limited: false
+      namespaces:
+        users:
+          - regex: "@threema_.*:{{ matrix_domain }}"
+            exclusive: true
+          - regex: "@threemabot:{{ matrix_domain }}"
+            exclusive: true
+        aliases: []
 ```
 
-> **Note**: The `aux_container_definitions` and `aux_file_definitions` approach works with
-> newer versions of the playbook. Check [the aux role docs](https://github.com/spantaleev/matrix-docker-ansible-deploy/blob/master/docs/configuring-playbook-auxiliary.md)
-> for details.
+### 2d. Register AppService with Synapse
 
-## Step 3: Create Directories on the Server
+```yaml
+# Tell Synapse about the bridge registration file
+matrix_synapse_app_service_config_files:
+  - "/matrix-appservices/matrix-threema-bridge.yaml"
 
-```bash
-# SSH to your server
-sudo mkdir -p /matrix/threema-bridge/config
-sudo mkdir -p /matrix/threema-bridge/profiles
-sudo chown -R 1000:1000 /matrix/threema-bridge
+# Mount the registration into Synapse's container
+matrix_synapse_container_additional_volumes:
+  - "{{ matrix_base_data_path }}/threema-bridge/config/registration.yaml:/matrix-appservices/matrix-threema-bridge.yaml:ro"
 ```
 
-## Step 4: Deploy
+### 2e. Container Definition (systemd service)
+
+Create a systemd service file for the bridge container. Add this to your playbook
+at `inventory/host_vars/matrix.example.com/` or use a custom task:
+
+```yaml
+# Custom systemd unit (place in an after-setup task or custom role)
+# File: /etc/systemd/system/matrix-threema-bridge.service
+
+aux_file_definitions_custom:
+  # ... (previous file definitions from 2c) ...
+
+  # Systemd service for the bridge container
+  - dest: "/etc/systemd/system/matrix-threema-bridge.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Matrix-Threema Bridge
+      After=docker.service matrix-synapse.service matrix-postgres.service
+      Requires=docker.service
+
+      [Service]
+      Type=simple
+      Environment="HOME=/root"
+      ExecStartPre=-/usr/bin/docker stop matrix-threema-bridge
+      ExecStartPre=-/usr/bin/docker rm matrix-threema-bridge
+      ExecStart=/usr/bin/docker run \
+        --rm \
+        --name=matrix-threema-bridge \
+        --log-driver=journald \
+        --log-opt=tag=matrix-threema-bridge \
+        --network=matrix \
+        --env=BRIDGE_CONFIG=/data/config/config.yaml \
+        --env=THREEMA_KEY_STORAGE_PASSWORD={{ matrix_threema_bridge_key_storage_password }} \
+        --mount type=bind,src={{ matrix_base_data_path }}/threema-bridge/config,dst=/data/config \
+        --mount type=bind,src={{ matrix_base_data_path }}/threema-bridge/profiles,dst=/data/profiles \
+        {{ matrix_threema_bridge_image }}
+      ExecStop=-/usr/bin/docker stop -t 10 matrix-threema-bridge
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+
+# Enable and start the service after deploy (aux_command_definitions)
+aux_command_definitions_custom:
+  - command: "systemctl daemon-reload && systemctl enable --now matrix-threema-bridge.service"
+    become: true
+```
+
+> **Important**: The bridge container must be on the same Docker network as Synapse and
+> Postgres. The playbook uses a network called `matrix` by default. Verify with:
+> `docker network ls | grep matrix`.
+
+## Step 3: Deploy
 
 ```bash
-# Run the playbook
+# Run the full playbook (first time)
+just setup-all
+
+# Or for subsequent deploys (faster)
 just install-all
-# or
-ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start
+```
+
+## Step 4: Verify
+
+```bash
+# Check the bridge is running
+ssh matrix.example.com "docker ps | grep threema"
+
+# Check logs
+ssh matrix.example.com "journalctl -fu matrix-threema-bridge"
+
+# Verify Synapse sees the bridge
+ssh matrix.example.com "docker exec matrix-synapse python -c \"
+import yaml
+with open('/data/homeserver.yaml') as f:
+    cfg = yaml.safe_load(f)
+print(cfg.get('app_service_config_files', []))
+\""
 ```
 
 ## Step 5: Pair Your Threema Account
 
 1. Start a DM with `@threemabot:example.com` in your Matrix client
 2. Send `!threema pair` to initiate Threema pairing
-3. Scan the QR code with your Threema app (Settings → Linked Devices)
-4. Wait for confirmation
+3. Open your Threema app → Settings → Linked Devices → scan QR code
+4. Wait for confirmation message
 
 ## Usage
 
 After pairing, the bridge will:
-- Create portal rooms for each Threema 1:1 conversation
-- Bridge incoming text and media messages to Matrix
+- Create portal rooms for each Threema 1:1 and group conversation
+- Bridge incoming text and media messages (images, files, video, audio) to Matrix
 - Bridge your Matrix replies back to Threema
-- Backfill missed messages on restart
+- Backfill missed messages on bridge restart
 
-## Updating
+## Updating the Bridge
 
 ```bash
-# Rebuild the image
-docker build -t your-registry.example.com/matrix-threema-bridge:latest .
-docker push your-registry.example.com/matrix-threema-bridge:latest
+# On the server (or build machine)
+cd matrix-threema-bridge
+git pull
+docker build -t localhost/matrix-threema-bridge:latest .
 
-# Re-deploy
-just install-all
+# Restart
+sudo systemctl restart matrix-threema-bridge
 ```
+
+Or if using a registry, rebuild + push + restart.
+
+## Architecture Notes
+
+```
+┌────────────────────────────────────────────────────────────┐
+│  Docker network: matrix                                     │
+│                                                             │
+│  ┌──────────────┐     ┌─────────────────────────────────┐  │
+│  │ matrix-synapse│◄────│ matrix-threema-bridge (:9000)   │  │
+│  │    (:8008)    │────►│  ┌─────────────────────────┐    │  │
+│  └──────────────┘     │  │ Threema headless backend │    │  │
+│         │              │  └─────────────────────────┘    │  │
+│         ▼              └─────────────────────────────────┘  │
+│  ┌──────────────┐                    │                      │
+│  │matrix-postgres│◄───────────────────┘                      │
+│  │   (:5432)    │                                           │
+│  └──────────────┘                                           │
+└────────────────────────────────────────────────────────────┘
+                           │
+                           ▼  (Threema CSP/D2M protocol)
+                    ┌──────────────┐
+                    │ Threema.ch   │
+                    │  servers     │
+                    └──────────────┘
+```
+
+Key points:
+- The bridge connects to Synapse via the internal Docker network (`http://matrix-synapse:8008`)
+- The bridge connects to Postgres via the same network (`matrix-postgres:5432`)
+- Synapse calls back to the bridge at `http://matrix-threema-bridge:9000`
+- The bridge connects outbound to Threema servers (CSP + blob mirror)
+- Profile data (Threema keys) is stored in `/matrix/threema-bridge/profiles/`
+- No inbound ports need to be exposed to the internet
 
 ## Troubleshooting
 
-Check bridge logs:
-```bash
-docker logs matrix-threema-bridge -f --tail=100
-```
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| Bridge won't start | Config or registration YAML missing | Check files in `/matrix/threema-bridge/config/` |
+| "Cannot connect to homeserver" | Wrong Docker network | Ensure `--network=matrix` in service file |
+| "Registration not found" | Synapse doesn't see the registration | Check volume mount and restart Synapse |
+| "Key storage password wrong" | Wrong `THREEMA_KEY_STORAGE_PASSWORD` | Fix env var and restart bridge |
+| Threema session lost after restart | Profile dir not persisted | Ensure `/matrix/threema-bridge/profiles/` is bound |
+| Ghost users can't join rooms | AppService token mismatch | Ensure `as_token`/`hs_token` match in both config and registration |
+| Images not delivered | Blob mirror unreachable | Check outbound HTTPS connectivity from bridge container |
 
-Check if the bridge is connected:
-```bash
-docker exec matrix-threema-bridge wget -qO- http://localhost:9000/health || echo "Bridge not healthy"
-```
+### Useful Commands
 
-Common issues:
-- **"Cannot connect to homeserver"**: Ensure the bridge container is on the same Docker network as Synapse
-- **"Registration not found"**: Ensure the registration YAML is in Synapse's `app_service_config_files` and restart Synapse
-- **"Key storage password wrong"**: Check `THREEMA_KEY_STORAGE_PASSWORD` environment variable
+```bash
+# Bridge logs
+journalctl -fu matrix-threema-bridge
+
+# Restart bridge
+systemctl restart matrix-threema-bridge
+
+# Check database
+docker exec matrix-postgres psql -U matrix_threema_bridge -d matrix_threema_bridge \
+  -c "SELECT * FROM user_logins;"
+
+# Check Threema connection state (look for CSP auth: COMPLETE)
+journalctl -u matrix-threema-bridge | grep "auth state"
+```
