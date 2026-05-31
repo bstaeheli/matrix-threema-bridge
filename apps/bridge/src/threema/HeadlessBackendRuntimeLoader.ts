@@ -441,6 +441,8 @@ function createVirtualRuntimeSource(): string {
       if (!messageStore) return undefined;
 
       const message = messageStore.get();
+      // Skip outbound messages (direction 1) — these are messages WE sent.
+      if (message.view.direction === 1) return undefined;
       const type = message.type;
       if (!["file", "image", "video", "audio"].includes(type)) return undefined;
 
@@ -483,6 +485,10 @@ function createVirtualRuntimeSource(): string {
       if (!messageStore) return undefined;
 
       const message = messageStore.get();
+
+      // Skip outbound messages (direction 1) — these are messages WE sent via sendGroupMediaMessage/sendGroupTextMessage.
+      // Without this check, sent messages would be reflected back as "incoming" and create an echo loop.
+      if (message.view.direction === 1) return undefined;
 
       let senderIdentity;
       try {
