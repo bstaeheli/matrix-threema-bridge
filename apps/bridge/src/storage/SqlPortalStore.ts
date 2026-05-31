@@ -86,6 +86,17 @@ export class SqlPortalStore implements PortalStore {
       [ownerMatrixUserId, loginId, threemaConversationId]
     );
   }
+
+  public async listPortalsForLogin(ownerMatrixUserId: string, loginId: string): Promise<readonly Portal[]> {
+    const rows = await this.#executor.all<PortalRow>(
+      `SELECT owner_matrix_user_id, login_id, threema_conversation_id, matrix_room_id,
+              conversation_type, created_at, updated_at
+       FROM portals
+       WHERE owner_matrix_user_id = ? AND login_id = ?`,
+      [ownerMatrixUserId, loginId]
+    );
+    return rows.map(portalFromRow);
+  }
 }
 
 function portalFromRow(row: PortalRow): Portal {

@@ -27,6 +27,7 @@ export interface PortalStore {
   ): Promise<Portal | undefined>;
   createPortal(input: CreatePortalInput): Promise<Portal>;
   deletePortal(ownerMatrixUserId: string, loginId: string, threemaConversationId: string): Promise<void>;
+  listPortalsForLogin(ownerMatrixUserId: string, loginId: string): Promise<readonly Portal[]>;
 }
 
 export class DuplicatePortalError extends Error {
@@ -84,6 +85,12 @@ export class InMemoryPortalStore implements PortalStore {
       this.#portalsByRoomId.delete(portal.matrixRoomId);
       this.#portalsByConversation.delete(key);
     }
+  }
+
+  public async listPortalsForLogin(ownerMatrixUserId: string, loginId: string): Promise<readonly Portal[]> {
+    return [...this.#portalsByRoomId.values()].filter(
+      p => p.ownerMatrixUserId === ownerMatrixUserId && p.loginId === loginId
+    );
   }
 }
 

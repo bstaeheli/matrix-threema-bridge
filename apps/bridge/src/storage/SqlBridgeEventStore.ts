@@ -52,6 +52,24 @@ export class SqlBridgeEventStore implements BridgeEventStore {
     );
     return rows.map(eventFromRow);
   }
+
+  public async getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined> {
+    const row = await this.#executor.get<{ readonly max_ts: string | null }>(
+      `SELECT MAX(timestamp) AS max_ts FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND direction = 'threema-to-matrix'`,
+      [ownerMatrixUserId, loginId]
+    );
+    if (row === undefined || row.max_ts === null || row.max_ts === undefined) return undefined;
+    return new Date(row.max_ts);
+  }
+
+  public async hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean> {
+    const row = await this.#executor.get<{ readonly cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM events WHERE threema_message_id = ?`,
+      [threemaMessageId]
+    );
+    return (row?.cnt ?? 0) > 0;
+  }
 }
 
 function eventFromRow(row: BridgeEventRow): BridgeEvent {

@@ -15,7 +15,7 @@ import {
   factoryExportName
 } from "./HeadlessBackendFactoryRuntimeLoader.js";
 import type { BackendLoadInput, BackendPairInput } from "./HeadlessThreemaBackendHost.js";
-import type { LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
+import type { BackfillMessage, LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
 import { createPairingQrCode } from "./pairingQrCode.js";
 import { rendezvousEmojisForBytes } from "./rendezvousEmoji.js";
 
@@ -49,11 +49,18 @@ export class HeadlessBackendRuntimeLoader {
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage,
       onConnectionError: input.onConnectionError
-    }) as { sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }> };
+    }) as {
+      sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }>;
+      backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
+    };
 
     return {
       profileDir: input.profileDir,
-      sendTextMessage: result.sendTextMessage
+      sendTextMessage: result.sendTextMessage,
+      backfillMessagesSince: result.backfillMessagesSince
+        ? async (sinceMs: number, maxMessages?: number) =>
+            (await result.backfillMessagesSince!(sinceMs, maxMessages)) as readonly BackfillMessage[]
+        : undefined
     };
   }
 
@@ -335,6 +342,80 @@ function createVirtualRuntimeSource(): string {
       return { senderIdentity, groupName, media };
     }
 
+    async function fetchBackfillMessages(handle, sinceMs, maxMessages) {
+      const results = [];
+      let allConvs;
+      try {
+        allConvs = handle.model.conversations.getAll().get();
+      } catch (err) {
+        console.warn("[headless] backfill: failed to get conversations:", err?.message ?? err);
+        return results;
+      }
+      for (const convStore of allConvs) {
+        if (results.length >= maxMessages) break;
+        try {
+          const conv = convStore.get();
+          const receiver = conv.controller.receiver().get();
+          const receiverType = receiver.type; // 0=CONTACT, 2=GROUP
+          if (receiverType !== 0 && receiverType !== 2) continue;
+          const conversationTag = receiver.controller.notificationTag;
+          if (!conversationTag) continue;
+          const messages = conv.controller.getAllMessages().get();
+          for (const msgStore of messages) {
+            if (results.length >= maxMessages) break;
+            try {
+              const msg = msgStore.get();
+              const receivedAt = msg.view.receivedAt;
+              if (!receivedAt || receivedAt.getTime() <= sinceMs) continue;
+              let senderIdentity, senderName, groupName;
+              if (receiverType === 0) {
+                senderIdentity = receiver.view.identity;
+                senderName = receiver.view.displayName;
+              } else {
+                groupName = receiver.view.displayName;
+                try {
+                  const sender = msg.controller.sender().get();
+                  senderIdentity = sender.view.identity;
+                  senderName = sender.view.displayName;
+                } catch {
+                  continue;
+                }
+              }
+              const messageId = msg.view.id.toString();
+              const type = msg.type;
+              if (type === "text") {
+                results.push({ conversationTag, messageId, senderIdentity, senderName, groupName, body: msg.view.text, receivedAt });
+              } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
+                try {
+                  const view = msg.view;
+                  const { bytes, mediaType } = await msg.controller.blob();
+                  results.push({
+                    conversationTag, messageId, senderIdentity, senderName, groupName,
+                    media: {
+                      type,
+                      mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
+                      fileName: view.fileName,
+                      caption: view.caption,
+                      bytes: Buffer.from(bytes),
+                    },
+                    receivedAt,
+                  });
+                } catch (err) {
+                  console.warn("[headless] backfill media failed for", messageId, ":", err?.message ?? err);
+                }
+              }
+            } catch {
+              // skip individual message errors
+            }
+          }
+        } catch {
+          // skip individual conversation errors
+        }
+      }
+      results.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+      return results;
+    }
+
     function createNotificationCreator(options, getHandle) {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
@@ -602,7 +683,12 @@ function createVirtualRuntimeSource(): string {
         return { messageId: id.toString() };
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage };
+      async function backfillMessagesSince(sinceMs, maxMessages = 500) {
+        if (!capturedHandle) return [];
+        return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
+      }
+
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, backfillMessagesSince };
     }
 
     export async function ${pairingRuntimeExportName}(options) {

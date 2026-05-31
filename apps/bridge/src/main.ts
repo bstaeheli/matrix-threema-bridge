@@ -335,6 +335,24 @@ async function main(): Promise<void> {
       },
       unpairUser: async (matrixUserId) => {
         return await sessionManager.unpairUser(matrixUserId);
+      },
+      repairRoomsForUser: async (matrixUserId) => {
+        const logins = await userLoginStore.listUserLogins(matrixUserId);
+        let repairedCount = 0;
+        for (const login of logins) {
+          const portals = await portalStore.listPortalsForLogin(login.ownerMatrixUserId, login.loginId);
+          for (const portal of portals) {
+            try {
+              if (bridgeInstance === undefined) continue;
+              const intent = bridgeInstance.getIntent();
+              await intent.join(portal.matrixRoomId);
+              repairedCount++;
+            } catch (err) {
+              logger.warn({ err, roomId: portal.matrixRoomId }, "repair-rooms: failed to join room");
+            }
+          }
+        }
+        return { repairedCount };
       }
     });
 
@@ -392,6 +410,82 @@ async function main(): Promise<void> {
     }
     for (const f of failed) {
       logger.error({ loginId: f.loginId, error: f.lastError }, "Failed to restore Threema session");
+    }
+
+    // --- Backfill offline messages for running sessions ---
+    for (const session of running) {
+      void (async () => {
+        try {
+          const client = await sessionManager.getClient(session.ownerMatrixUserId, session.loginId);
+          const anchor = await eventStore.getLatestEventTimestamp(session.ownerMatrixUserId, session.loginId);
+          // Default backfill window: 7 days if no prior events exist
+          const sinceMs = anchor?.getTime() ?? (Date.now() - 7 * 24 * 3600 * 1000);
+          const messages = await client.backfillMessagesSince(sinceMs);
+          if (messages.length === 0) return;
+          logger.info({ loginId: session.loginId, count: messages.length }, "Backfilling offline Threema messages");
+          let bridged = 0;
+          for (const msg of messages) {
+            if (msg.senderIdentity === undefined) continue;
+            if (await eventStore.hasEventForThreemaMessage(msg.messageId)) continue;
+            const isGroup = msg.conversationTag.startsWith("group-");
+            try {
+              if (msg.media !== undefined) {
+                if (isGroup && msg.groupName !== undefined) {
+                  await incomingText.routeIncomingGroupMedia({
+                    ownerMatrixUserId: session.ownerMatrixUserId,
+                    loginId: session.loginId,
+                    threemaMessageId: msg.messageId,
+                    threemaConversationId: msg.conversationTag,
+                    senderThreemaIdentity: msg.senderIdentity,
+                    senderName: msg.senderName,
+                    groupName: msg.groupName,
+                    media: msg.media
+                  });
+                } else if (!isGroup) {
+                  await incomingText.routeIncomingMedia({
+                    ownerMatrixUserId: session.ownerMatrixUserId,
+                    loginId: session.loginId,
+                    threemaMessageId: msg.messageId,
+                    threemaConversationId: msg.conversationTag,
+                    senderThreemaIdentity: msg.senderIdentity,
+                    senderName: msg.senderName,
+                    media: msg.media
+                  });
+                }
+              } else if (msg.body !== undefined) {
+                if (isGroup && msg.groupName !== undefined) {
+                  await incomingText.routeIncomingGroupText({
+                    ownerMatrixUserId: session.ownerMatrixUserId,
+                    loginId: session.loginId,
+                    threemaMessageId: msg.messageId,
+                    threemaConversationId: msg.conversationTag,
+                    senderThreemaIdentity: msg.senderIdentity,
+                    senderName: msg.senderName,
+                    groupName: msg.groupName,
+                    text: msg.body
+                  });
+                } else if (!isGroup) {
+                  await incomingText.routeIncomingText({
+                    ownerMatrixUserId: session.ownerMatrixUserId,
+                    loginId: session.loginId,
+                    threemaMessageId: msg.messageId,
+                    threemaConversationId: msg.conversationTag,
+                    senderThreemaIdentity: msg.senderIdentity,
+                    senderName: msg.senderName,
+                    text: msg.body
+                  });
+                }
+              }
+              bridged++;
+            } catch (err) {
+              logger.error({ err, loginId: session.loginId, messageId: msg.messageId }, "Backfill routing failed");
+            }
+          }
+          logger.info({ loginId: session.loginId, bridged, total: messages.length }, "Backfill complete");
+        } catch (err) {
+          logger.error({ err, loginId: session.loginId }, "Backfill failed");
+        }
+      })();
     }
 
     // --- Graceful shutdown ---

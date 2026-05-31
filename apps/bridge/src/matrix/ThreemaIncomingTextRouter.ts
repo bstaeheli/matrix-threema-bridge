@@ -387,6 +387,6 @@ export class ThreemaIncomingTextRouter {
 
 function isRoomForbiddenError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  const e = error as Record<string, unknown>;
+  const e = error as unknown as Record<string, unknown>;
   return e["errcode"] === "M_FORBIDDEN" || e["httpStatus"] === 403 || e["statusCode"] === 403;
 }

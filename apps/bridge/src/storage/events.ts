@@ -20,6 +20,8 @@ export interface RecordBridgeEventInput {
 export interface BridgeEventStore {
   recordEvent(input: RecordBridgeEventInput): Promise<BridgeEvent>;
   listEvents(): Promise<readonly BridgeEvent[]>;
+  getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined>;
+  hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean>;
 }
 
 export class InMemoryBridgeEventStore implements BridgeEventStore {
@@ -41,5 +43,17 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
 
   public async listEvents(): Promise<readonly BridgeEvent[]> {
     return [...this.#events];
+  }
+
+  public async getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined> {
+    const relevant = this.#events.filter(
+      e => e.ownerMatrixUserId === ownerMatrixUserId && e.loginId === loginId && e.direction === "threema-to-matrix"
+    );
+    if (relevant.length === 0) return undefined;
+    return relevant.reduce((a, b) => (a.timestamp > b.timestamp ? a : b)).timestamp;
+  }
+
+  public async hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean> {
+    return this.#events.some(e => e.threemaMessageId === threemaMessageId);
   }
 }

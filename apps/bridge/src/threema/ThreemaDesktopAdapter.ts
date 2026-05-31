@@ -1,6 +1,7 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 import {
+  type BackfillMessage,
   type IncomingThreemaMessageEvent,
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
@@ -76,6 +77,14 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
     const result = await sendFn(recipientIdentity, options.text);
     return { threemaMessageId: result.messageId };
+  }
+
+  public async backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]> {
+    const backfillFn = this.#loadedIdentity?.backfillMessagesSince;
+    if (backfillFn === undefined) {
+      return [];
+    }
+    return await backfillFn(sinceMs, maxMessages);
   }
 }
 

@@ -3,12 +3,34 @@ export interface ThreemaBridgeClient {
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
   startPairing(options: StartPairingOptions): Promise<PairingResult>;
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
+  backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
+}
+
+export interface BackfillMessageMedia {
+  readonly type: "image" | "video" | "audio" | "file";
+  readonly mimeType: string;
+  readonly fileName?: string;
+  readonly caption?: string;
+  readonly bytes: Buffer;
+}
+
+export interface BackfillMessage {
+  readonly senderIdentity: string;
+  readonly senderName?: string;
+  readonly body?: string;
+  readonly media?: BackfillMessageMedia;
+  readonly groupName?: string;
+  readonly conversationTag: string;
+  readonly messageId: string;
+  readonly receivedAt: Date;
 }
 
 export interface IncomingThreemaMessageEvent {
   readonly senderIdentity?: string;
   readonly senderName?: string;
   readonly body?: string;
+  readonly media?: BackfillMessageMedia;
+  readonly groupName?: string;
   readonly conversationTag: string;
   readonly messageId: string;
 }
@@ -34,6 +56,7 @@ export interface LoadExistingIdentityOptions {
 export interface LoadedThreemaIdentity {
   readonly profileDir: string;
   readonly sendTextMessage?: (recipientIdentity: string, text: string) => Promise<{ messageId: string }>;
+  readonly backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly BackfillMessage[]>;
 }
 
 export interface SendTextMessageOptions {

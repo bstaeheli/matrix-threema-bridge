@@ -27,6 +27,7 @@ export interface ManagementCommandHandlerOptions {
   readonly stopPairingForUser?: (matrixUserId: string) => Promise<boolean>;
   readonly onPairingComplete?: (matrixUserId: string) => Promise<void>;
   readonly unpairUser?: (matrixUserId: string) => Promise<boolean>;
+  readonly repairRoomsForUser?: (matrixUserId: string) => Promise<{ repairedCount: number }>;
 }
 
 export interface ManagementUserStatus {
@@ -45,6 +46,7 @@ export class ManagementCommandHandler {
   readonly #stopPairingForUser: (matrixUserId: string) => Promise<boolean>;
   readonly #onPairingComplete: (matrixUserId: string) => Promise<void>;
   readonly #unpairUser: (matrixUserId: string) => Promise<boolean>;
+  readonly #repairRoomsForUser: (matrixUserId: string) => Promise<{ repairedCount: number }>;
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -55,6 +57,7 @@ export class ManagementCommandHandler {
     this.#stopPairingForUser = options.stopPairingForUser ?? (async () => false);
     this.#onPairingComplete = options.onPairingComplete ?? (async () => {});
     this.#unpairUser = options.unpairUser ?? (async () => false);
+    this.#repairRoomsForUser = options.repairRoomsForUser ?? (async () => ({ repairedCount: 0 }));
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -88,6 +91,11 @@ export class ManagementCommandHandler {
       return true;
     }
 
+    if (command === "repair-rooms") {
+      await this.#repairRooms(event);
+      return true;
+    }
+
     await this.#messenger.sendNotice(event.roomId, `Unknown command: ${this.#commandPrefix} ${command}`);
     return true;
   }
@@ -101,7 +109,8 @@ export class ManagementCommandHandler {
         `${this.#commandPrefix} status - show your login/session status`,
         `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
         `${this.#commandPrefix} unpair - remove Threema session and login`,
-        `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`
+        `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`,
+        `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`
       ].join("\n")
     );
   }
@@ -140,6 +149,22 @@ export class ManagementCommandHandler {
     }
 
     await this.#messenger.sendNotice(event.roomId, "No Threema login exists to remove.");
+  }
+
+  async #repairRooms(event: ManagementCommandEvent): Promise<void> {
+    await this.#messenger.sendNotice(event.roomId, "Inviting bridge bot to all portal rooms…");
+    try {
+      const { repairedCount } = await this.#repairRoomsForUser(event.sender);
+      await this.#messenger.sendNotice(
+        event.roomId,
+        repairedCount > 0
+          ? `✅ Bridge bot joined ${repairedCount} portal room(s).`
+          : "No portal rooms found to repair."
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await this.#messenger.sendNotice(event.roomId, `❌ repair-rooms failed: ${message}`);
+    }
   }
 
   async #startPairing(event: ManagementCommandEvent): Promise<void> {
@@ -207,5 +232,5 @@ export class ManagementCommandHandler {
     return undefined;
   }
 
-  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing", "unpair"]);
+  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing", "unpair", "repair-rooms"]);
 }
