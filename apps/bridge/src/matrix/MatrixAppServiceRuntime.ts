@@ -118,6 +118,7 @@ export interface MatrixAppServiceIntent {
     data: string,
     options: MatrixUploadContentOptions
   ): Promise<{ readonly content_uri: string }>;
+  setDisplayName?(displayName: string): Promise<void>;
 }
 
 export type MatrixEventContent = Readonly<Record<string, unknown>>;
@@ -206,6 +207,11 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       body: options.text
     });
     return { matrixEventId: sent.event_id };
+  }
+
+  public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
+    const intent = this.#intents.getIntent(ghostUserId);
+    await intent.setDisplayName?.(displayName);
   }
 }
 

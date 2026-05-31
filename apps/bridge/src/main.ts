@@ -167,6 +167,7 @@ async function main(): Promise<void> {
             threemaMessageId: message.messageId,
             threemaConversationId: message.conversationTag,
             senderThreemaIdentity: message.senderIdentity,
+            senderName: message.senderName,
             text: message.body
           }).catch((error) => {
             logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema message to Matrix");
@@ -232,6 +233,10 @@ async function main(): Promise<void> {
               type: opts.type
             });
             return { content_uri: uploaded };
+          },
+          async setDisplayName(displayName: string) {
+            await intent.ensureRegistered();
+            await intent.setDisplayName(displayName);
           }
         };
       }

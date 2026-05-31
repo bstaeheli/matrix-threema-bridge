@@ -8,12 +8,15 @@ export interface ThreemaIncomingTextEvent {
   readonly threemaMessageId: string;
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
+  /** Human-readable display name for the sender, if available from Threema. */
+  readonly senderName?: string;
   readonly text: string;
 }
 
 export interface MatrixRoomService {
   ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string>;
   sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
+  ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
 }
 
 export interface EnsureDirectRoomOptions {
@@ -58,8 +61,13 @@ export class ThreemaIncomingTextRouter {
     const remoteUser = await this.#remoteUsers.upsertRemoteUser({
       ownerMatrixUserId: event.ownerMatrixUserId,
       loginId: event.loginId,
-      threemaIdentity: event.senderThreemaIdentity
+      threemaIdentity: event.senderThreemaIdentity,
+      displayName: event.senderName
     });
+
+    if (remoteUser.displayName !== undefined) {
+      await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, remoteUser.displayName);
+    }
 
     const existingPortal = await this.#portals.getPortalByConversation(
       event.ownerMatrixUserId,

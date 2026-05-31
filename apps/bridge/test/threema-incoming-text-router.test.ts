@@ -13,6 +13,7 @@ import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 class FakeMatrixRoomService implements MatrixRoomService {
   public readonly ensuredRooms: EnsureDirectRoomOptions[] = [];
   public readonly sentTexts: SendTextAsGhostOptions[] = [];
+  public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
@@ -22,6 +23,10 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
     this.sentTexts.push(options);
     return { matrixEventId: `$matrix-${this.sentTexts.length}` };
+  }
+
+  public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
+    this.ensuredProfiles.push({ ghostUserId, displayName });
   }
 }
 
@@ -162,4 +167,72 @@ test("keeps incoming routes isolated by owning Matrix user and login", async () 
       }
     ]
   );
+});
+
+test("sets ghost display name from senderName and uses it as room name", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "Echo Echo",
+    text: "hi"
+  });
+
+  assert.deepEqual(matrixRooms.ensuredRooms, [
+    {
+      ownerMatrixUserId: "@alice:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
+      suggestedName: "Echo Echo"
+    }
+  ]);
+  assert.deepEqual(matrixRooms.ensuredProfiles, [
+    { ghostUserId: "@threema_echoecho:localhost", displayName: "Echo Echo" }
+  ]);
+});
+
+test("updates ghost display name on subsequent messages without re-creating the room", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "Echo Echo",
+    text: "first"
+  });
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-2",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "Echo Echo Renamed",
+    text: "second"
+  });
+
+  assert.equal(matrixRooms.ensuredRooms.length, 1, "portal room created only once");
+  assert.equal(matrixRooms.ensuredProfiles.length, 2, "profile updated on each message");
+  assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed");
 });
