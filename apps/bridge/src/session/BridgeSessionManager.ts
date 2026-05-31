@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
@@ -135,6 +136,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       session.stop();
       this.#sessions.delete(login.loginId);
     }
+
+    // Remove profile directory
+    await rm(login.profileDir, { recursive: true, force: true });
 
     // Delete login from DB
     await this.#logins.deleteUserLogin(login.loginId);

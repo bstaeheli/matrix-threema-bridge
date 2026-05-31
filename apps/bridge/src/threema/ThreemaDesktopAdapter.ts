@@ -56,7 +56,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   }
 
   public async startPairing(options: StartPairingOptions) {
-    const { mkdir } = await import("node:fs/promises");
+    const { rm, mkdir } = await import("node:fs/promises");
+    await rm(this.#profileDir, { recursive: true, force: true });
     await mkdir(this.#profileDir, { recursive: true });
     return await this.#backendHost.startPairing({ ...options, profileDir: this.#profileDir });
   }
