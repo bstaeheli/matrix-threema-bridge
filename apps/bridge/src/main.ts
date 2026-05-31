@@ -261,13 +261,13 @@ async function main(): Promise<void> {
             await intent.ensureRegistered();
             return await intent.sendEvent(roomId, eventType, content);
           },
-          async createRoom(options: { invite: readonly string[]; is_direct: boolean; preset: string; name: string }) {
+          async createRoom(options: { invite: readonly string[]; is_direct?: boolean; preset: string; name: string }) {
             await intent.ensureRegistered();
             return await intent.createRoom({
               createAsClient: true,
               options: {
                 invite: [...options.invite],
-                is_direct: options.is_direct,
+                ...(options.is_direct !== undefined && { is_direct: options.is_direct }),
                 preset: options.preset as "trusted_private_chat",
                 name: options.name
               }

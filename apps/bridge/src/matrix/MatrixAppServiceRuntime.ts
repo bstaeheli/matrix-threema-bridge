@@ -132,7 +132,7 @@ export interface MatrixUploadContentOptions {
 
 export interface MatrixCreateRoomOptions {
   readonly invite: readonly string[];
-  readonly is_direct: boolean;
+  readonly is_direct?: boolean;
   readonly preset: "trusted_private_chat";
   readonly name: string;
 }
@@ -239,14 +239,21 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     });
 
     const msgtype = mediaMsgtype(media.type);
-    const body = media.caption ?? media.fileName ?? uploaded.content_uri;
 
-    const sent = await intent.sendEvent(roomId, "m.room.message", {
+    // Matrix spec 1.10: if caption is present, body = caption and filename = actual file name.
+    // Without filename, body acts as the filename. With filename, body is shown as caption.
+    const body = media.caption ?? media.fileName ?? uploaded.content_uri;
+    const content: Record<string, unknown> = {
       msgtype,
       body,
       url: uploaded.content_uri,
       info: { mimetype: media.mimeType, size: media.bytes.length }
-    });
+    };
+    if (media.caption !== undefined && media.fileName !== undefined) {
+      content["filename"] = media.fileName;
+    }
+
+    const sent = await intent.sendEvent(roomId, "m.room.message", content);
 
     return { matrixEventId: sent.event_id };
   }
