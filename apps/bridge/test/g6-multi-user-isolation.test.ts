@@ -323,15 +323,15 @@ test("proves G6 multi-user isolation across session ownership, portal routing, i
 
   assert.equal(
     (await remoteUsers.getRemoteUser("@alice:localhost", "alice-login", "ALICEIN"))?.matrixUserId,
-    "@threema_alice-login_alicein:localhost"
+    "@threema_alicein:localhost"
   );
   assert.equal(
     (await remoteUsers.getRemoteUser("@bob:localhost", "bob-login", "BOBIN"))?.matrixUserId,
-    "@threema_bob-login_bobin:localhost"
+    "@threema_bobin:localhost"
   );
 
-  const aliceGhostIntent = intents.getIntent("@threema_alice-login_alicein:localhost");
-  const bobGhostIntent = intents.getIntent("@threema_bob-login_bobin:localhost");
+  const aliceGhostIntent = intents.getIntent("@threema_alicein:localhost");
+  const bobGhostIntent = intents.getIntent("@threema_bobin:localhost");
   assert.deepEqual(aliceGhostIntent.createdRooms, [
     {
       invite: ["@alice:localhost"],

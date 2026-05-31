@@ -46,8 +46,8 @@ database:
 
 bridge:
   # Username template for ghost users created in Matrix for Threema contacts.
-  # {{.OwnerHash}} prevents cross-user ghost ID collisions.
-  username_template: "threema_{{.OwnerHash}}_{{.Identity}}"
+  # Ghost users represent global Threema identities shared across all logins.
+  username_template: "threema_{{.Identity}}"
   displayname_template: "{{.Name}} (Threema)"
   command_prefix: "!threema"
   # List of allowed Matrix user IDs (glob patterns supported).

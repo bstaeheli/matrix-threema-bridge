@@ -248,7 +248,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   );
   assert.doesNotMatch(JSON.stringify(botIntent.sentEvents), /secret-join-uri/);
 
-  const ghostIntent = intents.getIntent("@threema_alice-login_newsender:localhost");
+  const ghostIntent = intents.getIntent("@threema_newsender:localhost");
   assert.deepEqual(ghostIntent.createdRooms, [
     {
       invite: ["@alice:localhost"],
@@ -344,7 +344,7 @@ test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient 
     text: "hello matrix"
   });
 
-  const ghostIntent = intents.getIntent("@threema_alice-login_newsender:localhost");
+  const ghostIntent = intents.getIntent("@threema_newsender:localhost");
   assert.deepEqual(ghostIntent.createdRooms, [
     {
       invite: ["@alice:localhost"],

@@ -49,7 +49,7 @@ export class InMemoryRemoteUserStore implements RemoteUserStore {
       ownerMatrixUserId: input.ownerMatrixUserId,
       loginId: input.loginId,
       threemaIdentity: input.threemaIdentity,
-      matrixUserId: input.matrixUserId ?? createGhostMatrixUserId(input.loginId, input.threemaIdentity, this.#homeserverDomain),
+      matrixUserId: input.matrixUserId ?? createGhostMatrixUserId(input.threemaIdentity, this.#homeserverDomain),
       displayName: input.displayName ?? existing?.displayName,
       avatarHash: input.avatarHash ?? existing?.avatarHash,
       createdAt: existing?.createdAt ?? timestamp,
@@ -60,8 +60,8 @@ export class InMemoryRemoteUserStore implements RemoteUserStore {
   }
 }
 
-export function createGhostMatrixUserId(loginId: string, threemaIdentity: string, homeserverDomain: string): string {
-  return `@threema_${sanitizeLocalpart(loginId)}_${sanitizeLocalpart(threemaIdentity)}:${homeserverDomain}`;
+export function createGhostMatrixUserId(threemaIdentity: string, homeserverDomain: string): string {
+  return `@threema_${sanitizeLocalpart(threemaIdentity)}:${homeserverDomain}`;
 }
 
 function remoteUserKey(ownerMatrixUserId: string, loginId: string, threemaIdentity: string): string {

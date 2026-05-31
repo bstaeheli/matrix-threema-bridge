@@ -42,18 +42,18 @@ test("creates ghost user and portal, sends incoming Threema text to the correct 
   });
 
   assert.equal(result.portal.matrixRoomId, "!room-1:localhost");
-  assert.equal(result.remoteUser.matrixUserId, "@threema_alice-login_echoecho:localhost");
+  assert.equal(result.remoteUser.matrixUserId, "@threema_echoecho:localhost");
   assert.deepEqual(matrixRooms.ensuredRooms, [
     {
       ownerMatrixUserId: "@alice:localhost",
-      ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
       suggestedName: "ECHOECHO"
     }
   ]);
   assert.deepEqual(matrixRooms.sentTexts, [
     {
       roomId: "!room-1:localhost",
-      ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
       text: "hello matrix"
     }
   ]);
@@ -152,12 +152,12 @@ test("keeps incoming routes isolated by owning Matrix user and login", async () 
     [
       {
         roomId: "!room-1:localhost",
-        ghostMatrixUserId: "@threema_alice-login_echoecho:localhost",
+        ghostMatrixUserId: "@threema_echoecho:localhost",
         text: "alice"
       },
       {
         roomId: "!room-2:localhost",
-        ghostMatrixUserId: "@threema_bob-login_echoecho:localhost",
+        ghostMatrixUserId: "@threema_echoecho:localhost",
         text: "bob"
       }
     ]
