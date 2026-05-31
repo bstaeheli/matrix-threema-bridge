@@ -47,7 +47,8 @@ export class HeadlessBackendRuntimeLoader {
     const result = await loadExistingIdentity({
       keyStoragePassword: input.keyStoragePassword,
       profileDir: input.profileDir,
-      onIncomingMessage: input.onIncomingMessage
+      onIncomingMessage: input.onIncomingMessage,
+      onConnectionError: input.onConnectionError
     }) as { sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }> };
 
     return {

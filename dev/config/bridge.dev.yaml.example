@@ -19,9 +19,11 @@ appservice:
   # Address at which Synapse should push events to the bridge.
   # Use the bridge-dev container's address if Synapse is in the same compose network.
   address: http://bridge-dev:9000
-  # If running on the host, use:
-  # address: http://host.docker.internal:9000  # Docker Desktop (macOS/Windows)
-  # address: http://172.17.0.1:9000            # Linux host
+  # If running on the host inside the devcontainer, use the docker network gateway IP.
+  # Find it with: docker inspect matrix-threema-bridge-dev-synapse-1 --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+  # Typically 172.18.0.1 for the matrix-threema-bridge-dev compose network.
+  # address: http://172.18.0.1:9000             # devcontainer host (Linux)
+  # address: http://host.docker.internal:9000   # Docker Desktop (macOS/Windows)
   hostname: 0.0.0.0
   port: 9000
   # Path where the bridge writes its AppService registration YAML.
