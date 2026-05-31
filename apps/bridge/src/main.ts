@@ -302,7 +302,8 @@ async function main(): Promise<void> {
       domain: config.homeserver.domain,
       runtime,
       port: config.appservice.port,
-      hostname: config.appservice.hostname
+      hostname: config.appservice.hostname,
+      isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId
     });
 
     logger.info(

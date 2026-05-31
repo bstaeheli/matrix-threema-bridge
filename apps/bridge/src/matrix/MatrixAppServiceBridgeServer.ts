@@ -11,6 +11,8 @@ export interface MatrixAppServiceBridgeServerOptions {
   readonly homeserverUrl: string;
   readonly domain: string;
   readonly runtime: MatrixAppServiceRuntime;
+  /** Returns true if userId is a bridge-managed user (ghost or bot) that should be auto-joined. */
+  readonly isBridgeManagedUser?: (userId: string) => boolean;
 }
 
 export function createMatrixAppServiceBridgeOptions(options: MatrixAppServiceBridgeServerOptions): BridgeOpts {
@@ -66,10 +68,11 @@ export async function runMatrixAppServiceBridge(options: MatrixAppServiceBridgeS
       onEvent: (request) => {
         const event = request.getData();
 
-        // Auto-join rooms when a bridge-managed user is invited
+        // Auto-join rooms when a bridge-managed user (ghost or bot) is invited.
+        // Do NOT auto-join real Matrix users — they must accept invites themselves.
         if (event.type === "m.room.member" && event.content["membership"] === "invite" && bridgeRef !== undefined) {
           const target = event.state_key as string | undefined;
-          if (target !== undefined) {
+          if (target !== undefined && (options.isBridgeManagedUser?.(target) ?? true)) {
             request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
             return;
           }
