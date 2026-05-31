@@ -235,7 +235,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
       {
         roomId: "!admin:localhost",
         msgtype: "m.notice",
-        body: "Compare this emoji set with the three sets shown on the phone and select the matching one: 🐵 🐶 👣",
+        body: "Select the matching emoji set on the phone: 🐵 🐶 👣",
         url: undefined
       },
       {

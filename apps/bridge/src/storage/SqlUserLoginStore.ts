@@ -117,6 +117,18 @@ export class SqlUserLoginStore implements UserLoginStore {
     );
     return { ...existingLogin, status, updatedAt };
   }
+
+  public async deleteUserLogin(loginId: string): Promise<boolean> {
+    const existing = await this.getUserLogin(loginId);
+    if (existing === undefined) {
+      return false;
+    }
+    await this.#executor.run(
+      `DELETE FROM user_logins WHERE login_id = ?`,
+      [loginId]
+    );
+    return true;
+  }
 }
 
 function userLoginFromRow(row: UserLoginRow): UserLogin {

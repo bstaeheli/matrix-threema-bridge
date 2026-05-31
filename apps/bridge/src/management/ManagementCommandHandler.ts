@@ -26,6 +26,7 @@ export interface ManagementCommandHandlerOptions {
   readonly statusForUser?: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
   readonly stopPairingForUser?: (matrixUserId: string) => Promise<boolean>;
   readonly onPairingComplete?: (matrixUserId: string) => Promise<void>;
+  readonly unpairUser?: (matrixUserId: string) => Promise<boolean>;
 }
 
 export interface ManagementUserStatus {
@@ -43,6 +44,7 @@ export class ManagementCommandHandler {
   readonly #statusForUser: (matrixUserId: string) => Promise<ManagementUserStatus | undefined>;
   readonly #stopPairingForUser: (matrixUserId: string) => Promise<boolean>;
   readonly #onPairingComplete: (matrixUserId: string) => Promise<void>;
+  readonly #unpairUser: (matrixUserId: string) => Promise<boolean>;
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -52,6 +54,7 @@ export class ManagementCommandHandler {
     this.#statusForUser = options.statusForUser ?? (async () => undefined);
     this.#stopPairingForUser = options.stopPairingForUser ?? (async () => false);
     this.#onPairingComplete = options.onPairingComplete ?? (async () => {});
+    this.#unpairUser = options.unpairUser ?? (async () => false);
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -80,6 +83,11 @@ export class ManagementCommandHandler {
       return true;
     }
 
+    if (command === "unpair") {
+      await this.#unpair(event);
+      return true;
+    }
+
     await this.#messenger.sendNotice(event.roomId, `Unknown command: ${this.#commandPrefix} ${command}`);
     return true;
   }
@@ -92,6 +100,7 @@ export class ManagementCommandHandler {
         `${this.#commandPrefix} help - show this help`,
         `${this.#commandPrefix} status - show your login/session status`,
         `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
+        `${this.#commandPrefix} unpair - remove Threema session and login`,
         `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`
       ].join("\n")
     );
@@ -122,6 +131,15 @@ export class ManagementCommandHandler {
     }
 
     await this.#messenger.sendNotice(event.roomId, "No active cancellable Threema pairing attempt is running.");
+  }
+
+  async #unpair(event: ManagementCommandEvent): Promise<void> {
+    if (await this.#unpairUser(event.sender)) {
+      await this.#messenger.sendNotice(event.roomId, "✅ Threema session removed. You can pair again with `pair`.");
+      return;
+    }
+
+    await this.#messenger.sendNotice(event.roomId, "No Threema login exists to remove.");
   }
 
   async #startPairing(event: ManagementCommandEvent): Promise<void> {
@@ -157,11 +175,10 @@ export class ManagementCommandHandler {
     }
 
     if (state.state === "nominated") {
+      const displayEmojis = state.emojis.slice(0, 3).map((emoji) => emoji.emoji).join(" ");
       await this.#messenger.sendNotice(
         roomId,
-        `Compare this emoji set with the three sets shown on the phone and select the matching one: ${state.emojis
-          .map((emoji) => emoji.emoji)
-          .join(" ")}`
+        `Select the matching emoji set on the phone: ${displayEmojis}`
       );
       return;
     }
@@ -190,5 +207,5 @@ export class ManagementCommandHandler {
     return undefined;
   }
 
-  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing"]);
+  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing", "unpair"]);
 }

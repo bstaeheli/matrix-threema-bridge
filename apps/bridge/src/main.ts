@@ -257,6 +257,9 @@ async function main(): Promise<void> {
       onPairingComplete: async (matrixUserId) => {
         const snapshot = await sessionManager.completePairing(matrixUserId);
         logger.info({ loginId: snapshot.loginId, matrixUserId }, "Pairing completed, session started");
+      },
+      unpairUser: async (matrixUserId) => {
+        return await sessionManager.unpairUser(matrixUserId);
       }
     });
 

@@ -22,6 +22,7 @@ export interface UserLoginStore {
   listUserLogins(ownerMatrixUserId?: string): Promise<readonly UserLogin[]>;
   createUserLogin(input: CreateUserLoginInput): Promise<UserLogin>;
   updateUserLoginStatus(loginId: string, status: UserLoginStatus): Promise<UserLogin>;
+  deleteUserLogin(loginId: string): Promise<boolean>;
 }
 
 export class DuplicateUserLoginError extends Error {

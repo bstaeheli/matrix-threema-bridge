@@ -80,4 +80,8 @@ export class InMemoryUserLoginStore implements UserLoginStore {
     this.#logins.set(loginId, updatedLogin);
     return updatedLogin;
   }
+
+  public async deleteUserLogin(loginId: string): Promise<boolean> {
+    return this.#logins.delete(loginId);
+  }
 }

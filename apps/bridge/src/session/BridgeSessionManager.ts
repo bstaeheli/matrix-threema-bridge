@@ -123,6 +123,24 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return snapshots;
   }
 
+  public async unpairUser(ownerMatrixUserId: string): Promise<boolean> {
+    const login = await this.#logins.getDefaultLogin(ownerMatrixUserId);
+    if (login === undefined) {
+      return false;
+    }
+
+    // Stop session if running
+    const session = this.#sessions.get(login.loginId);
+    if (session !== undefined) {
+      session.stop();
+      this.#sessions.delete(login.loginId);
+    }
+
+    // Delete login from DB
+    await this.#logins.deleteUserLogin(login.loginId);
+    return true;
+  }
+
   public async getStatus(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
     const login = await this.#getLoginForUser(ownerMatrixUserId, loginId);
     if (login === undefined) {
