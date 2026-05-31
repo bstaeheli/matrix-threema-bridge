@@ -4,6 +4,7 @@ import {
   formatGhostDisplayName,
   ThreemaIncomingTextRouter,
   type EnsureDirectRoomOptions,
+  type EnsureGroupRoomOptions,
   type MatrixRoomService,
   type SendMediaAsGhostOptions,
   type SendTextAsGhostOptions
@@ -14,6 +15,7 @@ import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 
 class FakeMatrixRoomService implements MatrixRoomService {
   public readonly ensuredRooms: EnsureDirectRoomOptions[] = [];
+  public readonly ensuredGroupRooms: EnsureGroupRoomOptions[] = [];
   public readonly sentTexts: SendTextAsGhostOptions[] = [];
   public readonly sentMedia: SendMediaAsGhostOptions[] = [];
   public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
@@ -21,6 +23,11 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
     return `!room-${this.ensuredRooms.length}:localhost`;
+  }
+
+  public async ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string> {
+    this.ensuredGroupRooms.push(options);
+    return `!group-${this.ensuredGroupRooms.length}:localhost`;
   }
 
   public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
@@ -348,4 +355,107 @@ test("formatGhostDisplayName: default template {{.Name}} returns name as-is", ()
 
 test("formatGhostDisplayName: identity-only template ignores name", () => {
   assert.equal(formatGhostDisplayName("{{.Identity}}", "Alice", "AAAAAAAA"), "AAAAAAAA");
+});
+
+// --- Group message routing tests ---
+
+test("routes incoming Threema group text to a Matrix group room", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers,
+    displaynameTemplate: "{{.Name}} (Threema)"
+  });
+
+  const result = await router.routeIncomingGroupText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "group-msg-1",
+    threemaConversationId: "group-ECHOECHO-abcdef0123456789",
+    senderThreemaIdentity: "SENDER01",
+    senderName: "Bob",
+    groupName: "Team Chat",
+    text: "Hey everyone!"
+  });
+
+  assert.equal(result.portal.matrixRoomId, "!group-1:localhost");
+  assert.equal(result.portal.conversationType, "group");
+  assert.equal(result.remoteUser.matrixUserId, "@threema_sender01:localhost");
+  assert.equal(matrixRooms.ensuredRooms.length, 0, "no DM room created");
+  assert.equal(matrixRooms.ensuredGroupRooms.length, 1);
+  assert.deepEqual(matrixRooms.ensuredGroupRooms[0], {
+    ownerMatrixUserId: "@alice:localhost",
+    ghostMatrixUserId: "@threema_sender01:localhost",
+    roomName: "Team Chat"
+  });
+  assert.equal(matrixRooms.sentTexts[0]?.text, "Hey everyone!");
+});
+
+test("reuses group portal room for subsequent group messages", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const groupConversationId = "group-ECHOECHO-abcdef0123456789";
+
+  await router.routeIncomingGroupText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: groupConversationId,
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team",
+    text: "first"
+  });
+  await router.routeIncomingGroupText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-2",
+    threemaConversationId: groupConversationId,
+    senderThreemaIdentity: "SENDER02",
+    groupName: "Team",
+    text: "second"
+  });
+
+  assert.equal(matrixRooms.ensuredGroupRooms.length, 1, "group room created only once");
+  assert.equal(matrixRooms.sentTexts.length, 2);
+  assert.equal(matrixRooms.sentTexts[0]?.roomId, "!group-1:localhost");
+  assert.equal(matrixRooms.sentTexts[1]?.roomId, "!group-1:localhost");
+  assert.equal(matrixRooms.sentTexts[1]?.ghostMatrixUserId, "@threema_sender02:localhost");
+});
+
+test("routes incoming Threema group media to Matrix group room", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const result = await router.routeIncomingGroupMedia({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "media-msg-1",
+    threemaConversationId: "group-ECHOECHO-abcdef0123456789",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team Chat",
+    media: { type: "image", mimeType: "image/jpeg", bytes: Buffer.from("img") }
+  });
+
+  assert.equal(result.portal.conversationType, "group");
+  assert.equal(matrixRooms.sentMedia.length, 1);
+  assert.equal(matrixRooms.sentTexts.length, 0);
 });

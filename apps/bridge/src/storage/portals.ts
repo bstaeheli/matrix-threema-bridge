@@ -1,4 +1,4 @@
-export type PortalConversationType = "direct";
+export type PortalConversationType = "direct" | "group";
 
 export interface Portal {
   readonly ownerMatrixUserId: string;

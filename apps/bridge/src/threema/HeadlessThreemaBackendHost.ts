@@ -104,6 +104,8 @@ export interface IncomingThreemaMessage {
   readonly body?: string;
   /** Present for image/video/audio/file messages; undefined for text-only messages. */
   readonly media?: IncomingThreemaMediaContent;
+  /** Set for group messages: the display name of the Threema group. */
+  readonly groupName?: string;
   readonly conversationTag: string;
   readonly messageId: string;
 }

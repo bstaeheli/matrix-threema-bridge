@@ -7,6 +7,7 @@ import type {
 import type { AppServiceTextMessageRouter, MatrixTextMessageEvent } from "./AppServiceTextMessageRouter.js";
 import type {
   EnsureDirectRoomOptions,
+  EnsureGroupRoomOptions,
   MatrixRoomService,
   SendMediaAsGhostOptions,
   SendTextAsGhostOptions,
@@ -198,6 +199,20 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       is_direct: true,
       preset: "trusted_private_chat",
       name: options.suggestedName
+    });
+    return room.room_id;
+  }
+
+  public async ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string> {
+    const ghostIntent = this.#intents.getIntent(options.ghostMatrixUserId);
+    if (ghostIntent.createRoom === undefined) {
+      throw new Error("Matrix AppService intent does not support room creation");
+    }
+
+    const room = await ghostIntent.createRoom({
+      invite: [options.ownerMatrixUserId],
+      preset: "trusted_private_chat",
+      name: options.roomName
     });
     return room.room_id;
   }

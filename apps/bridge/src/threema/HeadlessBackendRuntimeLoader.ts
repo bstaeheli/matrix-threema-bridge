@@ -237,7 +237,7 @@ function createVirtualRuntimeSource(): string {
 
     async function fetchMessageMedia(handle, conversationTag, messageIdStr) {
       if (!conversationTag.startsWith("contact-")) {
-        return undefined; // group media not yet supported
+        return undefined;
       }
       const identity = conversationTag.slice(8);
       const contact = handle.model.contacts.getByIdentity(identity);
@@ -270,27 +270,110 @@ function createVirtualRuntimeSource(): string {
       }
     }
 
+    // Decode a 16-char little-endian hex string to a BigInt (GroupId).
+    function hexLeToU64(hex) {
+      const bytes = new Uint8Array(hex.match(/../g).map((b) => parseInt(b, 16)));
+      return new DataView(bytes.buffer).getBigUint64(0, true);
+    }
+
+    async function fetchGroupMessageInfo(handle, tag, messageIdStr) {
+      // tag format: "group-CREATOR-HEXLE_GROUPID" (creator is 8-char Threema identity)
+      const rest = tag.slice(6); // skip "group-"
+      const dashPos = rest.indexOf("-");
+      if (dashPos === -1) return undefined;
+
+      const creatorIdentity = rest.slice(0, dashPos);
+      const hexGroupId = rest.slice(dashPos + 1);
+
+      let groupId;
+      try {
+        groupId = hexLeToU64(hexGroupId);
+      } catch {
+        return undefined;
+      }
+
+      const group = handle.model.groups.getByGroupIdAndCreator(groupId, creatorIdentity);
+      if (!group) return undefined;
+
+      const groupName = group.get().view.displayName;
+      // ReceiverType.GROUP = 2
+      const receiverLookup = { type: 2, uid: group.ctx };
+      const conversation = handle.model.conversations.getForReceiver(receiverLookup);
+      if (!conversation) return undefined;
+
+      const messageId = BigInt(messageIdStr);
+      const messageStore = conversation.get().controller.getMessage(messageId);
+      if (!messageStore) return undefined;
+
+      const message = messageStore.get();
+
+      let senderIdentity;
+      try {
+        senderIdentity = message.controller.sender().get().view.identity;
+      } catch {
+        return undefined;
+      }
+
+      let media = undefined;
+      const type = message.type;
+      if (["file", "image", "video", "audio"].includes(type)) {
+        try {
+          const view = message.view;
+          const { bytes, mediaType } = await message.controller.blob();
+          media = {
+            type,
+            mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
+            fileName: view.fileName,
+            caption: view.caption,
+            bytes: Buffer.from(bytes),
+          };
+        } catch (err) {
+          console.warn("[headless] group media blob fetch failed:", err?.message ?? err);
+        }
+      }
+
+      return { senderIdentity, groupName, media };
+    }
+
     function createNotificationCreator(options, getHandle) {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
         async create(notification) {
           if (notification.type === "new-message" && options?.onIncomingMessage) {
             const tag = notification.options?.tag ?? "";
-            // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-GROUPID" for groups
-            const senderIdentity = tag.startsWith("contact-") ? tag.slice(8) : undefined;
+            // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-HEXID" for groups
             const body = notification.options?.body;
 
+            let senderIdentity = undefined;
+            let groupName = undefined;
             let media = undefined;
-            if (body === undefined && notification.identifier) {
+
+            if (tag.startsWith("contact-")) {
+              senderIdentity = tag.slice(8);
+              if (body === undefined && notification.identifier) {
+                const handle = getHandle?.();
+                if (handle) {
+                  media = await fetchMessageMedia(handle, tag, notification.identifier);
+                }
+              }
+            } else if (tag.startsWith("group-") && notification.identifier) {
               const handle = getHandle?.();
               if (handle) {
-                media = await fetchMessageMedia(handle, tag, notification.identifier);
+                const groupInfo = await fetchGroupMessageInfo(handle, tag, notification.identifier);
+                if (groupInfo) {
+                  senderIdentity = groupInfo.senderIdentity;
+                  groupName = groupInfo.groupName;
+                  if (body === undefined) {
+                    media = groupInfo.media;
+                  }
+                }
               }
             }
 
             options.onIncomingMessage({
               senderIdentity,
-              senderName: notification.senderName ?? notification.receiverConversation,
+              senderName: notification.senderName,
+              groupName,
               body,
               media,
               conversationTag: tag,
