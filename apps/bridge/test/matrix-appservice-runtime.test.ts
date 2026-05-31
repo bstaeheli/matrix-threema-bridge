@@ -223,7 +223,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
       {
         roomId: "!admin:localhost",
         msgtype: "m.notice",
-        body: "Starting Threema pairing. Scan the QR code with: Threema → ⋮ → Anderes Gerät verknüpfen",
+        body: "Starting Threema pairing. Scan the QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen",
         url: undefined
       },
       {

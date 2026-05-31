@@ -146,7 +146,7 @@ export class ManagementCommandHandler {
     const client = await this.#clientForUser(event.sender);
     await this.#messenger.sendNotice(
       event.roomId,
-      "Starting Threema pairing. Scan the QR code with: Threema → ⋮ → Anderes Gerät verknüpfen"
+      "Starting Threema pairing. Scan the QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
     );
 
     try {
