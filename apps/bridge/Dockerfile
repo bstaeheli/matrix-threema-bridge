@@ -15,7 +15,7 @@
 # Set UPSTREAM_ROOT env var (default: auto-detected from __dirname) to override the vendor path.
 #
 # A self-contained production image is a future task.
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
@@ -34,7 +34,7 @@ COPY apps/bridge/src ./apps/bridge/src
 RUN pnpm --filter @matrix-threema-bridge/bridge build \
  && pnpm deploy --filter @matrix-threema-bridge/bridge --prod /out
 
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 
 WORKDIR /app
 
