@@ -241,7 +241,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       type: media.mimeType
     });
 
-    const msgtype = mediaMsgtype(media.type);
+    const msgtype = mediaMsgtype(media.type, media.mimeType);
 
     // Matrix spec 1.10: if caption is present, body = caption and filename = actual file name.
     // Without filename, body acts as the filename. With filename, body is shown as caption.
@@ -272,7 +272,12 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 }
 
-function mediaMsgtype(type: string): string {
+function mediaMsgtype(type: string, mimeType?: string): string {
+  // Threema Desktop v2 sends all media as type="file" with a proper MIME type.
+  // Check mimeType first so photos/videos/audio show correctly in Matrix clients.
+  if (mimeType?.startsWith("image/")) return "m.image";
+  if (mimeType?.startsWith("video/")) return "m.video";
+  if (mimeType?.startsWith("audio/")) return "m.audio";
   switch (type) {
     case "image": return "m.image";
     case "video": return "m.video";

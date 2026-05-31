@@ -162,35 +162,9 @@ async function main(): Promise<void> {
             return;
           }
           const isGroup = message.conversationTag.startsWith("group-");
-          if (message.body !== undefined) {
+          if (message.media !== undefined) {
             if (isGroup && message.groupName !== undefined) {
-              void incomingText.routeIncomingGroupText({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                groupName: message.groupName,
-                text: message.body
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema group text to Matrix");
-              });
-            } else if (!isGroup) {
-              void incomingText.routeIncomingText({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                text: message.body
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
-              });
-            }
-          } else if (message.media !== undefined) {
-            if (isGroup && message.groupName !== undefined) {
+              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag, mimeType: message.media.mimeType }, "Routing incoming Threema group media to Matrix");
               void incomingText.routeIncomingGroupMedia({
                 ownerMatrixUserId: login.ownerMatrixUserId,
                 loginId: login.loginId,
@@ -204,6 +178,7 @@ async function main(): Promise<void> {
                 logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema group media to Matrix");
               });
             } else if (!isGroup) {
+              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag, mimeType: message.media.mimeType }, "Routing incoming Threema media to Matrix");
               void incomingText.routeIncomingMedia({
                 ownerMatrixUserId: login.ownerMatrixUserId,
                 loginId: login.loginId,
@@ -214,6 +189,35 @@ async function main(): Promise<void> {
                 media: message.media
               }).catch((error) => {
                 logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema media to Matrix");
+              });
+            }
+          } else if (message.body !== undefined) {
+            if (isGroup && message.groupName !== undefined) {
+              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag }, "Routing incoming Threema group text to Matrix");
+              void incomingText.routeIncomingGroupText({
+                ownerMatrixUserId: login.ownerMatrixUserId,
+                loginId: login.loginId,
+                threemaMessageId: message.messageId,
+                threemaConversationId: message.conversationTag,
+                senderThreemaIdentity: message.senderIdentity,
+                senderName: message.senderName,
+                groupName: message.groupName,
+                text: message.body
+              }).catch((error) => {
+                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema group text to Matrix");
+              });
+            } else if (!isGroup) {
+              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag }, "Routing incoming Threema text to Matrix");
+              void incomingText.routeIncomingText({
+                ownerMatrixUserId: login.ownerMatrixUserId,
+                loginId: login.loginId,
+                threemaMessageId: message.messageId,
+                threemaConversationId: message.conversationTag,
+                senderThreemaIdentity: message.senderIdentity,
+                senderName: message.senderName,
+                text: message.body
+              }).catch((error) => {
+                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
               });
             }
           } else {

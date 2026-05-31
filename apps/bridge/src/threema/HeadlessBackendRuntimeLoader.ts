@@ -354,13 +354,12 @@ function createVirtualRuntimeSource(): string {
               // For 1:1 chats, senderName is only set on group messages; use receiverConversation
               // (the contact's display name) as fallback for 1:1 contacts.
               senderName = notification.receiverConversation;
-              if (body === undefined && notification.identifier) {
+              if (notification.identifier) {
+                // Always attempt media fetch: fetchMessageMedia returns undefined for text messages,
+                // so this is safe and ensures images with captions are not silently dropped.
                 const handle = getHandle?.();
                 if (handle) {
                   media = await fetchMessageMedia(handle, tag, notification.identifier);
-                  if (media === undefined) {
-                    console.warn("[headless] media fetch returned undefined for contact message", tag, notification.identifier);
-                  }
                 } else {
                   console.warn("[headless] no handle available for media fetch — message", notification.identifier);
                 }
@@ -374,9 +373,8 @@ function createVirtualRuntimeSource(): string {
                 if (groupInfo) {
                   senderIdentity = groupInfo.senderIdentity;
                   groupName = groupInfo.groupName;
-                  if (body === undefined) {
-                    media = groupInfo.media;
-                  }
+                  // Always use media from groupInfo; caption is embedded in media.caption.
+                  media = groupInfo.media;
                 } else {
                   console.warn("[headless] group info fetch returned undefined for", tag, notification.identifier);
                 }
