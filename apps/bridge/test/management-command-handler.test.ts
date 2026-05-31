@@ -96,7 +96,7 @@ test("handles !threema pair by sending QR image and emoji comparison states", as
         body: "Threema pairing QR code.svg",
         contentType: "image/svg+xml",
         data: "<svg>qr</svg>",
-        textFallback: "Scan this QR code with the Threema Sandbox app to pair this Matrix login."
+        textFallback: "Scan this QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
       }
     }
   ]);
