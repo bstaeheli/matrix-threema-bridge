@@ -165,7 +165,9 @@ export class MatrixAppServiceMessenger implements ManagementMessenger {
       body: image.body,
       url: uploaded.content_uri,
       info: {
-        mimetype: image.contentType
+        mimetype: image.contentType,
+        w: 512,
+        h: 512
       },
       "org.matrix.msc1767.text": image.textFallback
     });

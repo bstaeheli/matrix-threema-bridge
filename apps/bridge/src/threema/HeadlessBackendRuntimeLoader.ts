@@ -318,24 +318,36 @@ function createVirtualRuntimeSource(): string {
 
       if (typeof libthreema.initSync === "function") {
         const moduleUrl = import.meta.resolve("@threema/libthreema-wasm");
-        libthreema.initSync({
-          module: readFileSync(new URL("libthreema_bg.wasm", moduleUrl)),
-        });
+        try {
+          libthreema.initSync({
+            module: readFileSync(new URL("libthreema_bg.wasm", moduleUrl)),
+          });
+        } catch (e) {
+          // WASM module may already be initialized from a previous runtime load
+        }
       } else if (typeof libthreema.default === "function") {
-        await libthreema.default();
+        try {
+          await libthreema.default();
+        } catch (e) {
+          // Already initialized
+        }
       }
 
       const log = logging.logger("libthreema");
-      libthreema.init(
-        { handle: (info) => log.error("PANIC!", info) },
-        {
-          debug: (...data) => log.debug(...data),
-          info: (...data) => log.info(...data),
-          warn: (...data) => log.warn(...data),
-          error: (...data) => log.error(...data),
-        },
-        "debug",
-      );
+      try {
+        libthreema.init(
+          { handle: (info) => log.error("PANIC!", info) },
+          {
+            debug: (...data) => log.debug(...data),
+            info: (...data) => log.info(...data),
+            warn: (...data) => log.warn(...data),
+            error: (...data) => log.error(...data),
+          },
+          "debug",
+        );
+      } catch (e) {
+        // Logging already initialized from a previous runtime load in this process
+      }
       wasmPackagesInitialized = true;
     }
 

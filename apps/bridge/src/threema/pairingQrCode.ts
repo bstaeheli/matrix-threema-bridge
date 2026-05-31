@@ -16,7 +16,8 @@ export async function createPairingQrCode(payload: string): Promise<PairingQrCod
     QRCode.toString(payload, {
       errorCorrectionLevel: "M",
       margin: 2,
-      type: "svg"
+      type: "svg",
+      width: 512
     })
   ]);
 
