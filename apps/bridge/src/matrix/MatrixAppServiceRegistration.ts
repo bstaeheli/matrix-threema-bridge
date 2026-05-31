@@ -18,7 +18,10 @@ export interface MatrixAppServiceRegistration {
   readonly sender_localpart: string;
   readonly rate_limited: boolean;
   readonly namespaces: {
-    readonly users: readonly [{ readonly regex: string; readonly exclusive: true }];
+    readonly users: readonly [
+      { readonly regex: string; readonly exclusive: true },
+      { readonly regex: string; readonly exclusive: false }
+    ];
     readonly aliases: readonly [];
     readonly rooms: readonly [];
   };
@@ -36,7 +39,13 @@ export function createMatrixAppServiceRegistration(
     sender_localpart: options.senderLocalpart,
     rate_limited: options.rateLimited ?? false,
     namespaces: {
-      users: [{ regex: `@${escapeRegex(ghostPrefix)}.*`, exclusive: true }],
+      // Ghost users are exclusively owned by the bridge
+      // Bot user is included (non-exclusive) so Synapse forwards events from
+      // management rooms that contain only the bot and real Matrix users
+      users: [
+        { regex: `@${escapeRegex(ghostPrefix)}.*`, exclusive: true },
+        { regex: `@${escapeRegex(options.senderLocalpart)}:.*`, exclusive: false }
+      ],
       aliases: [],
       rooms: []
     }

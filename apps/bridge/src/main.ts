@@ -354,6 +354,20 @@ async function main(): Promise<void> {
 
     process.on("SIGTERM", () => { void handleShutdownSignal("SIGTERM"); });
     process.on("SIGINT", () => { void handleShutdownSignal("SIGINT"); });
+    process.on("SIGABRT", () => {
+      bootstrapLogger.fatal("Process received SIGABRT (WASM abort?)");
+      process.exit(134);
+    });
+    process.on("uncaughtException", (err) => {
+      bootstrapLogger.fatal({ err }, "Uncaught exception");
+      process.exit(1);
+    });
+    process.on("unhandledRejection", (reason) => {
+      bootstrapLogger.fatal({ reason }, "Unhandled rejection in main process");
+    });
+    process.on("exit", (code) => {
+      bootstrapLogger.info({ code }, "Process exiting");
+    });
 
     logger.info("Matrix-Threema bridge is running");
   } catch (error) {

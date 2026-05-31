@@ -490,7 +490,10 @@ test("creates a Matrix AppService registration template for bridge bot and ghost
     sender_localpart: "threemabridge",
     rate_limited: false,
     namespaces: {
-      users: [{ regex: "@threema_.*", exclusive: true }],
+      users: [
+        { regex: "@threema_.*", exclusive: true },
+        { regex: "@threemabridge:.*", exclusive: false }
+      ],
       aliases: [],
       rooms: []
     }
