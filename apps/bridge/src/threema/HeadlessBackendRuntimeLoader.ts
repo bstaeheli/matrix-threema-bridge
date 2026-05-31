@@ -414,6 +414,23 @@ function createVirtualRuntimeSource(): string {
       // Restore original
       endpoint.exposeProxy = origExposeProxy;
 
+      // Catch connection errors (e.g. DESK-487 / code=4112 Duplicate connection) to prevent
+      // unhandled rejection from crashing the process via WASM abort.
+      if (options.onConnectionError) {
+        const connectionErrorHandler = (reason) => {
+          if (reason instanceof Error && (
+            reason.message.includes('TODO(DESK-') ||
+            reason.message.includes('Duplicate connection') ||
+            reason.message.includes('Device limit reached') ||
+            reason.message.includes('Connection closed with unrecoverable')
+          )) {
+            process.off('unhandledRejection', connectionErrorHandler);
+            options.onConnectionError(reason);
+          }
+        };
+        process.on('unhandledRejection', connectionErrorHandler);
+      }
+
       async function sendTextMessage(recipientIdentity, text) {
         if (!capturedHandle) {
           throw new Error("Backend handle not captured - cannot send messages");

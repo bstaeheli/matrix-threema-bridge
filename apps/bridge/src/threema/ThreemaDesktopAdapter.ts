@@ -23,12 +23,14 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #profileDir: string;
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
+  readonly #onConnectionError: ((error: Error) => void) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
 
   public constructor(options: ThreemaDesktopAdapterOptions) {
     this.#profileDir = options.profileDir;
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
     this.#onIncomingMessage = options.onIncomingMessage;
+    this.#onConnectionError = options.onConnectionError;
   }
 
   public async hasIdentity(): Promise<boolean> {
@@ -49,7 +51,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     const identity = await this.#backendHost.loadExistingIdentity({
       ...options,
       profileDir: this.#profileDir,
-      onIncomingMessage: this.#onIncomingMessage
+      onIncomingMessage: this.#onIncomingMessage,
+      onConnectionError: this.#onConnectionError
     });
     this.#loadedIdentity = identity;
     return identity;

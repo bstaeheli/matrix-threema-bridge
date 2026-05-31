@@ -150,6 +150,9 @@ async function main(): Promise<void> {
     // but the clientFactory closure only uses it at runtime (after bridge start).
     let incomingText: ThreemaIncomingTextRouter;
 
+    // sessionManager is assigned right after — forward reference for reconnect callback.
+    let sessionManager: BridgeSessionManager;
+
     const clientFactory = (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }): ThreemaBridgeClient =>
       new ThreemaDesktopAdapter({
         profileDir: login.profileDir,
@@ -168,10 +171,20 @@ async function main(): Promise<void> {
           }).catch((error) => {
             logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema message to Matrix");
           });
+        },
+        onConnectionError: (error) => {
+          logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — reconnecting in 5s");
+          setTimeout(() => {
+            void sessionManager.reconnectSession(login.ownerMatrixUserId, login.loginId).then(() => {
+              logger.info({ loginId: login.loginId }, "Reconnected Threema session after connection error");
+            }).catch((err: unknown) => {
+              logger.error({ err, loginId: login.loginId }, "Failed to reconnect Threema session after connection error");
+            });
+          }, 5000);
         }
       });
 
-    const sessionManager = new BridgeSessionManager({
+    sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
       keyStoragePasswordForLogin: async () => process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""

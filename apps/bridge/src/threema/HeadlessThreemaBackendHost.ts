@@ -101,6 +101,7 @@ export interface IncomingThreemaMessage {
 export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly profileDir: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessage) => void | Promise<void>;
+  readonly onConnectionError?: (error: Error) => void;
 }
 
 export interface BackendPairInput extends StartPairingOptions {

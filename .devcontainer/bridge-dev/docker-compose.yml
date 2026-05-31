@@ -66,7 +66,46 @@ services:
       retries: 5
       start_period: 60s
 
+  # Bridge service.
+  # Runs from source so the vendor/threema-desktop directory (needed at runtime by esbuild) is accessible.
+  # Prerequisites:
+  #   - Copy dev/config/bridge.dev.yaml.example → dev/config/bridge.dev.yaml and adjust.
+  #   - Set profiles_dir: /data/profiles in bridge.dev.yaml when using this service.
+  #   - Run dev/scripts/register-bridge.sh after first start.
+  # Usage: THREEMA_KEY_STORAGE_PASSWORD=... docker compose up bridge
+  bridge:
+    image: node:22-bookworm-slim
+    working_dir: /workspace
+    command: >
+      sh -c "corepack enable && pnpm install --frozen-lockfile && npx tsx apps/bridge/src/main.ts"
+    volumes:
+      # Mount full repo so vendor/threema-desktop is available to esbuild at runtime.
+      - ../..:/workspace:ro
+      # Writable overlay for node_modules (cache across restarts).
+      - bridge-node-modules:/workspace/node_modules
+      # Persistent Threema profile storage (set profiles_dir: /data/profiles in config).
+      - bridge-profiles:/data/profiles
+    environment:
+      BRIDGE_CONFIG: /workspace/dev/config/bridge.dev.yaml
+      BRIDGE_DB_URI: postgresql://bridge:bridge_dev@postgres:5432/matrix_threema_bridge
+      THREEMA_KEY_STORAGE_PASSWORD: ${THREEMA_KEY_STORAGE_PASSWORD:-}
+    ports:
+      - "0.0.0.0:9000:9000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      synapse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9000/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
 volumes:
   config-persistent:
   postgres-data:
   synapse-data:
+  bridge-node-modules:
+  bridge-profiles:

@@ -62,6 +62,7 @@ threema:
 
 # Directory where per-user Threema Desktop profiles (key storage) are stored.
 # Each user login gets an isolated subdirectory.
+# When running via the Docker bridge service in docker-compose, use: /data/profiles
 profiles_dir: /home/node/.local/share/ThreemaDesktopBridge
 
 logging:
