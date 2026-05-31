@@ -23,6 +23,14 @@ export interface MatrixAppServiceMessageEvent {
   readonly content: {
     readonly msgtype?: string;
     readonly body?: string;
+    readonly url?: string;
+    readonly filename?: string;
+    readonly info?: {
+      readonly mimetype?: string;
+      readonly size?: number;
+      readonly w?: number;
+      readonly h?: number;
+    };
   };
 }
 
@@ -80,12 +88,19 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
-    const handledAsCommand = await this.#managementCommands.handle({
-      body,
-      roomId: event.roomId,
-      sender: event.sender
-    });
-    if (handledAsCommand) {
+    if (this.#managementCommands.matches(body)) {
+      try {
+        await this.#managementCommands.handle({
+          body,
+          roomId: event.roomId,
+          sender: event.sender
+        });
+      } catch (error) {
+        await this.#failureMessenger?.sendNotice(
+          event.roomId,
+          `Threema command failed: ${errorMessage(error)}`
+        ).catch(() => {});
+      }
       return { kind: "management-command" };
     }
 
@@ -99,7 +114,13 @@ export class MatrixAppServiceRuntime {
         eventId: event.eventId,
         roomId: event.roomId,
         sender: event.sender,
-        content: { msgtype, body }
+        content: {
+          msgtype,
+          body,
+          url: event.content.url,
+          filename: event.content.filename,
+          info: event.content.info
+        }
       });
     } catch (error) {
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema delivery failed: ${errorMessage(error)}`);

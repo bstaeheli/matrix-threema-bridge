@@ -6,6 +6,7 @@ import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js
 import type {
   LoadedThreemaIdentity,
   LoadExistingIdentityOptions,
+  SendMediaMessageOptions,
   SendTextMessageOptions,
   StartPairingOptions,
   ThreemaBridgeClient
@@ -14,6 +15,7 @@ import type {
 class FakeSessionClient implements ThreemaBridgeClient {
   public loadCalls: LoadExistingIdentityOptions[] = [];
   public sentTexts: SendTextMessageOptions[] = [];
+  public sentMedia: SendMediaMessageOptions[] = [];
 
   public constructor(private readonly identityExists: boolean) {}
 
@@ -33,6 +35,11 @@ class FakeSessionClient implements ThreemaBridgeClient {
   public async sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
     return { threemaMessageId: `msg-${this.sentTexts.length}` };
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions) {
+    this.sentMedia.push(options);
+    return { threemaMessageId: `media-${this.sentMedia.length}` };
   }
 }
 
@@ -88,6 +95,9 @@ test("reports created, stopped, and error session states", async () => {
         throw new Error("not used");
       },
       async sendTextMessage() {
+        throw new Error("not used");
+      },
+      async sendMediaMessage() {
         throw new Error("not used");
       }
     })

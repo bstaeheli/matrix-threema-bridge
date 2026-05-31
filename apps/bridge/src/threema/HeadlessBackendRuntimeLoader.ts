@@ -51,12 +51,23 @@ export class HeadlessBackendRuntimeLoader {
       onConnectionError: input.onConnectionError
     }) as {
       sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }>;
+      sendMediaMessage?: (
+        identity: string,
+        media: {
+          readonly type: "image" | "video" | "audio" | "file";
+          readonly mimeType: string;
+          readonly fileName?: string;
+          readonly caption?: string;
+          readonly bytes: Buffer;
+        }
+      ) => Promise<{ messageId: string }>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
     };
 
     return {
       profileDir: input.profileDir,
       sendTextMessage: result.sendTextMessage,
+      sendMediaMessage: result.sendMediaMessage,
       backfillMessagesSince: result.backfillMessagesSince
         ? async (sinceMs: number, maxMessages?: number) =>
             (await result.backfillMessagesSince!(sinceMs, maxMessages)) as readonly BackfillMessage[]
@@ -177,6 +188,7 @@ function createVirtualRuntimeSource(): string {
   return `
     import { MessageChannel as NodeMessageChannel } from "node:worker_threads";
     import { readFileSync } from "node:fs";
+    import { get as httpsGet } from "node:https";
     import { Backend } from "~/common/dom/backend";
     import { createEndpointService } from "~/common/dom/utils/endpoint";
     import { TRANSFER_HANDLER } from "~/common/index";
@@ -242,6 +254,164 @@ function createVirtualRuntimeSource(): string {
       return endpoint.transfer(remote, [remote]);
     }
 
+    function withTimeout(promise, ms) {
+      let timer;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("blob fetch timed out")), ms); })
+      ]).finally(() => clearTimeout(timer));
+    }
+
+    // Direct blob download: fetches encrypted blob from Threema blob server, decrypts with NaCl secretbox.
+    // Used as fallback when the internal blob download mechanism hangs in headless mode.
+    async function directBlobDownload(view, deviceIds) {
+      const blobId = view.blobId;
+      const encryptionKey = view.encryptionKey;
+      if (!blobId || !encryptionKey) {
+        console.warn("[headless] directBlobDownload: missing blobId or encryptionKey");
+        return undefined;
+      }
+
+      // Convert blobId (Uint8Array, 16 bytes) to hex string
+      const blobIdHex = Array.from(blobId).map(b => b.toString(16).padStart(2, "0")).join("");
+
+      // Get DGID hex from deviceIds - we need the full dgpk public key for the URL prefix
+      // deviceIds only has d2mDeviceId (BigInt) and cspDeviceId (BigInt)
+      // We need the DGID (dgpk.public) which is stored differently.
+      // Fall back to getting it from the captured backend's logged output or use a stored value.
+      if (!globalThis.__bridgeDgidHex || !globalThis.__bridgeD2mDeviceIdHex) {
+        console.warn("[headless] directBlobDownload: device group info not captured");
+        return undefined;
+      }
+      const dgidHex = globalThis.__bridgeDgidHex;
+      const d2mDeviceIdHex = globalThis.__bridgeD2mDeviceIdHex;
+
+      // Build blob mirror URL: https://blob-mirror-{prefix4}.threema.ch/{prefix8}/{blobId}
+      const prefix4 = dgidHex.slice(0, 1);
+      const prefix8 = dgidHex.slice(0, 2);
+      const isLive = import.meta.env.BUILD_ENVIRONMENT === "live";
+      const domain = isLive ? "threema.ch" : "test.threema.ch";
+      const url = \`https://blob-mirror-\${prefix4}.\${domain}/\${prefix8}/\${blobIdHex}?deviceId=\${d2mDeviceIdHex}&deviceGroupId=\${dgidHex}&scope=public\`;
+
+      console.info("[headless] directBlobDownload: fetching", url.replace(blobIdHex, blobIdHex.slice(0, 8) + "..."));
+
+      try {
+        // Use Node.js https module directly to avoid any fetch interception in the bundled runtime
+        const blobBytes = await new Promise((resolve, reject) => {
+          const timeoutId = setTimeout(() => reject(new Error("blob download timed out")), 30000);
+          httpsGet(url, (res) => {
+            if (res.statusCode !== 200) {
+              clearTimeout(timeoutId);
+              res.resume();
+              reject(new Error(\`HTTP \${res.statusCode}\`));
+              return;
+            }
+            const chunks = [];
+            res.on("data", (chunk) => chunks.push(chunk));
+            res.on("end", () => {
+              clearTimeout(timeoutId);
+              resolve(Buffer.concat(chunks));
+            });
+            res.on("error", (err) => {
+              clearTimeout(timeoutId);
+              reject(err);
+            });
+          }).on("error", (err) => {
+            clearTimeout(timeoutId);
+            reject(err);
+          });
+        });
+
+        const encryptedData = new Uint8Array(blobBytes);
+
+        // Decrypt with NaCl secretbox (XSalsa20-Poly1305)
+        // Nonce for file blobs: 24 bytes, all zeros except last byte = 1
+        const nonce = new Uint8Array(24);
+        nonce[23] = 1;
+        // encryptionKey is a SecretKey wrapper with .unwrap() method
+        let keyBytes;
+        if (encryptionKey.unwrap) {
+          keyBytes = new Uint8Array(encryptionKey.unwrap());
+        } else if (encryptionKey instanceof Uint8Array) {
+          keyBytes = encryptionKey;
+        } else {
+          keyBytes = new Uint8Array(encryptionKey);
+        }
+
+        console.info("[headless] directBlobDownload: encrypted size:", encryptedData.byteLength, "key available:", keyBytes.byteLength === 32);
+
+        // Use tweetnacl for decryption (available via require in bundled runtime)
+        const nacl = require("tweetnacl");
+        const decrypted = nacl.secretbox.open(encryptedData, nonce, keyBytes);
+        if (!decrypted) {
+          console.warn("[headless] directBlobDownload: decryption failed");
+          return undefined;
+        }
+
+        console.info("[headless] directBlobDownload: success,", decrypted.byteLength, "bytes");
+        return Buffer.from(decrypted);
+      } catch (err) {
+        console.warn("[headless] directBlobDownload: error:", err?.message ?? err);
+        return undefined;
+      }
+    }
+
+    // Wait for the message store's view.state to transition to 'synced' (blob downloaded),
+    // then call blob() which will just read from the filesystem.
+    // Falls back to direct HTTP blob download if the internal mechanism hangs.
+    async function waitForBlobAndFetch(messageStore, maxWaitMs = 15000) {
+      const startTime = Date.now();
+      const pollInterval = 500;
+
+      while (Date.now() - startTime < maxWaitMs) {
+        const msg = messageStore.get();
+        const view = msg.view;
+        const state = view.state;
+
+        if (state === "synced" && view.fileData !== undefined) {
+          // Blob is on disk, blob() should return immediately
+          try {
+            const { bytes, mediaType } = await withTimeout(msg.controller.blob(), 5000);
+            if (bytes && bytes.byteLength > 0) {
+              return {
+                type: msg.type,
+                mimeType: mediaType ?? view.mediaType ?? "application/octet-stream",
+                fileName: view.fileName,
+                caption: view.caption,
+                bytes: Buffer.from(bytes),
+              };
+            }
+          } catch (err) {
+            console.warn("[headless] blob() failed after state=synced:", err?.message ?? err);
+            break;
+          }
+        }
+
+        if (state === "failed") {
+          console.warn("[headless] blob download permanently failed for message");
+          return undefined;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, pollInterval));
+      }
+
+      // Fallback: direct blob download
+      const msg = messageStore.get();
+      const view = msg.view;
+      console.info("[headless] blob state after wait:", view.state, "- attempting direct download");
+      const bytes = await directBlobDownload(view, null);
+      if (bytes) {
+        return {
+          type: msg.type,
+          mimeType: view.mediaType ?? "application/octet-stream",
+          fileName: view.fileName,
+          caption: view.caption,
+          bytes,
+        };
+      }
+      return undefined;
+    }
+
     async function fetchMessageMedia(handle, conversationTag, messageIdStr) {
       if (!conversationTag.startsWith("contact-")) {
         return undefined;
@@ -261,20 +431,7 @@ function createVirtualRuntimeSource(): string {
       const type = message.type;
       if (!["file", "image", "video", "audio"].includes(type)) return undefined;
 
-      try {
-        const view = message.view;
-        const { bytes, mediaType } = await message.controller.blob();
-        return {
-          type,
-          mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
-          fileName: view.fileName,
-          caption: view.caption,
-          bytes: Buffer.from(bytes),
-        };
-      } catch (err) {
-        console.warn("[headless] media blob fetch failed:", err?.message ?? err);
-        return undefined;
-      }
+      return await waitForBlobAndFetch(messageStore);
     }
 
     // Decode a 16-char little-endian hex string to a BigInt (GroupId).
@@ -324,19 +481,7 @@ function createVirtualRuntimeSource(): string {
       let media = undefined;
       const type = message.type;
       if (["file", "image", "video", "audio"].includes(type)) {
-        try {
-          const view = message.view;
-          const { bytes, mediaType } = await message.controller.blob();
-          media = {
-            type,
-            mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
-            fileName: view.fileName,
-            caption: view.caption,
-            bytes: Buffer.from(bytes),
-          };
-        } catch (err) {
-          console.warn("[headless] group media blob fetch failed:", err?.message ?? err);
-        }
+        media = await waitForBlobAndFetch(messageStore);
       }
 
       return { senderIdentity, groupName, media };
@@ -386,22 +531,16 @@ function createVirtualRuntimeSource(): string {
               if (type === "text") {
                 results.push({ conversationTag, messageId, senderIdentity, senderName, groupName, body: msg.view.text, receivedAt });
               } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
-                try {
-                  const view = msg.view;
-                  const { bytes, mediaType } = await msg.controller.blob();
+                // For backfill, use a shorter timeout - don't block startup for undownloaded blobs
+                const media = await waitForBlobAndFetch(msgStore, 5000);
+                if (media) {
                   results.push({
                     conversationTag, messageId, senderIdentity, senderName, groupName,
-                    media: {
-                      type,
-                      mimeType: mediaType ?? view.mimeType ?? "application/octet-stream",
-                      fileName: view.fileName,
-                      caption: view.caption,
-                      bytes: Buffer.from(bytes),
-                    },
+                    media,
                     receivedAt,
                   });
-                } catch (err) {
-                  console.warn("[headless] backfill media failed for", messageId, ":", err?.message ?? err);
+                } else {
+                  console.warn("[headless] backfill: skipping media message", messageId, "(blob not available)");
                 }
               }
             } catch {
@@ -420,6 +559,7 @@ function createVirtualRuntimeSource(): string {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
         async create(notification) {
+          console.debug("[headless] notification.create:", notification.type, notification.options?.tag, notification.identifier);
           if (notification.type === "new-message" && options?.onIncomingMessage) {
             const tag = notification.options?.tag ?? "";
             // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-HEXID" for groups
@@ -464,6 +604,7 @@ function createVirtualRuntimeSource(): string {
               }
             }
 
+            console.debug("[headless] dispatching onIncomingMessage:", tag, "media:", media !== undefined, "body:", body !== undefined);
             options.onIncomingMessage({
               senderIdentity,
               senderName,
@@ -622,8 +763,31 @@ function createVirtualRuntimeSource(): string {
       endpoint.exposeProxy = (obj, port, log) => {
         if (obj && obj.model && obj.connectionManager) {
           capturedHandle = obj;
+          // Capture device IDs for direct blob download
+          // d2mDeviceId is a BigInt; convert to little-endian hex
+          if (obj.deviceIds && obj.deviceIds.d2mDeviceId !== undefined) {
+            const d2mId = obj.deviceIds.d2mDeviceId;
+            const buf = new Uint8Array(8);
+            const dv = new DataView(buf.buffer);
+            dv.setBigUint64(0, d2mId, true);
+            globalThis.__bridgeD2mDeviceIdHex = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+          }
         }
         return origExposeProxy(obj, port, log);
+      };
+
+      // Intercept console.info to capture DGID from "Backend created" log
+      const origConsoleInfo = console.info.bind(console);
+      console.info = (...args) => {
+        for (const arg of args) {
+          if (typeof arg === "string" && arg.includes("DGID = ")) {
+            const match = arg.match(/DGID = ([0-9a-f]{64})/);
+            if (match) {
+              globalThis.__bridgeDgidHex = match[1];
+            }
+          }
+        }
+        return origConsoleInfo(...args);
       };
 
       const backendEndpoint = await Backend.createFromKeyStorage(
@@ -637,6 +801,7 @@ function createVirtualRuntimeSource(): string {
 
       // Restore original
       endpoint.exposeProxy = origExposeProxy;
+      console.info = origConsoleInfo;
 
       // Catch connection errors (e.g. DESK-487 / code=4112 Duplicate connection) to prevent
       // unhandled rejection from crashing the process via WASM abort.
@@ -683,12 +848,71 @@ function createVirtualRuntimeSource(): string {
         return { messageId: id.toString() };
       }
 
+      async function sendMediaMessage(recipientIdentity, media) {
+        if (!capturedHandle) {
+          throw new Error("Backend handle not captured - cannot send messages");
+        }
+        const contact = capturedHandle.model.contacts.getByIdentity(recipientIdentity);
+        if (!contact) {
+          throw new Error(\`Contact not found: \${recipientIdentity}\`);
+        }
+        const receiverLookup = { type: contact.type, uid: contact.ctx };
+        const conversation = capturedHandle.model.conversations.getForReceiver(receiverLookup);
+        if (!conversation) {
+          throw new Error(\`Conversation not found for contact: \${recipientIdentity}\`);
+        }
+        const conversationViewModel = capturedHandle.viewModel.conversation(receiverLookup);
+        if (!conversationViewModel) {
+          throw new Error(\`Conversation view model not found for contact: \${recipientIdentity}\`);
+        }
+
+        const beforeIds = new Set();
+        for (const messageStore of conversation.get().controller.getAllMessages().get()) {
+          beforeIds.add(messageStore.get().view.id.toString());
+        }
+
+        await conversationViewModel.viewModelController.sendMessage({
+          type: "files",
+          files: [
+            {
+              bytes: media.bytes,
+              caption: media.caption,
+              fileName: media.fileName ?? "attachment",
+              fileSize: media.bytes.length,
+              mediaType: media.mimeType,
+              sendAsFile: media.type !== "image",
+            },
+          ],
+        });
+
+        let newestMessage = undefined;
+        for (const messageStore of conversation.get().controller.getAllMessages().get()) {
+          const message = messageStore.get();
+          const messageId = message.view.id.toString();
+          if (beforeIds.has(messageId) || message.view.direction !== 1) {
+            continue;
+          }
+          if (
+            newestMessage === undefined ||
+            newestMessage.view.createdAt.getTime() < message.view.createdAt.getTime()
+          ) {
+            newestMessage = message;
+          }
+        }
+
+        if (newestMessage === undefined) {
+          throw new Error(\`Sent media message could not be located for contact: \${recipientIdentity}\`);
+        }
+
+        return { messageId: newestMessage.view.id.toString() };
+      }
+
       async function backfillMessagesSince(sinceMs, maxMessages = 500) {
         if (!capturedHandle) return [];
         return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, backfillMessagesSince };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, sendMediaMessage, backfillMessagesSince };
     }
 
     export async function ${pairingRuntimeExportName}(options) {

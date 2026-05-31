@@ -29,6 +29,7 @@ import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type {
   LoadedThreemaIdentity,
   LoadExistingIdentityOptions,
+  SendMediaMessageOptions,
   SendTextMessageOptions,
   StartPairingOptions,
   ThreemaBridgeClient
@@ -89,6 +90,7 @@ class RecordingIntentProvider implements MatrixAppServiceIntentProvider {
 class FakeSessionClient implements ThreemaBridgeClient {
   public readonly loadCalls: LoadExistingIdentityOptions[] = [];
   public readonly sentTexts: SendTextMessageOptions[] = [];
+  public readonly sentMedia: SendMediaMessageOptions[] = [];
 
   public constructor(private readonly profileDir: string, private readonly messagePrefix: string) {}
 
@@ -108,6 +110,11 @@ class FakeSessionClient implements ThreemaBridgeClient {
   public async sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
     return { threemaMessageId: `${this.messagePrefix}-${this.sentTexts.length}` };
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions) {
+    this.sentMedia.push(options);
+    return { threemaMessageId: `${this.messagePrefix}-media-${this.sentMedia.length}` };
   }
 }
 

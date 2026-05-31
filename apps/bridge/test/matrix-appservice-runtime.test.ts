@@ -25,6 +25,7 @@ import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type {
   LoadedThreemaIdentity,
+  SendMediaMessageOptions,
   SendTextMessageOptions,
   StartPairingOptions,
   ThreemaBridgeClient
@@ -81,6 +82,7 @@ class RecordingIntentProvider implements MatrixAppServiceIntentProvider {
 class FakeTextClient implements ThreemaBridgeClient {
   public readonly pairingCalls: StartPairingOptions[] = [];
   public readonly sentTexts: SendTextMessageOptions[] = [];
+  public readonly sentMedia: SendMediaMessageOptions[] = [];
 
   public async hasIdentity(): Promise<boolean> {
     return true;
@@ -116,6 +118,11 @@ class FakeTextClient implements ThreemaBridgeClient {
   public async sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
     return { threemaMessageId: `threema-${this.sentTexts.length}` };
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions) {
+    this.sentMedia.push(options);
+    return { threemaMessageId: `threema-media-${this.sentMedia.length}` };
   }
 }
 
@@ -163,7 +170,12 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands,
-    outgoingText: new AppServiceTextMessageRouter({ clients, events, portals })
+    outgoingText: new AppServiceTextMessageRouter({
+      clients,
+      events,
+      portals,
+      downloadMatrixContent: async () => ({ data: Buffer.from("img"), contentType: "image/jpeg" })
+    })
   });
   const incoming = new ThreemaIncomingTextRouter({
     events,
@@ -204,6 +216,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   });
 
   assert.deepEqual(client.sentTexts, [{ conversationId: "contact:ECHOECHO", text: "hello threema" }]);
+  assert.deepEqual(client.sentMedia, []);
 
   const botIntent = intents.getIntent("@bridgebot:localhost");
   assert.deepEqual(botIntent.uploads, [
@@ -470,6 +483,117 @@ test("rejects unauthorized users and reports outgoing delivery failures", async 
     "You are not authorized to use this Threema bridge.",
     "Threema delivery failed: No Threema portal is mapped to Matrix room: !missing:localhost"
   ]);
+});
+
+test("routes Matrix m.image events to Threema media sending", async () => {
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  clients.setClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "contact:ECHOECHO",
+    conversationType: "direct"
+  });
+
+  const runtime = new MatrixAppServiceRuntime({
+    botUserId: "@bridgebot:localhost",
+    isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
+    managementCommands: new ManagementCommandHandler({
+      clientForUser: async () => client,
+      commandPrefix: "!threema",
+      messenger: {
+        async sendNotice() {},
+        async sendImage() {}
+      }
+    }),
+    outgoingText: new AppServiceTextMessageRouter({
+      clients,
+      events,
+      portals,
+      downloadMatrixContent: async () => ({ data: Buffer.from("img"), contentType: "image/jpeg" })
+    })
+  });
+
+  assert.deepEqual(
+    await runtime.handleMatrixEvent({
+      eventId: "$image",
+      roomId: "!alice-threema:localhost",
+      sender: "@alice:localhost",
+      type: "m.room.message",
+      content: {
+        msgtype: "m.image",
+        body: "photo.jpg",
+        url: "mxc://localhost/photo",
+        info: { mimetype: "image/jpeg" }
+      }
+    }),
+    { kind: "matrix-to-threema" }
+  );
+  assert.deepEqual(client.sentMedia, [
+    {
+      conversationId: "contact:ECHOECHO",
+      media: {
+        type: "image",
+        mimeType: "image/jpeg",
+        fileName: "photo.jpg",
+        bytes: Buffer.from("img")
+      }
+    }
+  ]);
+});
+
+test("consumes management command failures instead of forwarding them to Threema", async () => {
+  const forbiddenMessenger = {
+    async sendNotice(): Promise<void> {
+      throw Object.assign(new Error("You are not invited to this room."), {
+        errcode: "M_FORBIDDEN",
+        statusCode: 403
+      });
+    },
+    async sendImage(): Promise<void> {
+      throw new Error("not used");
+    }
+  };
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  clients.setClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!portal:localhost",
+    threemaConversationId: "contact:ECHOECHO",
+    conversationType: "direct"
+  });
+
+  const runtime = new MatrixAppServiceRuntime({
+    botUserId: "@bridgebot:localhost",
+    failureMessenger: forbiddenMessenger,
+    isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
+    managementCommands: new ManagementCommandHandler({
+      clientForUser: async () => client,
+      commandPrefix: "!threema",
+      messenger: forbiddenMessenger
+    }),
+    outgoingText: new AppServiceTextMessageRouter({ clients, events, portals })
+  });
+
+  assert.deepEqual(
+    await runtime.handleMatrixEvent({
+      eventId: "$help-in-portal",
+      roomId: "!portal:localhost",
+      sender: "@alice:localhost",
+      type: "m.room.message",
+      content: { msgtype: "m.text", body: "!threema help" }
+    }),
+    { kind: "management-command" }
+  );
+  assert.deepEqual(client.sentTexts, []);
 });
 
 test("creates a Matrix AppService registration template for bridge bot and ghost users", () => {

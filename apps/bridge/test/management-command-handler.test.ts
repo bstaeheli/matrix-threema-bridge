@@ -8,6 +8,7 @@ import {
 import type {
   LoadedThreemaIdentity,
   PairingState,
+  SendMediaMessageOptions,
   StartPairingOptions,
   ThreemaBridgeClient
 } from "../src/threema/ThreemaBridgeClient.js";
@@ -27,6 +28,7 @@ class RecordingMessenger implements ManagementMessenger {
 
 class FakeThreemaBridgeClient implements ThreemaBridgeClient {
   public startPairingCalls: StartPairingOptions[] = [];
+  public mediaCalls: SendMediaMessageOptions[] = [];
 
   public async hasIdentity(): Promise<boolean> {
     return false;
@@ -61,6 +63,11 @@ class FakeThreemaBridgeClient implements ThreemaBridgeClient {
   }
 
   public async sendTextMessage() {
+    throw new Error("not used");
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions) {
+    this.mediaCalls.push(options);
     throw new Error("not used");
   }
 }
@@ -201,6 +208,35 @@ test("reports missing status and absent cancellable pairing attempts", async () 
   assert.equal(messenger.notices[1]?.body, "No active cancellable Threema pairing attempt is running.");
 });
 
+test("repairs portal rooms and reports the repaired count", async () => {
+  const messenger = new RecordingMessenger();
+  let repairedForUser: string | undefined;
+  const handler = new ManagementCommandHandler({
+    clientForUser: async () => new FakeThreemaBridgeClient(),
+    commandPrefix: "!threema",
+    messenger,
+    repairRoomsForUser: async (matrixUserId) => {
+      repairedForUser = matrixUserId;
+      return { repairedCount: 2 };
+    }
+  });
+
+  assert.equal(
+    await handler.handle({
+      body: "!threema repair-rooms",
+      roomId: "!portal:localhost",
+      sender: "@alice:localhost"
+    }),
+    true
+  );
+
+  assert.equal(repairedForUser, "@alice:localhost");
+  assert.equal(
+    messenger.notices[0]?.body,
+    "✅ Repaired 2 portal room(s) and ensured the bridge bot is present."
+  );
+});
+
 test("reports pairing errors to the management room", async () => {
   const messenger = new RecordingMessenger();
   const errorState: PairingState = {
@@ -220,6 +256,9 @@ test("reports pairing errors to the management room", async () => {
       throw new Error("Rendezvous failed");
     },
     async sendTextMessage() {
+      throw new Error("not used");
+    },
+    async sendMediaMessage() {
       throw new Error("not used");
     }
   };

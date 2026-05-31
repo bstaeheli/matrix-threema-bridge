@@ -10,6 +10,7 @@ import {
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import type {
+  SendMediaMessageOptions,
   LoadedThreemaIdentity,
   SendTextMessageOptions,
   ThreemaBridgeClient
@@ -17,6 +18,7 @@ import type {
 
 class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
+  public readonly sentMedia: SendMediaMessageOptions[] = [];
 
   public async hasIdentity(): Promise<boolean> {
     return true;
@@ -33,6 +35,11 @@ class FakeTextClient implements ThreemaBridgeClient {
   public async sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
     return { threemaMessageId: `threema-${this.sentTexts.length}` };
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions) {
+    this.sentMedia.push(options);
+    return { threemaMessageId: `threema-media-${this.sentMedia.length}` };
   }
 }
 
@@ -149,8 +156,12 @@ test("rejects Matrix text events for unknown rooms", async () => {
   );
 });
 
-test("rejects non-text Matrix messages for the text MVP", async () => {
+test("routes Matrix image messages to Threema media sending", async () => {
   const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
   await portals.createPortal({
     ownerMatrixUserId: "@alice:localhost",
     loginId: "alice-login",
@@ -159,18 +170,298 @@ test("rejects non-text Matrix messages for the text MVP", async () => {
     conversationType: "direct"
   });
   const router = new AppServiceTextMessageRouter({
-    clients: new FakeClientRegistry(),
+    clients,
+    events,
+    portals,
+    downloadMatrixContent: async () => ({
+      data: Buffer.from("img"),
+      contentType: "image/jpeg"
+    })
+  });
+
+  const result = await router.routeMatrixEvent({
+    eventId: "$matrix-event-4",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: {
+      msgtype: "m.image",
+      body: "photo.jpg",
+      url: "mxc://localhost/photo",
+      info: { mimetype: "image/jpeg" }
+    }
+  });
+
+  assert.equal(result.sentMessage.threemaMessageId, "threema-media-1");
+  assert.deepEqual(client.sentMedia, [
+    {
+      conversationId: "ECHOECHO",
+      media: {
+        type: "image",
+        mimeType: "image/jpeg",
+        fileName: "photo.jpg",
+        bytes: Buffer.from("img")
+      }
+    }
+  ]);
+  assert.deepEqual(
+    (await events.listEvents()).map((event) => ({
+      direction: event.direction,
+      matrixEventId: event.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    })),
+    [
+      {
+        direction: "matrix-to-threema",
+        matrixEventId: "$matrix-event-4",
+        threemaMessageId: "threema-media-1"
+      }
+    ]
+  );
+});
+
+test("rejects unsupported Matrix message types", async () => {
+  const portals = new InMemoryPortalStore();
+  const clients = new FakeClientRegistry();
+  clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
     events: new InMemoryBridgeEventStore(),
     portals
   });
 
   await assert.rejects(
     router.routeMatrixEvent({
-      eventId: "$matrix-event-4",
+      eventId: "$matrix-event-5",
       roomId: "!alice-threema:localhost",
       sender: "@alice:localhost",
-      content: { msgtype: "m.image", body: "not in MVP" }
+      content: { msgtype: "m.location", body: "not supported" }
     }),
     UnsupportedMatrixMessageError
+  );
+});
+
+test("routes Matrix m.file messages to Threema file sending", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events,
+    portals,
+    downloadMatrixContent: async () => ({
+      data: Buffer.from("pdfcontent"),
+      contentType: "application/pdf"
+    })
+  });
+
+  const result = await router.routeMatrixEvent({
+    eventId: "$file-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: {
+      msgtype: "m.file",
+      body: "document.pdf",
+      url: "mxc://localhost/doc",
+      info: { mimetype: "application/pdf", size: 12345 }
+    }
+  });
+
+  assert.equal(result.sentMessage.threemaMessageId, "threema-media-1");
+  assert.deepEqual(client.sentMedia[0]?.media.type, "file");
+  assert.deepEqual(client.sentMedia[0]?.media.mimeType, "application/pdf");
+  assert.deepEqual(client.sentMedia[0]?.media.fileName, "document.pdf");
+});
+
+test("routes Matrix m.video messages to Threema file sending", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events,
+    portals,
+    downloadMatrixContent: async () => ({
+      data: Buffer.from("videodata"),
+      contentType: "video/mp4"
+    })
+  });
+
+  const result = await router.routeMatrixEvent({
+    eventId: "$video-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: {
+      msgtype: "m.video",
+      body: "clip.mp4",
+      url: "mxc://localhost/vid",
+      info: { mimetype: "video/mp4" }
+    }
+  });
+
+  assert.equal(result.sentMessage.threemaMessageId, "threema-media-1");
+  assert.deepEqual(client.sentMedia[0]?.media.type, "file");
+  assert.deepEqual(client.sentMedia[0]?.media.mimeType, "video/mp4");
+});
+
+test("routes Matrix m.audio messages to Threema file sending", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events,
+    portals,
+    downloadMatrixContent: async () => ({
+      data: Buffer.from("audiodata"),
+      contentType: "audio/ogg"
+    })
+  });
+
+  const result = await router.routeMatrixEvent({
+    eventId: "$audio-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: {
+      msgtype: "m.audio",
+      body: "voice.ogg",
+      url: "mxc://localhost/aud",
+      info: { mimetype: "audio/ogg" }
+    }
+  });
+
+  assert.equal(result.sentMessage.threemaMessageId, "threema-media-1");
+  assert.deepEqual(client.sentMedia[0]?.media.type, "file");
+  assert.deepEqual(client.sentMedia[0]?.media.mimeType, "audio/ogg");
+});
+
+test("includes caption when filename differs from body in image messages", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events,
+    portals,
+    downloadMatrixContent: async () => ({
+      data: Buffer.from("img"),
+      contentType: "image/png"
+    })
+  });
+
+  await router.routeMatrixEvent({
+    eventId: "$captioned",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: {
+      msgtype: "m.image",
+      body: "Look at this sunset!",
+      filename: "sunset.png",
+      url: "mxc://localhost/sunset",
+      info: { mimetype: "image/png" }
+    }
+  });
+
+  assert.equal(client.sentMedia[0]?.media.caption, "Look at this sunset!");
+  assert.equal(client.sentMedia[0]?.media.fileName, "sunset.png");
+});
+
+test("rejects media messages without an mxc URL", async () => {
+  const portals = new InMemoryPortalStore();
+  const clients = new FakeClientRegistry();
+  clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events: new InMemoryBridgeEventStore(),
+    portals,
+    downloadMatrixContent: async () => ({ data: Buffer.from("x"), contentType: "image/jpeg" })
+  });
+
+  await assert.rejects(
+    router.routeMatrixEvent({
+      eventId: "$no-url",
+      roomId: "!alice-threema:localhost",
+      sender: "@alice:localhost",
+      content: { msgtype: "m.image", body: "no-url.jpg" }
+    }),
+    (err: Error) => err.name === "MatrixMediaUrlMissingError"
+  );
+});
+
+test("rejects media messages when downloader is not configured", async () => {
+  const portals = new InMemoryPortalStore();
+  const clients = new FakeClientRegistry();
+  clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events: new InMemoryBridgeEventStore(),
+    portals
+    // no downloadMatrixContent
+  });
+
+  await assert.rejects(
+    router.routeMatrixEvent({
+      eventId: "$no-download",
+      roomId: "!alice-threema:localhost",
+      sender: "@alice:localhost",
+      content: { msgtype: "m.image", body: "img.jpg", url: "mxc://localhost/img" }
+    }),
+    (err: Error) => err.name === "MatrixMediaDownloadUnavailableError"
   );
 });

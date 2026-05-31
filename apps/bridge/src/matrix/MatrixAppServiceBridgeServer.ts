@@ -111,9 +111,16 @@ function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefi
     type: event.type,
     content: {
       msgtype: typeof event.content["msgtype"] === "string" ? event.content["msgtype"] : undefined,
-      body: typeof event.content["body"] === "string" ? event.content["body"] : undefined
+      body: typeof event.content["body"] === "string" ? event.content["body"] : undefined,
+      url: typeof event.content["url"] === "string" ? event.content["url"] : undefined,
+      filename: typeof event.content["filename"] === "string" ? event.content["filename"] : undefined,
+      info: isMatrixMediaInfo(event.content["info"]) ? event.content["info"] : undefined
     }
   };
+}
+
+function isMatrixMediaInfo(value: unknown): value is NonNullable<MatrixAppServiceMessageEvent["content"]["info"]> {
+  return typeof value === "object" && value !== null;
 }
 
 export type MatrixAppServiceBridgeRequest = MatrixBridgeRequest<WeakEvent>;

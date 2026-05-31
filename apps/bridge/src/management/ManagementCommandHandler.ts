@@ -100,6 +100,10 @@ export class ManagementCommandHandler {
     return true;
   }
 
+  public matches(body: string): boolean {
+    return this.#parseCommand(body) !== undefined;
+  }
+
   async #sendHelp(roomId: string): Promise<void> {
     await this.#messenger.sendNotice(
       roomId,
@@ -152,13 +156,12 @@ export class ManagementCommandHandler {
   }
 
   async #repairRooms(event: ManagementCommandEvent): Promise<void> {
-    await this.#messenger.sendNotice(event.roomId, "Inviting bridge bot to all portal rooms…");
     try {
       const { repairedCount } = await this.#repairRoomsForUser(event.sender);
       await this.#messenger.sendNotice(
         event.roomId,
         repairedCount > 0
-          ? `✅ Bridge bot joined ${repairedCount} portal room(s).`
+          ? `✅ Repaired ${repairedCount} portal room(s) and ensured the bridge bot is present.`
           : "No portal rooms found to repair."
       );
     } catch (error) {

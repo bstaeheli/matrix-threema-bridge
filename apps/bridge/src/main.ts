@@ -28,6 +28,7 @@ import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
 import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
+import { createGhostMatrixUserId } from "./storage/remote-users.js";
 import type { SqlExecutor } from "./storage/sql.js";
 import { HeadlessThreemaBackendHost } from "./threema/HeadlessThreemaBackendHost.js";
 import { ThreemaDesktopAdapter } from "./threema/ThreemaDesktopAdapter.js";
@@ -221,7 +222,7 @@ async function main(): Promise<void> {
               });
             }
           } else {
-            logger.debug({ loginId: login.loginId, messageId: message.messageId }, "Ignoring unsupported incoming Threema message type");
+            logger.warn({ loginId: login.loginId, messageId: message.messageId, tag: message.conversationTag, from: message.senderIdentity, hasBody: message.body !== undefined, hasMedia: message.media !== undefined }, "Incoming Threema message dropped (no media, no body)");
           }
         },
         onConnectionError: (error) => {
@@ -344,13 +345,55 @@ async function main(): Promise<void> {
           for (const portal of portals) {
             try {
               if (bridgeInstance === undefined) continue;
-              const intent = bridgeInstance.getIntent();
-              await intent.join(portal.matrixRoomId);
+              const inviterGhostUserId = ghostUserIdForPortalRepair(
+                portal.threemaConversationId,
+                config.homeserver.domain
+              );
+              if (inviterGhostUserId === undefined) {
+                logger.warn(
+                  { roomId: portal.matrixRoomId, threemaConversationId: portal.threemaConversationId },
+                  "repair-rooms: could not determine inviter ghost user for portal"
+                );
+                continue;
+              }
+
+              const botIntent = bridgeInstance.getIntent();
+              const ghostIntent = bridgeInstance.getIntent(inviterGhostUserId);
+              await botIntent.ensureRegistered();
+              await ghostIntent.ensureRegistered();
+
+              let inviteError: unknown;
+              try {
+                await ghostIntent.invite(portal.matrixRoomId, botUserId);
+              } catch (error) {
+                inviteError = error;
+              }
+
+              try {
+                await botIntent.join(portal.matrixRoomId);
+              } catch (error) {
+                throw inviteError ?? error;
+              }
               repairedCount++;
             } catch (err) {
               logger.warn({ err, roomId: portal.matrixRoomId }, "repair-rooms: failed to join room");
             }
           }
+        }
+
+        function ghostUserIdForPortalRepair(threemaConversationId: string, homeserverDomain: string): string | undefined {
+          if (threemaConversationId.startsWith("contact-")) {
+            return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
+          }
+
+          if (threemaConversationId.startsWith("group-")) {
+            const creatorIdentity = threemaConversationId.slice("group-".length).split("-", 1)[0];
+            return creatorIdentity === undefined || creatorIdentity === ""
+              ? undefined
+              : createGhostMatrixUserId(creatorIdentity, homeserverDomain);
+          }
+
+          return undefined;
         }
         return { repairedCount };
       }
@@ -360,7 +403,15 @@ async function main(): Promise<void> {
     const outgoingText = new AppServiceTextMessageRouter({
       portals: portalStore,
       clients: sessionManager,
-      events: eventStore
+      events: eventStore,
+      downloadMatrixContent: async (mxcUrl) => {
+        if (bridgeInstance === undefined) {
+          throw new Error("Matrix bridge is not running yet");
+        }
+        const intent = bridgeInstance.getIntent();
+        await intent.ensureRegistered();
+        return await intent.botSdkIntent.underlyingClient.downloadContent(mxcUrl);
+      }
     });
 
     // --- AppService Runtime ---

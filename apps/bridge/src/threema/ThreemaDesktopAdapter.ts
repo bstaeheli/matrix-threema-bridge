@@ -6,6 +6,7 @@ import {
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
   NoThreemaIdentityError,
+  type SendMediaMessageOptions,
   type SendTextMessageOptions,
   type SentThreemaMessage,
   type StartPairingOptions,
@@ -76,6 +77,19 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
 
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
     const result = await sendFn(recipientIdentity, options.text);
+    return { threemaMessageId: result.messageId };
+  }
+
+  public async sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage> {
+    const sendFn = this.#loadedIdentity?.sendMediaMessage;
+    if (sendFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot send media: Threema identity not loaded or sendMediaMessage not available"
+      );
+    }
+
+    const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
+    const result = await sendFn(recipientIdentity, options.media);
     return { threemaMessageId: result.messageId };
   }
 
