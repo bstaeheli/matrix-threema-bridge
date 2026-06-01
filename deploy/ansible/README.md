@@ -56,12 +56,15 @@ matrix_threema_bridge_hs_token: "<hs_token>"
 matrix_threema_bridge_key_storage_password: "<key storage password>"
 matrix_threema_bridge_database_password: "<database password>"
 
-# Let the playbook-managed Postgres create the database
+# Let the playbook-managed Postgres create the database.
+# NOTE: evaluated by MDAD's Postgres role during `just install-all`, when this
+# role's defaults are not loaded — use literal name/username strings (they match
+# the role defaults, both "matrix_threema_bridge"), not the role variables.
 postgres_managed_databases: |
   {{
     ([{
-      'name': matrix_threema_bridge_database_name,
-      'username': matrix_threema_bridge_database_username,
+      'name': 'matrix_threema_bridge',
+      'username': 'matrix_threema_bridge',
       'password': matrix_threema_bridge_database_password,
     }])
     +
