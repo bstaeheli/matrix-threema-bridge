@@ -56,8 +56,16 @@ Threema Desktop is already structured in a way that suggests a headless integrat
   - `Backend.createFromKeyStorage`
   - `Backend.createFromDeviceJoin`
 
-These findings support building a headless bridge target that reuses backend APIs rather than driving
-Electron.
+These findings supported building a headless bridge target that reuses backend APIs rather than
+driving Electron.
+
+**Implemented approach:** rather than using the Desktop CLI, the bridge bundles the upstream backend
+worker (`backend-worker.ts` / `Backend.createFromKeyStorage` / `Backend.createFromDeviceJoin`) with
+esbuild into a bridge-owned headless runtime (`apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts`
+and `HeadlessThreemaBackendHost.ts`), supplying the `~/...` alias and `import.meta.env` build wiring
+and headless replacements for Electron-only frontend services. Media blobs are fetched from the
+Threema blob mirror and decrypted (NaCl) inside this host. All direct Desktop internals stay behind
+`ThreemaDesktopAdapter`.
 
 ## High-Level Component Diagram
 
@@ -146,9 +154,9 @@ This bridge should use equivalent concepts even if names differ:
 | Bridge database | Metadata DB for users, logins, rooms, ghosts, events, state |
 | Network store | Threema Desktop profile/key-storage state |
 
-Unlike some mautrix deployments where group portals may be shared between users, the MVP should keep
-Threema portals private per Matrix owner user. This is safer for the first multi-user implementation
-and avoids accidental leakage between users who happen to share the same Threema contact or group.
+Unlike some mautrix deployments where group portals may be shared between users, this bridge keeps
+Threema portals private per Matrix owner user. This avoids accidental leakage between users who happen
+to share the same Threema contact or group.
 
 ## Session Manager
 
@@ -210,28 +218,25 @@ Rules:
 - Prefer small export additions to upstream files over copied internal code.
 - Keep all internal API usage behind a stable bridge-owned interface.
 
-Suggested public interface:
+Implemented public interface (`apps/bridge/src/threema/ThreemaBridgeClient.ts`):
 
 ```ts
 export interface ThreemaBridgeClient {
     hasIdentity(): Promise<boolean>;
-    startPairing(options: StartPairingOptions): Promise<PairingSession>;
-    loadExistingIdentity(options: LoadIdentityOptions): Promise<void>;
-    start(): Promise<void>;
-    stop(): Promise<void>;
-    getOwnIdentity(): Promise<ThreemaOwnIdentity>;
-    listConversations(): Promise<ThreemaConversation[]>;
-    listContacts(): Promise<ThreemaContact[]>;
-    sendTextMessage(
-        conversationId: ThreemaConversationId,
-        text: string,
-        options?: SendMessageOptions,
-    ): Promise<ThreemaMessageId>;
-    on(event: 'message', handler: (event: ThreemaIncomingMessageEvent) => void): void;
-    on(event: 'conversation-updated', handler: (event: ThreemaConversationUpdatedEvent) => void): void;
-    on(event: 'connection-state', handler: (event: ThreemaConnectionStateEvent) => void): void;
+    loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
+    startPairing(options: StartPairingOptions): Promise<PairingResult>;
+    sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
+    sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
+    backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
 }
 ```
+
+`sendTextMessage`/`sendMediaMessage` take a `conversationId` (the Threema conversation tag) and work
+for both 1:1 (`contact-…`) and group (`group-…`) conversations. Incoming messages are delivered
+through an `onIncomingMessage(event: IncomingThreemaMessageEvent)` callback configured on the adapter
+(`ThreemaDesktopAdapter`), not an event emitter; the event carries sender, optional body, optional
+media (with caption), optional group name, conversation tag, and message id. Connection failures are
+reported via an `onConnectionError` callback that drives reconnect.
 
 ## Matrix Layer
 
@@ -268,16 +273,10 @@ session. The bridge must never route Alice's Matrix event through Bob's Threema 
 
 ### Matrix-side ghosting
 
-For the MVP, incoming Threema contacts are represented as Matrix ghost users owned by the Application
-Service.
-
-```text
-Threema contact ECHOECHO for Alice -> @threema_<alice_hash>_ECHOECHO:example.org
-Threema contact ECHOECHO for Bob   -> @threema_<bob_hash>_ECHOECHO:example.org
-```
-
-The real Matrix user remains present as themselves in the bridged room. Outgoing Matrix messages are
-read from the room event stream and forwarded to the correct Threema session.
+Incoming Threema contacts are represented as Matrix ghost users owned by the Application Service
+(`@threema_<identity>:example.org`; see [Ghost Users](#ghost-users)). The real Matrix user remains
+present as themselves in the bridged room. Outgoing Matrix messages are read from the room event
+stream and forwarded to the correct Threema session.
 
 ### Matrix-side double puppeting
 
@@ -285,50 +284,55 @@ Matrix-side double puppeting means using a real Matrix user's access token so th
 Matrix actions as that user. This is common in some mautrix bridges, especially for better UX and
 encrypted-room support.
 
-Double puppeting is not required for the MVP and should not be implemented first.
+Double puppeting is **not implemented**. It is an optional future feature (see `PROJECTPLAN.md`).
 
-Reasons:
+Why the bridge works without it:
 
-- The Application Service can already receive events from rooms it participates in.
-- The Matrix user can send messages as themselves in the bridged room.
+- The Application Service receives events from rooms it participates in.
+- The Matrix user sends messages as themselves in the bridged room.
 - Threema-side ownership is handled by the per-user Threema session.
 - Double puppeting introduces extra token handling and security risk.
-- Matrix E2EE support is out of scope for the MVP.
 
-The architecture should keep double puppeting possible later, but the MVP should use Application
-Service ghost users plus real Matrix users in rooms.
+The architecture keeps double puppeting possible later, alongside Matrix E2EE support, but the bridge
+today uses Application Service ghost users plus real Matrix users in rooms.
 
 ## Ghost Users
 
 Ghost users represent Threema contacts in Matrix.
 
-For multi-user support, ghost user IDs must avoid collisions. Two Matrix users may both have a
-Threema contact with the same Threema ID but different display expectations or room mappings.
-
-Recommended ID strategy:
+Implemented ID strategy (`createGhostMatrixUserId` in
+`apps/bridge/src/storage/remote-users.ts`):
 
 ```text
-@threema_<owner_hash>_<threema_identity>:example.org
+@threema_<sanitized_threema_identity>:example.org
 ```
 
-Example:
+Example (Threema identity `ECHOECHO`):
 
 ```text
-@threema_a1b2c3d4_ECHOECHO:example.org
+@threema_echoecho:example.org
 ```
 
-Where `owner_hash` is a stable, non-secret hash derived from the owning Matrix user ID.
+The Threema identity is lower-cased and sanitized to a valid Matrix localpart. Note that the ghost ID
+does **not** encode the owning Matrix user, so two Matrix owners who both have the same Threema
+contact currently share one ghost user (their separate portals still keep conversations isolated).
+This is an accepted trade-off today; per-owner ghost namespacing is a possible future hardening if
+cross-owner display-name or avatar divergence becomes a problem.
 
 ## Room Mapping
 
-For the MVP, each Matrix user gets a separate Matrix room for each bridged Threema 1:1 conversation.
+Each Matrix owner gets a separate Matrix portal room per bridged Threema conversation, for both 1:1
+and group conversations. The portal's `conversation_type` is `direct` or `group`, and the Threema
+conversation tag distinguishes them (`contact-<identity>` vs `group-<creator>-<hexid>`).
 
 ```text
-(@alice:example.org, Threema conversation ECHOECHO) -> !room1:example.org
-(@bob:example.org, Threema conversation ECHOECHO)   -> !room2:example.org
+(@alice:example.org, contact-ECHOECHO)            -> !room1:example.org  (direct)
+(@bob:example.org,   contact-ECHOECHO)            -> !room2:example.org  (direct)
+(@alice:example.org, group-ECHOECHO-fd59…)        -> !room3:example.org  (group)
 ```
 
-Room mappings must include the Matrix owner user ID.
+Room mappings always include the Matrix owner user ID. Group rooms currently contain the owner, the
+bridge bot, and the ghost(s) of the message sender(s); full group membership sync is on the roadmap.
 
 ## Storage Model
 
@@ -393,15 +397,18 @@ are linked, which rooms exist, and how events map between networks.
 
 Pairing must be initiated by an authorized Matrix user.
 
-MVP command model:
+Command model (implemented):
 
 ```text
+!threema help
 !threema status
 !threema pair
 !threema stop-pairing
-!threema reconnect
-!threema logout
+!threema unpair
+!threema repair-rooms
 ```
+
+In a management room the `!threema` prefix is optional; the bare command word is accepted.
 
 Pairing flow:
 
@@ -419,39 +426,38 @@ Pairing flow:
 ## Message Flow: Threema to Matrix
 
 ```text
-1. Threema user sends text message.
-2. Existing Threema Desktop backend receives and decrypts message.
-3. ThreemaBridgeClient emits normalized message event.
-4. Session manager identifies owning Matrix user.
-5. Mapping store finds or creates Matrix room.
-6. Matrix ghost user sends message into the room.
-7. Event mapping is stored.
+1. Threema user sends a text or media message (1:1 or group).
+2. The headless Threema Desktop backend receives and decrypts it and fires a new-message notification.
+3. The runtime loader normalizes it into an IncomingThreemaMessageEvent. For media, it downloads the
+   blob from the Threema blob mirror and decrypts it (NaCl secretbox) inside the headless host.
+   Outbound (self-sent) notifications are filtered out to prevent echo loops.
+4. main.ts routes by conversation type: routeIncomingText / routeIncomingMedia (1:1) or
+   routeIncomingGroupText / routeIncomingGroupMedia (group).
+5. The router ensures the contact ghost user and the owner's portal room (creating them if needed).
+6. The ghost user sends m.text or m.image/m.video/m.audio/m.file (caption as body) into the room.
+7. The Threema↔Matrix event mapping is stored.
 ```
 
 ## Message Flow: Matrix to Threema
 
 ```text
-1. Matrix user sends m.room.message in bridged room.
-2. Matrix layer ignores messages from bridge bot or ghost users.
-3. Matrix layer resolves room mapping including owner Matrix user ID.
-4. Session manager routes message to the owner's ThreemaBridgeClient.
-5. ThreemaBridgeClient sends text message through existing Threema Desktop backend.
-6. Event mapping is stored.
-7. Errors are reported to the Matrix room or management room.
+1. Matrix user sends m.room.message (text or media) in a bridged room.
+2. The Matrix layer ignores events from the bridge bot and ghost users.
+3. AppServiceTextMessageRouter resolves the portal (incl. owner) and checks event ownership.
+4. The owner's ThreemaBridgeClient sends the message to the portal's Threema conversation tag
+   (1:1 or group). Media is downloaded from the Matrix content repo and sent as a Threema file/image.
+5. The event mapping is stored.
+6. Delivery failures are reported as a notice in the room/management room.
 ```
 
 ## Validation and Testing Strategy
 
-The project must be developed through short feasibility gates. Each gate should prove or disprove one
-architectural assumption before significant follow-up work starts.
-
-### Test layers
+The bridge is covered by 105 automated tests across these layers:
 
 ```text
 Unit tests
 - Config parsing
-- Matrix ID generation
-- owner_hash generation
+- Matrix ID / ghost ID generation
 - mapping lookups
 - loop prevention
 - command parsing
@@ -462,84 +468,41 @@ Contract tests
 - Session manager with multiple fake user sessions
 
 Integration tests
-- Local Matrix homeserver plus Application Service registration
-- AppService command handling
-- room creation
-- ghost user sending
+- AppService event handling, room creation, ghost user sending
 - Matrix-to-fake-Threema routing
 
-Manual or semi-automated Threema tests
-- real secondary-device pairing
-- loading paired profile after restart
-- receiving one test Threema message
-- sending one test Threema message
+Manual / live Threema tests
+- real secondary-device pairing, restart reload, receiving and sending real messages
 ```
 
-### Mandatory gates
-
-The agent must stop and reassess the architecture if any of these gates fails.
-
-| Gate | Question | Required proof |
-|---|---|---|
-| G1 | Can `apps/bridge` run without Electron? | `pnpm run dev:bridge` starts and exits cleanly |
-| G2 | Can existing Threema profile state be inspected headlessly? | `hasIdentity(profileDir)` works in Node |
-| G3 | Can an existing Threema identity be loaded headlessly? | `loadExistingIdentity()` works without Electron |
-| G4 | Can secondary-device pairing be driven headlessly? | A real Threema mobile app can pair with the bridge |
-| G5 | Can one user session survive restart? | Paired profile reloads and reconnects |
-| G6 | Can two users be isolated? | Alice and Bob can pair separate identities with separate profile dirs |
-| G7 | Can Matrix AppService routing work without Threema? | Matrix events route to a fake Threema client |
-| G8 | Can Threema-to-Matrix text work? | One real incoming Threema text appears in Matrix |
-| G9 | Can Matrix-to-Threema text work? | One Matrix text reaches a real Threema contact |
-
-### Fail-fast rule
-
-No broad feature work should start before gates G1 through G4 pass. In particular, do not implement
-media, groups, receipts, backfill, Matrix E2EE, or double puppeting until the multi-user text MVP is
-proven end to end.
+> Historical note: the project was bootstrapped through Go/No-Go gates G1–G9 (headless start,
+> headless profile inspection, headless identity load, real pairing, restart persistence, multi-user
+> isolation, AppService routing, real Threema↔Matrix text). All passed; the gate process is retired
+> and the earlier "no media/groups before text MVP" rule no longer applies.
 
 ## Configuration
 
-Example:
+The bridge is configured by a YAML file (path via `BRIDGE_CONFIG`), validated by
+`apps/bridge/src/config.ts`. The top-level sections are `homeserver`, `appservice`, `bridge`,
+`database`, and `threema`, plus `profiles_dir` and `logging`. See the fully documented examples:
+
+- `dev/config/bridge.dev.yaml.example` — development
+- `docker/config.production.yaml.example` — production
+
+Shape (abridged):
 
 ```yaml
+homeserver: { domain, address }
+appservice: { address, hostname, port, registration, as_token, hs_token, sender_localpart, id }
+database:   { type: postgres|sqlite, uri }
 bridge:
-  domain: example.org
-  bindAddress: 127.0.0.1
-  port: 9009
-  publicUrl: http://127.0.0.1:9009
-  dataDir: ./data
-  logLevel: info
-
-database:
-  # Supported: postgres, sqlite
-  type: postgres
-  # PostgreSQL example:
-  uri: postgres://matrix_threema:CHANGE_ME@postgres/matrix_threema?sslmode=disable
-  # SQLite development example:
-  # uri: file:./data/bridge.sqlite
-  maxOpenConnections: 5
-  maxIdleConnections: 1
-
-matrix:
-  homeserverUrl: https://matrix.example.org
-  serverName: example.org
-  appserviceToken: CHANGE_ME
-  homeserverToken: CHANGE_ME
-  botUserId: "@threemabridge:example.org"
-  userPrefix: "threema_"
-  registrationPath: ./registration.yaml
-
-threema:
-  # Stores opaque Threema Desktop profile/key-storage state per login.
-  # This is separate from the bridge metadata database.
-  profileRootDir: ./data/threema-profiles
-  restoreOldMessagesOnPairing: false
-
-admin:
-  allowUsers:
-    - "@alice:example.org"
-    - "@bob:example.org"
-  allowRegistration: false
+  username_template: "threema_{{.Identity}}"
+  displayname_template: "{{.Name}} (Threema)"
+  command_prefix: "!threema"
+  allowed_users: ["@*:example.org"]
+threema:    { environment: live|sandbox }
+profiles_dir: /data/profiles   # per-login Threema profile/key-storage (separate from the metadata DB)
+logging:    { level, format }
 ```
 
 ## Security Rules

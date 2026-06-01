@@ -30,8 +30,8 @@ Read these documents before implementation work:
 - Route outgoing Matrix messages only through the owning Matrix user's Threema session.
 - Never route one user's Matrix events through another user's Threema identity or profile.
 - Use Matrix Application Service ghost users for Threema contacts.
-- Do not implement Matrix-side double puppeting for the MVP.
-- Keep double puppeting possible later, but do not let it block the text-message MVP.
+- Matrix-side double puppeting is not implemented. It remains an optional future feature
+  (see `PROJECTPLAN.md`); keep it possible, but the bridge must keep working without it.
 
 ## Storage and Database Rules
 
@@ -49,48 +49,28 @@ Read these documents before implementation work:
   - `remote_users` for Threema contact ghost mappings.
   - `events` for Matrix/Threema message mappings.
 
-## MVP Scope
+## Current Capabilities
 
-The MVP is limited to:
+The MVP is complete and the project is past it. The "do not implement before the text MVP"
+constraints are lifted. Implemented and verified end-to-end:
 
-- Multi-user account provisioning.
-- Per-user Threema secondary-device pairing.
-- Restart-safe per-user Threema sessions.
-- Matrix management commands.
-- 1:1 text messages from Threema to Matrix.
-- 1:1 text messages from Matrix to Threema.
-- Persistent user, login, portal, ghost, and event mappings.
+- Multi-user account provisioning and per-user Threema secondary-device pairing.
+- Restart-safe per-user Threema sessions (auto-restore, reconnect, graceful shutdown).
+- Matrix management commands: `pair`, `help`, `status`, `stop-pairing`, `unpair`, `repair-rooms`.
+- 1:1 **and** group chats, both directions.
+- **Media** messages both directions: images, video, audio, files (with captions).
+- Backfill of messages missed while the bridge was offline.
+- Configurable ghost display-name template.
+- Persistent user, login, portal, ghost, and event mappings (PostgreSQL + SQLite).
+- Production Docker image and a Forgejo CI pipeline.
 
-Do not implement before the text MVP is proven:
+Not yet implemented (see `PROJECTPLAN.md` for the prioritized roadmap): avatar sync, full group
+membership sync, message edits/deletions, reactions, delivery/read receipts, typing notifications,
+Matrix end-to-bridge encryption, Matrix-side double puppeting.
 
-- Group chats.
-- Media messages.
-- Message edits.
-- Message deletions/redactions.
-- Reactions.
-- Read receipts.
-- Typing notifications.
-- Backfill.
-- Matrix end-to-bridge encryption.
-- Matrix-side double puppeting.
-
-## Validation Gates
-
-Use short Go/No-Go gates. Stop and reassess if a gate fails.
-
-| Gate | Required proof |
-|---|---|
-| G1 | `apps/bridge` starts without Electron. |
-| G2 | Existing Threema profile state can be inspected headlessly with `hasIdentity(profileDir)`. |
-| G3 | Existing Threema identity can be loaded headlessly. |
-| G4 | Real secondary-device pairing can be driven without Electron UI. |
-| G5 | A paired user session survives bridge restart. |
-| G6 | Two Matrix users can pair separate Threema identities without cross-routing. |
-| G7 | Matrix AppService routing works against a fake `ThreemaBridgeClient`. |
-| G8 | One real incoming Threema text message appears in the correct Matrix room. |
-| G9 | One Matrix text message reaches the correct real Threema contact. |
-
-Do not start broad feature work before G1 through G4 pass.
+> Historical note: the project was bootstrapped through Go/No-Go gates G1–G9 (headless start,
+> headless identity load, real pairing, restart persistence, multi-user isolation, AppService
+> routing, real Threema↔Matrix text). All nine passed; the gate process is retired.
 
 ## Security Rules
 
@@ -115,8 +95,7 @@ The bridge uses a VS Code devcontainer that bundles Synapse and PostgreSQL as si
   from host. Admin user `@admin:localhost` / `dev-admin-password`.
 - **Threema environment**: always `sandbox` during development (`TURBO_BUILD_ENVIRONMENT=sandbox`).
   Never use `live` against a test setup.
-- **Real Threema pairing** (gates G4, G8, G9) requires a physical device with the Threema Sandbox
-  app. This cannot be emulated.
+- **Real Threema pairing** requires a physical device with the Threema app. This cannot be emulated.
 - **AppService registration**: after the first bridge start, run `dev/scripts/register-bridge.sh`
   to register the AppService with the local Synapse instance.
 - **Database inspection**: use `docker compose exec postgres psql -U bridge -d matrix_threema_bridge`
