@@ -64,9 +64,21 @@ RUN chmod +x /entrypoint.sh
 # Create data directories
 RUN mkdir -p /data/profiles /data/config && chown -R node:node /data
 
+# Version metadata (injected by the build pipeline; default "dev" for local builds)
+ARG BRIDGE_VERSION=dev
+ARG VCS_REF=
+ARG BUILD_DATE=
+
+LABEL org.opencontainers.image.title="matrix-threema-bridge" \
+      org.opencontainers.image.source="https://codeberg.org/bstaeheli/matrix-threema-bridge" \
+      org.opencontainers.image.version="${BRIDGE_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
 # Runtime configuration
 ENV BRIDGE_CONFIG=/data/config/config.yaml
 ENV NODE_ENV=production
+ENV BRIDGE_VERSION=${BRIDGE_VERSION}
 
 USER node
 EXPOSE 9000

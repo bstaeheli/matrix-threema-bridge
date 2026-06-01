@@ -8,21 +8,28 @@ This guide covers deploying the bridge with [matrix-docker-ansible-deploy](https
 - PostgreSQL database (provided by the playbook's integrated Postgres)
 - Docker image built and available
 
-## Step 1: Build the Docker Image
+## Step 1: Obtain the Docker Image
 
-On the target server (or a build machine with Docker):
+### Option A — Pull a pre-built image from the Forgejo registry (recommended)
+
+The CI pipeline (`.forgejo/workflows/docker.yml`) builds and pushes images on
+every release tag and on `main`. See [RELEASING.md](RELEASING.md) for the tag
+scheme. On the target server:
+
+```bash
+docker login codeberg.org            # username: bstaeheli, password: access token
+docker pull codeberg.org/bstaeheli/matrix-threema-bridge:latest
+# or pin a specific release:
+docker pull codeberg.org/bstaeheli/matrix-threema-bridge:X.Y.Z
+```
+
+### Option B — Build locally
 
 ```bash
 git clone --recursive https://codeberg.org/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
-docker build -t localhost/matrix-threema-bridge:latest .
-```
-
-Or push to a registry (Forgejo's built-in container registry):
-
-```bash
-docker build -t codeberg.org/bstaeheli/matrix-threema-bridge:latest .
-docker push codeberg.org/bstaeheli/matrix-threema-bridge:latest
+docker build --build-arg BRIDGE_VERSION="$(git describe --tags --always)" \
+  -t localhost/matrix-threema-bridge:latest .
 ```
 
 ## Step 2: Configure the Ansible Playbook
@@ -246,17 +253,18 @@ After pairing, the bridge will:
 
 ## Updating the Bridge
 
-```bash
-# On the server (or build machine)
-cd matrix-threema-bridge
-git pull
-docker build -t localhost/matrix-threema-bridge:latest .
+Pull the new image tag and restart (the CI pipeline already built it — see
+[RELEASING.md](RELEASING.md)):
 
-# Restart
+```bash
+# On the server
+docker pull codeberg.org/bstaeheli/matrix-threema-bridge:X.Y.Z   # or :latest
 sudo systemctl restart matrix-threema-bridge
 ```
 
-Or if using a registry, rebuild + push + restart.
+To confirm the running version: `curl http://matrix-threema-bridge:9000/health`
+returns `{"ok":true,"version":"X.Y.Z"}`, or send `!threema status` in the
+management room.
 
 ## Architecture Notes
 

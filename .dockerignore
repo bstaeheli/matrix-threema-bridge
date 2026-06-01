@@ -1,4 +1,6 @@
 .git
+.forgejo
+.pnpm-store
 node_modules
 **/node_modules
 **/dist
@@ -7,3 +9,5 @@ npm-debug.log*
 pnpm-debug.log*
 .DS_Store
 dev/config/bridge.dev.yaml
+docs
+*.md

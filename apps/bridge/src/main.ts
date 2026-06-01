@@ -38,6 +38,11 @@ const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
 const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
 
+// Bridge release version, injected at image build time via the BRIDGE_VERSION
+// build-arg/env. Falls back to "dev" for local runs. This is the bridge's own
+// version and is intentionally separate from the Threema client BUILD_VERSION.
+const BRIDGE_VERSION = process.env.BRIDGE_VERSION ?? "dev";
+
 function createLogger(level = "info") {
   return pino({
     level,
@@ -118,6 +123,7 @@ async function main(): Promise<void> {
     // Default mode: serve as AppService bridge
     logger.info(
       {
+        version: BRIDGE_VERSION,
         configPath,
         homeserverDomain: config.homeserver.domain,
         appservicePort: config.appservice.port,
@@ -314,6 +320,7 @@ async function main(): Promise<void> {
     // --- Management Commands ---
     const managementCommands = new ManagementCommandHandler({
       commandPrefix: config.bridge.command_prefix,
+      bridgeVersion: BRIDGE_VERSION,
       clientForUser: async (matrixUserId) => {
         const login = await sessionManager.getOrCreateDefaultLogin(matrixUserId);
         return await sessionManager.getClient(matrixUserId, login.loginId);
@@ -448,7 +455,7 @@ async function main(): Promise<void> {
       path: "/health",
       authenticate: false,
       handler: (_req, res) => {
-        res.status(200).json({ ok: true });
+        res.status(200).json({ ok: true, version: BRIDGE_VERSION });
       }
     });
 

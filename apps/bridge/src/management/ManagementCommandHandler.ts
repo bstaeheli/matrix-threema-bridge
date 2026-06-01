@@ -20,6 +20,8 @@ export interface ManagementImageMessage {
 
 export interface ManagementCommandHandlerOptions {
   readonly commandPrefix: string;
+  /** Bridge release version, shown in the status command. Defaults to "dev". */
+  readonly bridgeVersion?: string;
   readonly clientForUser: (matrixUserId: string) => Promise<ThreemaBridgeClient>;
   readonly messenger: ManagementMessenger;
   readonly keyStoragePasswordForUser?: (matrixUserId: string) => Promise<string>;
@@ -39,6 +41,7 @@ export interface ManagementUserStatus {
 
 export class ManagementCommandHandler {
   readonly #commandPrefix: string;
+  readonly #bridgeVersion: string;
   readonly #clientForUser: (matrixUserId: string) => Promise<ThreemaBridgeClient>;
   readonly #messenger: ManagementMessenger;
   readonly #keyStoragePasswordForUser: (matrixUserId: string) => Promise<string>;
@@ -50,6 +53,7 @@ export class ManagementCommandHandler {
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
+    this.#bridgeVersion = options.bridgeVersion ?? "dev";
     this.#clientForUser = options.clientForUser;
     this.#messenger = options.messenger;
     this.#keyStoragePasswordForUser = options.keyStoragePasswordForUser ?? (async () => "");
@@ -129,6 +133,7 @@ export class ManagementCommandHandler {
     await this.#messenger.sendNotice(
       event.roomId,
       [
+        `Bridge version: ${this.#bridgeVersion}`,
         `Threema login: ${status.loginId}`,
         `Login status: ${status.loginStatus}`,
         `Session status: ${status.sessionStatus}`,

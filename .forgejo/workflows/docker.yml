@@ -1,0 +1,117 @@
+# CI + Docker image build/push for the Matrix-Threema bridge.
+#
+# Runs on Forgejo Actions (GitHub-Actions-compatible syntax).
+#
+# Triggers:
+#   - pull_request        -> build + test only (no image push)
+#   - push to main        -> test, then push images :edge and :sha-<short>
+#   - push tag v*         -> test, then push release images :X.Y.Z, :X.Y, :latest
+#
+# Prerequisites (see docs/RELEASING.md):
+#   - A Forgejo runner whose labels match `runs-on` below, with a Docker daemon
+#     available (the project's Forgejo DinD setup provides this).
+#   - Repo/org secret REGISTRY_TOKEN: a Forgejo access token with `write:package`
+#     scope. REGISTRY_USER defaults to the repo owner if not set.
+#   - The runner must be able to reach github.com (submodule checkout of
+#     vendor/threema-desktop) and fetch the reusable actions below.
+
+name: docker
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+env:
+  IMAGE: codeberg.org/bstaeheli/matrix-threema-bridge
+  NODE_VERSION: "22.17.0"
+  PNPM_VERSION: "9.15.4"
+
+jobs:
+  test:
+    runs-on: debian
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@${{ env.PNPM_VERSION }} --activate
+
+      - name: Resolve pnpm store path
+        id: pnpm
+        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm.outputs.dir }}
+          key: pnpm-${{ hashFiles('pnpm-lock.yaml', 'vendor/threema-desktop/pnpm-lock.yaml') }}
+          restore-keys: pnpm-
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install upstream Threema Desktop dependencies
+        run: cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build
+        run: pnpm build:bridge
+
+      - name: Test
+        run: pnpm test:bridge
+
+  image:
+    needs: test
+    # Build + push only for main and tags, never for pull requests.
+    if: github.event_name != 'pull_request'
+    runs-on: debian
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=edge,branch=main
+            type=sha,prefix=sha-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Log in to Forgejo registry
+        uses: docker/login-action@v3
+        with:
+          registry: codeberg.org
+          username: ${{ secrets.REGISTRY_USER || github.repository_owner }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Build and push (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BRIDGE_VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
