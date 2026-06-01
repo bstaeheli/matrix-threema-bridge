@@ -213,9 +213,13 @@ aux_file_definitions_custom:
       [Install]
       WantedBy=multi-user.target
 
-# Enable and start the service after deploy (aux_command_definitions)
+# Enable and start the service after deploy (aux_command_definitions).
+# These run via the `command` module (no shell), so each shell command must be
+# its own entry; "&&" would be passed as a literal argument and fail.
 aux_command_definitions_custom:
-  - command: "systemctl daemon-reload && systemctl enable --now matrix-threema-bridge.service"
+  - command: "systemctl daemon-reload"
+    become: true
+  - command: "systemctl enable --now matrix-threema-bridge.service"
     become: true
 ```
 
