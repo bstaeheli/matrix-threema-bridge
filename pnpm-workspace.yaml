@@ -1,2 +1,10 @@
 packages:
   - "apps/*"
+
+# pnpm 10 does not run dependency build/postinstall scripts unless they are
+# allowlisted here. @matrix-org/matrix-sdk-crypto-nodejs downloads its native
+# binary in a postinstall step; without this it is missing at runtime and
+# loading matrix-appservice-bridge fails with MODULE_NOT_FOUND.
+onlyBuiltDependencies:
+  - "@matrix-org/matrix-sdk-crypto-nodejs"
+  - esbuild
