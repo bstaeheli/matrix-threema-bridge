@@ -8,14 +8,16 @@
 #   - push tag v*         -> test, then push release images :X.Y.Z, :X.Y, :latest
 #
 # Prerequisites (see docs/RELEASING.md):
-#   - A Forgejo runner whose labels match `runs-on` below, with a Docker daemon
-#     available (the project's Forgejo DinD setup provides this).
+#   - A Forgejo runner matching `runs-on` below (label `node-22`). The test job
+#     runs in a Node image; the image job overrides its container to Forgejo's
+#     docker:cli and gets a Docker daemon from a privileged `dind` service, so
+#     the runner must allow privileged service containers.
 #   - Registry auth works out of the box via the automatic job token
 #     (permissions: packages: write). No secret required. Only if your instance
 #     blocks package push via the auto token, set repo secret REGISTRY_TOKEN
 #     (Forgejo access token, scope write:package); REGISTRY_USER is optional.
 #   - The runner must be able to reach github.com (submodule checkout of
-#     vendor/threema-desktop) and fetch the reusable actions below.
+#     vendor/threema-desktop).
 
 name: docker
 
@@ -75,54 +77,72 @@ jobs:
     # Build + push only for main and tags, never for pull requests.
     if: github.event_name != 'pull_request'
     runs-on: node-22
-    # Allow the automatic job token to push to the Forgejo package registry,
-    # so no manual secret is required by default.
     permissions:
       contents: read
       packages: write
+    # The default job image has no Docker CLI. Run this job in Forgejo's
+    # docker:cli image and provide a Docker daemon via a privileged dind
+    # service. This image has no Node, so we use plain `docker` shell commands
+    # (no JS actions) and check the repo out with git.
+    container:
+      image: code.forgejo.org/oci/docker:cli
+    services:
+      dind:
+        image: code.forgejo.org/oci/docker:dind
+        privileged: true
+        env:
+          DOCKER_TLS_CERTDIR: ""
+    env:
+      DOCKER_HOST: tcp://dind:2375
     steps:
-      - name: Checkout (with submodules)
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Install git
+        run: apk add --no-cache git
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Check out the repo (with submodules)
+        run: |
+          git init -q .
+          git remote add origin "https://${{ github.token }}@codeberg.org/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.ref }}"
+          git checkout -q --force FETCH_HEAD
+          git submodule update --init --recursive
 
-      - name: Compute tags and labels
+      - name: Wait for the Docker daemon
+        run: |
+          for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+          docker version
+
+      - name: Log in to the Forgejo registry
+        # Uses the automatic job token by default (no setup needed). If your
+        # instance restricts package push via the auto token, set repo secret
+        # REGISTRY_TOKEN (Forgejo access token, scope write:package).
+        run: echo "${{ secrets.REGISTRY_TOKEN || github.token }}" | docker login codeberg.org -u "${{ secrets.REGISTRY_USER || github.actor }}" --password-stdin
+
+      - name: Compute version and tags
         id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=edge,branch=main
-            type=sha,prefix=sha-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          case "${{ github.ref }}" in
+            refs/tags/v*)
+              V="${{ github.ref_name }}"; V="${V#v}"
+              echo "version=$V" >> "$GITHUB_OUTPUT"
+              echo "tags=$IMAGE:$V $IMAGE:${V%.*} $IMAGE:latest" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              SHORT="$(echo "${{ github.sha }}" | cut -c1-7)"
+              echo "version=edge" >> "$GITHUB_OUTPUT"
+              echo "tags=$IMAGE:edge $IMAGE:sha-$SHORT" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
 
-      - name: Log in to Forgejo registry
-        # Uses the automatic Actions job token by default (no setup needed). If
-        # your instance restricts package push via the auto token, set a repo
-        # secret REGISTRY_TOKEN (Forgejo access token, scope write:package) and
-        # it will be used instead.
-        uses: docker/login-action@v3
-        with:
-          registry: codeberg.org
-          username: ${{ secrets.REGISTRY_USER || github.actor }}
-          password: ${{ secrets.REGISTRY_TOKEN || github.token }}
+      - name: Build image (linux/amd64)
+        run: |
+          TAG_ARGS=""
+          for t in ${{ steps.meta.outputs.tags }}; do TAG_ARGS="$TAG_ARGS -t $t"; done
+          docker build $TAG_ARGS \
+            --build-arg BRIDGE_VERSION="${{ steps.meta.outputs.version }}" \
+            --build-arg VCS_REF="${{ github.sha }}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            .
 
-      - name: Build and push (linux/amd64)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            BRIDGE_VERSION=${{ steps.meta.outputs.version }}
-            VCS_REF=${{ github.sha }}
-            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
-          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
-          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+      - name: Push image
+        run: |
+          for t in ${{ steps.meta.outputs.tags }}; do docker push "$t"; done
