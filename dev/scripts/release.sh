@@ -55,15 +55,15 @@ if [[ "$BRANCH" != "main" ]]; then
   exit 1
 fi
 
-# 3. Not behind origin/main
+# 3. Must not be behind origin/main (being ahead is fine — we are about to push)
 git fetch -q origin main
 LOCAL="$(git rev-parse HEAD)"
 REMOTE="$(git rev-parse origin/main)"
-if [[ "$LOCAL" != "$REMOTE" ]]; then
-  echo "Error: local main is out of sync with origin/main."
-  echo "  local:  $LOCAL"
-  echo "  remote: $REMOTE"
-  echo "Run 'git pull' first."
+MERGE_BASE="$(git merge-base HEAD origin/main)"
+if [[ "$MERGE_BASE" != "$REMOTE" ]]; then
+  echo "Error: local main is behind origin/main — pull first."
+  echo "  local:       $LOCAL"
+  echo "  origin/main: $REMOTE"
   exit 1
 fi
 
