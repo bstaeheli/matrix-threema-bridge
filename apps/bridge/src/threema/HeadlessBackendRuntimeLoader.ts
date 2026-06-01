@@ -441,8 +441,9 @@ function createVirtualRuntimeSource(): string {
       if (!messageStore) return undefined;
 
       const message = messageStore.get();
-      // Skip outbound messages (direction 1) — these are messages WE sent.
-      if (message.view.direction === 1) return undefined;
+      // Return null (not undefined) for outbound messages — the caller uses null to skip the
+      // entire notification rather than dispatching an echo back to Matrix.
+      if (message.view?.direction === 1) return null;
       const type = message.type;
       if (!["file", "image", "video", "audio"].includes(type)) return undefined;
 
@@ -488,7 +489,7 @@ function createVirtualRuntimeSource(): string {
 
       // Skip outbound messages (direction 1) — these are messages WE sent via sendGroupMediaMessage/sendGroupTextMessage.
       // Without this check, sent messages would be reflected back as "incoming" and create an echo loop.
-      if (message.view.direction === 1) return undefined;
+      if (message.view?.direction === 1) return undefined;
 
       let senderIdentity;
       try {
@@ -595,11 +596,13 @@ function createVirtualRuntimeSource(): string {
               // (the contact's display name) as fallback for 1:1 contacts.
               senderName = notification.receiverConversation;
               if (notification.identifier) {
-                // Always attempt media fetch: fetchMessageMedia returns undefined for text messages,
-                // so this is safe and ensures images with captions are not silently dropped.
+                // fetchMessageMedia returns null for outbound messages (skip the echo), undefined for
+                // inbound text messages (dispatch body only), or a media object for inbound media.
                 const handle = getHandle?.();
                 if (handle) {
-                  media = await fetchMessageMedia(handle, tag, notification.identifier);
+                  const mediaResult = await fetchMessageMedia(handle, tag, notification.identifier);
+                  if (mediaResult === null) return;  // outbound — do not echo back to Matrix
+                  media = mediaResult;
                 } else {
                   console.warn("[headless] no handle available for media fetch — message", notification.identifier);
                 }
@@ -616,10 +619,13 @@ function createVirtualRuntimeSource(): string {
                   // Always use media from groupInfo; caption is embedded in media.caption.
                   media = groupInfo.media;
                 } else {
+                  // outbound message or unresolvable group — do not dispatch
                   console.warn("[headless] group info fetch returned undefined for", tag, notification.identifier);
+                  return;
                 }
               } else {
                 console.warn("[headless] no handle available for group media fetch — message", notification.identifier);
+                return;
               }
             }
 
