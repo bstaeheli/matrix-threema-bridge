@@ -40,10 +40,11 @@ TAG="v$VERSION"
 # ── Preconditions ─────────────────────────────────────────────────────────────
 echo "=== Checking preconditions for $TAG ==="
 
-# 1. Working tree must be clean
-if [[ -n "$(git status --porcelain)" ]]; then
+# 1. Working tree must be clean (ignore untracked files inside the
+#    vendor/threema-desktop submodule — those are upstream dev artifacts)
+if [[ -n "$(git status --porcelain --ignore-submodules=untracked)" ]]; then
   echo "Error: working tree is not clean. Commit or stash changes first."
-  git status --short
+  git status --short --ignore-submodules=untracked
   exit 1
 fi
 
