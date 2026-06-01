@@ -31,7 +31,7 @@ on:
 env:
   IMAGE: codeberg.org/bstaeheli/matrix-threema-bridge
   NODE_VERSION: "22.17.0"
-  PNPM_VERSION: "9.15.4"
+  PNPM_VERSION: "10.23.0"
   NO_UPDATE_NOTIFIER: "1"
 
 jobs:

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@9.15.4",
+  "packageManager": "pnpm@10.23.0",
   "scripts": {
     "build:bridge": "pnpm --filter @matrix-threema-bridge/bridge build",
     "check:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs --check",
