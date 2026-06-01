@@ -13,16 +13,16 @@ This guide covers deploying the bridge with [matrix-docker-ansible-deploy](https
 On the target server (or a build machine with Docker):
 
 ```bash
-git clone --recursive https://github.com/YOUR_ORG/matrix-threema-bridge.git
+git clone --recursive https://codeberg.org/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
 docker build -t localhost/matrix-threema-bridge:latest .
 ```
 
-Or push to a registry:
+Or push to a registry (Forgejo's built-in container registry):
 
 ```bash
-docker build -t ghcr.io/YOUR_ORG/matrix-threema-bridge:latest .
-docker push ghcr.io/YOUR_ORG/matrix-threema-bridge:latest
+docker build -t codeberg.org/bstaeheli/matrix-threema-bridge:latest .
+docker push codeberg.org/bstaeheli/matrix-threema-bridge:latest
 ```
 
 ## Step 2: Configure the Ansible Playbook
@@ -51,7 +51,7 @@ matrix_threema_bridge_db_password: "CHANGE_ME_strong_password"
 # Image reference
 matrix_threema_bridge_image: "localhost/matrix-threema-bridge:latest"
 # Or from a registry:
-# matrix_threema_bridge_image: "ghcr.io/YOUR_ORG/matrix-threema-bridge:latest"
+# matrix_threema_bridge_image: "codeberg.org/bstaeheli/matrix-threema-bridge:latest"
 ```
 
 ### 2b. Database Setup (Postgres)
