@@ -89,7 +89,7 @@ jobs:
     services:
       dind:
         image: code.forgejo.org/oci/docker:dind
-        privileged: true
+        options: --privileged
         env:
           DOCKER_TLS_CERTDIR: ""
     env:
