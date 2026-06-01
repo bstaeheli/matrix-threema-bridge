@@ -13,7 +13,10 @@
 matrix_threema_bridge_enabled: true
 
 matrix_threema_bridge_identifier: matrix-threema-bridge
-matrix_threema_bridge_base_path: "{{ matrix_base_data_path }}/threema-bridge"
+# matrix_base_data_path comes from MDAD's group_vars/matrix_servers, which is
+# only loaded when the playbook runs from the MDAD root. Default to /matrix so
+# the role also works when invoked standalone.
+matrix_threema_bridge_base_path: "{{ matrix_base_data_path | default('/matrix') }}/threema-bridge"
 matrix_threema_bridge_config_path: "{{ matrix_threema_bridge_base_path }}/config"
 matrix_threema_bridge_profiles_path: "{{ matrix_threema_bridge_base_path }}/profiles"
 
@@ -31,15 +34,17 @@ matrix_threema_bridge_gid: 1000
 #   - main network = the homeserver (Synapse) network, attached at create time
 #   - additional networks = the Postgres network, attached via `docker network
 #     connect` after create
-# Names come from MDAD variables, never hardcoded.
-matrix_threema_bridge_container_network: "{{ matrix_addons_homeserver_container_network | default('matrix-homeserver') }}"
+# Names are taken from MDAD variables when available, and fall back to the
+# usual MDAD network names so the role also works standalone (without
+# group_vars/matrix_servers loaded).
+matrix_threema_bridge_homeserver_network: "{{ matrix_addons_homeserver_container_network | default('matrix-homeserver') }}"
+matrix_threema_bridge_postgres_network: "{{ postgres_container_network | default('matrix-postgres') }}"
+matrix_threema_bridge_container_network: "{{ matrix_threema_bridge_homeserver_network }}"
 matrix_threema_bridge_container_additional_networks: |-
   {{
     (
-      [postgres_container_network]
-      if (postgres_enabled | default(false))
-         and (postgres_container_network | default('')) != ''
-         and postgres_container_network != matrix_threema_bridge_container_network
+      [matrix_threema_bridge_postgres_network]
+      if matrix_threema_bridge_postgres_network != matrix_threema_bridge_container_network
       else []
     ) | unique
   }}
