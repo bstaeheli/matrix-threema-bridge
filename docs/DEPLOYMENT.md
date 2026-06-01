@@ -200,7 +200,8 @@ aux_file_definitions_custom:
         --name=matrix-threema-bridge \
         --log-driver=journald \
         --log-opt=tag=matrix-threema-bridge \
-        --network=matrix \
+        --network=matrix-homeserver \
+        --network=matrix-postgres \
         --env=BRIDGE_CONFIG=/data/config/config.yaml \
         --env=THREEMA_KEY_STORAGE_PASSWORD={{ matrix_threema_bridge_key_storage_password }} \
         --mount type=bind,src={{ matrix_base_data_path }}/threema-bridge/config,dst=/data/config \
@@ -223,9 +224,16 @@ aux_command_definitions_custom:
     become: true
 ```
 
-> **Important**: The bridge container must be on the same Docker network as Synapse and
-> Postgres. The playbook uses a network called `matrix` by default. Verify with:
-> `docker network ls | grep matrix`.
+> **Important**: The bridge container must share a Docker network with both Synapse
+> and Postgres. Older matrix-docker-ansible-deploy used a single `matrix` network;
+> recent versions segment traffic into per-service networks (e.g.
+> `matrix-homeserver` for Synapse and `matrix-postgres` for the database), so the
+> bridge attaches to both via two `--network` flags (Docker 20.10+). Verify the
+> actual names with `docker network ls` and which networks Synapse is on with
+> `docker inspect matrix-synapse --format '{{json .NetworkSettings.Networks}}'`.
+> If your Docker is too old for multiple `--network` flags, attach the second
+> network after start instead: add
+> `ExecStartPost=-/usr/bin/docker network connect matrix-postgres matrix-threema-bridge`.
 
 ## Step 3: Deploy
 
@@ -323,7 +331,8 @@ Key points:
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | Bridge won't start | Config or registration YAML missing | Check files in `/matrix/threema-bridge/config/` |
-| "Cannot connect to homeserver" | Wrong Docker network | Ensure `--network=matrix` in service file |
+| "Cannot connect to homeserver" | Wrong Docker network | Ensure the service attaches to Synapse's network (e.g. `--network=matrix-homeserver`) |
+| "network matrix not found" | Segmented networks (newer MDAD) | Use `--network=matrix-homeserver --network=matrix-postgres`; verify names with `docker network ls` |
 | "Registration not found" | Synapse doesn't see the registration | Check volume mount and restart Synapse |
 | "Key storage password wrong" | Wrong `THREEMA_KEY_STORAGE_PASSWORD` | Fix env var and restart bridge |
 | Threema session lost after restart | Profile dir not persisted | Ensure `/matrix/threema-bridge/profiles/` is bound |
