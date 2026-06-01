@@ -66,8 +66,8 @@ matrix_threema_bridge_image: "localhost/matrix-threema-bridge:latest"
 The playbook's integrated Postgres can create the database automatically:
 
 ```yaml
-# Add to your existing devture_postgres_managed_databases list:
-devture_postgres_managed_databases: |
+# Add to your existing postgres_managed_databases list:
+postgres_managed_databases: |
   {{
     ([{
       'name': matrix_threema_bridge_db_name,
@@ -75,9 +75,15 @@ devture_postgres_managed_databases: |
       'password': matrix_threema_bridge_db_password,
     }])
     +
-    (devture_postgres_managed_databases_auto | default([]))
+    (postgres_managed_databases_auto | default([]))
   }}
 ```
+
+> **Note**: Recent matrix-docker-ansible-deploy versions moved the Postgres role
+> to the MASH organization and renamed the variables from `devture_postgres_*`
+> to `postgres_*`. If your playbook still uses the old role, use
+> `devture_postgres_managed_databases` / `devture_postgres_managed_databases_auto`
+> instead.
 
 ### 2c. Directories and Config Files (aux role)
 
@@ -110,8 +116,12 @@ aux_file_definitions_custom:
         type: postgres
         uri: "postgresql://{{ matrix_threema_bridge_db_user }}:{{ matrix_threema_bridge_db_password }}@matrix-postgres:5432/{{ matrix_threema_bridge_db_name }}"
       bridge:
-        username_template: "threema_{{.Identity}}"
-        displayname_template: "{{.Name}} (Threema)"
+        # The {{...}} below is Go-template syntax for the bridge, NOT Jinja.
+        # Wrap it in {% raw %}...{% endraw %} so Ansible does not try to
+        # evaluate it (which would fail with a templating error). The
+        # {{ matrix_domain }} references elsewhere ARE Jinja and stay as-is.
+        username_template: "threema_{% raw %}{{.Identity}}{% endraw %}"
+        displayname_template: "{% raw %}{{.Name}}{% endraw %} (Threema)"
         command_prefix: "!threema"
         allowed_users:
           - "@*:{{ matrix_domain }}"
@@ -149,9 +159,14 @@ aux_file_definitions_custom:
 matrix_synapse_app_service_config_files:
   - "/matrix-appservices/matrix-threema-bridge.yaml"
 
-# Mount the registration into Synapse's container
+# Mount the registration into Synapse's container.
+# Recent matrix-docker-ansible-deploy versions expect a list of dicts here
+# (type/src/dst/options); older versions used a "host:container:ro" string.
 matrix_synapse_container_additional_volumes:
-  - "{{ matrix_base_data_path }}/threema-bridge/config/registration.yaml:/matrix-appservices/matrix-threema-bridge.yaml:ro"
+  - type: bind
+    src: "{{ matrix_base_data_path }}/threema-bridge/config/registration.yaml"
+    dst: "/matrix-appservices/matrix-threema-bridge.yaml"
+    options: ro
 ```
 
 ### 2e. Container Definition (systemd service)
