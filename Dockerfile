@@ -25,6 +25,45 @@ RUN pnpm install --frozen-lockfile
 # Install upstream Threema Desktop dependencies (tweetnacl, etc.)
 RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
 
+# ---------------------------------------------------------------------------
+# Build the upstream libthreema WASM (Rust -> wasm32). The headless backend
+# loads packages/libthreema-wasm/.../build/wasm/web/{libthreema.js,libthreema_bg.wasm}
+# at runtime; upstream gitignores this build output, so it must be produced at
+# image build time (otherwise device pairing fails with "WASM output is missing").
+# ---------------------------------------------------------------------------
+# Must match the wasm-bindgen crate version in libthreema's Cargo.lock and the
+# binaryen (wasm-opt) version upstream uses (.devcontainer/start.sh). Debian's
+# binaryen is too old and fails with "error parsing wasm" on modern features.
+ARG WASM_BINDGEN_VERSION=0.2.114
+ARG BINARYEN_VERSION=124
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates bash build-essential protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+# wasm-opt (binaryen), version-pinned to upstream.
+RUN curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
+      | tar -xz -C /opt \
+    && ln -s "/opt/binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/wasm-opt
+
+# Rust toolchain. The channel (1.94) and the wasm32 target are taken from the
+# package's rust-toolchain.toml and auto-installed by rustup on first use.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+
+# wasm-bindgen CLI (prebuilt, version-pinned to the crate).
+RUN curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+      | tar -xz -C /usr/local/bin --strip-components=1 \
+        "wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
+
+# cargo build -> wasm-bindgen -> wasm-opt, then drop the large cargo target dir
+# so it does not bloat the runtime image (which copies the whole vendor tree).
+RUN cd vendor/threema-desktop/packages/libthreema-wasm/libs/libthreema \
+    && bash ./tools/build-wasm.sh --target=web --no-container \
+    && rm -rf target
+
 # Build TypeScript
 RUN pnpm build:bridge
 

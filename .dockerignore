@@ -5,6 +5,7 @@ node_modules
 **/node_modules
 **/dist
 **/.turbo
+**/target
 npm-debug.log*
 pnpm-debug.log*
 .DS_Store
