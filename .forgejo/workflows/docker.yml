@@ -32,7 +32,7 @@ env:
 
 jobs:
   test:
-    runs-on: docker
+    runs-on: node-22
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4
@@ -74,7 +74,7 @@ jobs:
     needs: test
     # Build + push only for main and tags, never for pull requests.
     if: github.event_name != 'pull_request'
-    runs-on: docker
+    runs-on: node-22
     # Allow the automatic job token to push to the Forgejo package registry,
     # so no manual secret is required by default.
     permissions:
