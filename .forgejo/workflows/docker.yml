@@ -3,9 +3,8 @@
 # Runs on Forgejo Actions (GitHub-Actions-compatible syntax).
 #
 # Triggers:
-#   - pull_request        -> build + test only (no image push)
-#   - push to main        -> test, then push images :edge and :sha-<short>
-#   - push tag v*         -> test, then push release images :X.Y.Z, :X.Y, :latest
+#   - pull_request / push to main  -> test only (no image built or pushed)
+#   - push tag v*                  -> test, then build + push :X.Y.Z, :X.Y, :latest
 #
 # Prerequisites (see docs/RELEASING.md):
 #   - A Forgejo runner matching `runs-on` below (label `node-22`). The test job
@@ -26,6 +25,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  # Images are only built on tag pushes, so the push.branches trigger is here
+  # only to run tests on main. The image job's `if:` below guards the rest.
 
 env:
   IMAGE: codeberg.org/bstaeheli/matrix-threema-bridge
@@ -74,8 +75,8 @@ jobs:
 
   image:
     needs: test
-    # Build + push only for main and tags, never for pull requests.
-    if: github.event_name != 'pull_request'
+    # Build + push only when a release tag is pushed.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: node-22
     permissions:
       contents: read
@@ -120,18 +121,9 @@ jobs:
       - name: Compute version and tags
         id: meta
         run: |
-          case "${{ github.ref }}" in
-            refs/tags/v*)
-              V="${{ github.ref_name }}"; V="${V#v}"
-              echo "version=$V" >> "$GITHUB_OUTPUT"
-              echo "tags=$IMAGE:$V $IMAGE:${V%.*} $IMAGE:latest" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              SHORT="$(echo "${{ github.sha }}" | cut -c1-7)"
-              echo "version=edge" >> "$GITHUB_OUTPUT"
-              echo "tags=$IMAGE:edge $IMAGE:sha-$SHORT" >> "$GITHUB_OUTPUT"
-              ;;
-          esac
+          V="${{ github.ref_name }}"; V="${V#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tags=$IMAGE:$V $IMAGE:${V%.*} $IMAGE:latest" >> "$GITHUB_OUTPUT"
 
       - name: Build image (linux/amd64)
         run: |
