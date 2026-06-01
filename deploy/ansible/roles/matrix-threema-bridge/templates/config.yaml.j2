@@ -1,0 +1,43 @@
+#jinja2: lstrip_blocks: True
+# Managed by Ansible (matrix-threema-bridge role). Do not edit by hand.
+homeserver:
+  domain: "{{ matrix_threema_bridge_homeserver_domain }}"
+  address: "{{ matrix_threema_bridge_homeserver_address }}"
+
+appservice:
+  address: "{{ matrix_threema_bridge_appservice_address }}"
+  hostname: "0.0.0.0"
+  port: {{ matrix_threema_bridge_port }}
+  registration: /data/config/registration.yaml
+  as_token: "{{ matrix_threema_bridge_as_token }}"
+  hs_token: "{{ matrix_threema_bridge_hs_token }}"
+  sender_localpart: {{ matrix_threema_bridge_sender_localpart }}
+  id: {{ matrix_threema_bridge_identifier }}
+
+database:
+  type: {{ matrix_threema_bridge_database_type }}
+  uri: "{{ matrix_threema_bridge_database_uri }}"
+
+bridge:
+  # NOTE: the {{ '{{' }}...{{ '}}' }} below is Go-template syntax for the bridge,
+  # NOT Jinja. It is wrapped in {% raw %} so Ansible emits it literally.
+  username_template: "{{ matrix_threema_bridge_username_prefix }}{% raw %}{{.Identity}}{% endraw %}"
+  displayname_template: "{% raw %}{{.Name}}{% endraw %}{{ matrix_threema_bridge_displayname_suffix }}"
+  command_prefix: "{{ matrix_threema_bridge_command_prefix }}"
+{% if matrix_threema_bridge_allowed_users %}
+  allowed_users:
+{% for user in matrix_threema_bridge_allowed_users %}
+    - "{{ user }}"
+{% endfor %}
+{% endif %}
+  management_room_text:
+    welcome: "{{ matrix_threema_bridge_welcome_text }}"
+
+threema:
+  environment: {{ matrix_threema_bridge_threema_environment }}
+
+profiles_dir: /data/profiles
+
+logging:
+  level: {{ matrix_threema_bridge_logging_level }}
+  format: json

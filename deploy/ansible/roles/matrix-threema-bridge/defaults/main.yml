@@ -1,0 +1,92 @@
+---
+# Defaults for the matrix-threema-bridge role.
+#
+# This role follows the conventions of matrix-docker-ansible-deploy (MDAD)
+# bridge roles (e.g. mautrix-signal): it renders config + registration +
+# a systemd unit, attaches the container to Synapse's and Postgres's Docker
+# networks, and runs the container via `docker create` + `docker start`.
+#
+# It intentionally does NOT modify upstream MDAD. The handful of inherently
+# deployment-specific bits (secrets, DB creation, the Synapse side) are set in
+# the host's vars.yml — see deploy/ansible/README.md.
+
+matrix_threema_bridge_enabled: true
+
+matrix_threema_bridge_identifier: matrix-threema-bridge
+matrix_threema_bridge_base_path: "{{ matrix_base_data_path }}/threema-bridge"
+matrix_threema_bridge_config_path: "{{ matrix_threema_bridge_base_path }}/config"
+matrix_threema_bridge_profiles_path: "{{ matrix_threema_bridge_base_path }}/profiles"
+
+matrix_threema_bridge_container_image: "codeberg.org/bstaeheli/matrix-threema-bridge:latest"
+matrix_threema_bridge_container_name: matrix-threema-bridge
+matrix_threema_bridge_port: 9000
+
+# The container image ships `USER node` (uid/gid 1000). We both run the
+# container as this uid AND own the data dirs/files as this uid, so the bridge
+# can read its own config (otherwise: EACCES on /data/config/config.yaml).
+matrix_threema_bridge_uid: 1000
+matrix_threema_bridge_gid: 1000
+
+# Networking (the key fix for segmented MDAD networks):
+#   - main network = the homeserver (Synapse) network, attached at create time
+#   - additional networks = the Postgres network, attached via `docker network
+#     connect` after create
+# Names come from MDAD variables, never hardcoded.
+matrix_threema_bridge_container_network: "{{ matrix_addons_homeserver_container_network | default('matrix-homeserver') }}"
+matrix_threema_bridge_container_additional_networks: |-
+  {{
+    (
+      [postgres_container_network]
+      if (postgres_enabled | default(false))
+         and (postgres_container_network | default('')) != ''
+         and postgres_container_network != matrix_threema_bridge_container_network
+      else []
+    ) | unique
+  }}
+
+# Homeserver
+matrix_threema_bridge_homeserver_domain: "{{ matrix_domain }}"
+matrix_threema_bridge_homeserver_address: "http://matrix-synapse:8008"
+
+# AppService
+matrix_threema_bridge_sender_localpart: threemabot
+matrix_threema_bridge_username_prefix: "threema_"
+# Address Synapse uses to reach the bridge (same Docker network).
+matrix_threema_bridge_appservice_address: "http://{{ matrix_threema_bridge_container_name }}:{{ matrix_threema_bridge_port }}"
+
+# Secrets — MUST be set in vars.yml (ideally via Ansible Vault).
+# validate_config.yml asserts these are non-empty.
+matrix_threema_bridge_as_token: ""
+matrix_threema_bridge_hs_token: ""
+matrix_threema_bridge_key_storage_password: ""
+
+# Database (default: the playbook-managed Postgres).
+matrix_threema_bridge_database_type: postgres
+matrix_threema_bridge_database_name: matrix_threema_bridge
+matrix_threema_bridge_database_username: matrix_threema_bridge
+matrix_threema_bridge_database_password: ""  # set in vars.yml / Vault
+matrix_threema_bridge_database_hostname: "{{ postgres_connection_hostname | default('matrix-postgres') }}"
+matrix_threema_bridge_database_port: 5432
+matrix_threema_bridge_database_uri: "postgresql://{{ matrix_threema_bridge_database_username }}:{{ matrix_threema_bridge_database_password }}@{{ matrix_threema_bridge_database_hostname }}:{{ matrix_threema_bridge_database_port }}/{{ matrix_threema_bridge_database_name }}"
+
+# Bridge behaviour
+matrix_threema_bridge_command_prefix: "!threema"
+matrix_threema_bridge_threema_environment: live
+# The bridge's username/displayname templates use Go-template syntax
+# ({{.Identity}} / {{.Name}}). We keep only the plain-text parts configurable
+# here; the Go-template tokens are emitted literally (wrapped in {% raw %}) in
+# templates/config.yaml.j2, so Ansible never tries to evaluate them.
+matrix_threema_bridge_displayname_suffix: " (Threema)"
+matrix_threema_bridge_allowed_users:
+  - "@*:{{ matrix_domain }}"
+matrix_threema_bridge_welcome_text: "Hello! I'm the Threema bridge bot. Send !threema help to get started."
+
+matrix_threema_bridge_logging_level: info
+
+# systemd / host commands
+matrix_threema_bridge_systemd_path: "/etc/systemd/system"
+matrix_threema_bridge_host_command_docker: "/usr/bin/docker"
+matrix_threema_bridge_host_command_sh: "/bin/sh"
+matrix_threema_bridge_container_stop_grace_time_seconds: 10
+matrix_threema_bridge_systemd_required_services_list:
+  - "docker.service"

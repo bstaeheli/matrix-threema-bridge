@@ -1,0 +1,22 @@
+---
+- name: Fail if required matrix-threema-bridge settings are not defined
+  ansible.builtin.fail:
+    msg: >-
+      You need to define a required configuration setting
+      (`{{ item }}`) to use the matrix-threema-bridge role.
+  when: "vars[item] | default('') | string | length == 0"
+  with_items:
+    - matrix_threema_bridge_as_token
+    - matrix_threema_bridge_hs_token
+    - matrix_threema_bridge_key_storage_password
+    - matrix_threema_bridge_container_image
+    - matrix_threema_bridge_database_uri
+
+- name: Fail if the database password is empty (managed Postgres)
+  ansible.builtin.fail:
+    msg: >-
+      `matrix_threema_bridge_database_password` is empty. Set it in your
+      vars.yml (ideally via Ansible Vault) so the bridge can reach Postgres.
+  when:
+    - matrix_threema_bridge_database_type == 'postgres'
+    - (matrix_threema_bridge_database_password | default('') | length) == 0

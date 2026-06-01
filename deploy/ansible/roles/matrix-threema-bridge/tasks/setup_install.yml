@@ -1,0 +1,64 @@
+---
+# Directories. The base/config dirs are owned by the container user (uid/gid
+# 1000 = `node` in the image) so the bridge can read its own config. Without
+# this the bridge fails with: EACCES: permission denied, /data/config/config.yaml
+- name: Ensure matrix-threema-bridge paths exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+    owner: "{{ matrix_threema_bridge_uid }}"
+    group: "{{ matrix_threema_bridge_gid }}"
+  with_items:
+    - "{{ matrix_threema_bridge_base_path }}"
+    - "{{ matrix_threema_bridge_config_path }}"
+    - "{{ matrix_threema_bridge_profiles_path }}"
+
+- name: Ensure matrix-threema-bridge config.yaml is installed
+  ansible.builtin.template:
+    src: "{{ role_path }}/templates/config.yaml.j2"
+    dest: "{{ matrix_threema_bridge_config_path }}/config.yaml"
+    mode: "0640"
+    owner: "{{ matrix_threema_bridge_uid }}"
+    group: "{{ matrix_threema_bridge_gid }}"
+  register: matrix_threema_bridge_config_result
+
+- name: Ensure matrix-threema-bridge registration.yaml is installed
+  ansible.builtin.template:
+    src: "{{ role_path }}/templates/registration.yaml.j2"
+    dest: "{{ matrix_threema_bridge_config_path }}/registration.yaml"
+    # World-readable so Synapse (a different container/user) can read it via
+    # its read-only bind mount.
+    mode: "0644"
+    owner: "{{ matrix_threema_bridge_uid }}"
+    group: "{{ matrix_threema_bridge_gid }}"
+  register: matrix_threema_bridge_registration_result
+
+- name: Ensure matrix-threema-bridge.service is installed
+  ansible.builtin.template:
+    src: "{{ role_path }}/templates/systemd/matrix-threema-bridge.service.j2"
+    dest: "{{ matrix_threema_bridge_systemd_path }}/matrix-threema-bridge.service"
+    mode: "0644"
+  register: matrix_threema_bridge_systemd_service_result
+
+- name: Ensure systemd is reloaded after matrix-threema-bridge.service changes
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: matrix_threema_bridge_systemd_service_result.changed | bool
+
+- name: Ensure matrix-threema-bridge is started and enabled
+  ansible.builtin.systemd:
+    name: matrix-threema-bridge.service
+    state: started
+    enabled: true
+  tags:
+    - start
+
+- name: Ensure matrix-threema-bridge is restarted after config/registration changes
+  ansible.builtin.systemd:
+    name: matrix-threema-bridge.service
+    state: restarted
+  when: >-
+    (matrix_threema_bridge_config_result.changed | default(false))
+    or (matrix_threema_bridge_registration_result.changed | default(false))
+    or (matrix_threema_bridge_systemd_service_result.changed | default(false))

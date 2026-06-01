@@ -1,0 +1,17 @@
+---
+- when: matrix_threema_bridge_enabled | bool
+  tags:
+    - setup-all
+    - setup-matrix-threema-bridge
+    - install-all
+    - install-matrix-threema-bridge
+  block:
+    - ansible.builtin.import_tasks: "{{ role_path }}/tasks/validate_config.yml"
+    - ansible.builtin.import_tasks: "{{ role_path }}/tasks/setup_install.yml"
+
+- when: not (matrix_threema_bridge_enabled | bool)
+  tags:
+    - setup-all
+    - setup-matrix-threema-bridge
+  block:
+    - ansible.builtin.import_tasks: "{{ role_path }}/tasks/setup_uninstall.yml"
