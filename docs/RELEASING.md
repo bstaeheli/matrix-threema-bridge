@@ -61,9 +61,14 @@ by pulling `codeberg.org/bstaeheli/matrix-threema-bridge:X.Y.Z`.
 ## CI prerequisites
 
 - A Forgejo runner whose labels match `runs-on` in
-  `.forgejo/workflows/docker.yml` (default `ubuntu-latest`), with a Docker daemon
+  `.forgejo/workflows/docker.yml` (currently `debian`), with a Docker daemon
   available.
-- Repo/org secret `REGISTRY_TOKEN` — a Forgejo access token with `write:package`
-  scope. Optionally `REGISTRY_USER` (defaults to the repo owner).
+- **Registry auth — no secret needed by default.** The workflow pushes with the
+  automatic Actions job token (`github.token`) and `permissions: packages: write`.
+  Only if your instance restricts package push via the auto token do you need a
+  fallback: create a Forgejo access token with scope `write:package`
+  (https://codeberg.org/user/settings/applications) and add it as the repo secret
+  `REGISTRY_TOKEN` (https://codeberg.org/bstaeheli/matrix-threema-bridge/settings/actions/secrets).
+  Optionally set `REGISTRY_USER` (defaults to the pushing user).
 - Runner network access to github.com for the `vendor/threema-desktop` submodule
   checkout and the reusable actions.
