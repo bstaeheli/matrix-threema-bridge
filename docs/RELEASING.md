@@ -30,39 +30,41 @@ rewritten:
    - the `GET /health` response (`{ "ok": true, "version": "X.Y.Z" }`),
    - the `!threema status` command output (`Bridge version: X.Y.Z`).
 
-## Image tags produced by the pipeline
+## What the pipeline creates on a tag push
 
-| Trigger            | Tags pushed to `codeberg.org/bstaeheli/matrix-threema-bridge` |
-|--------------------|---------------------------------------------------------------|
-| Pull request       | none (build + test only)                                      |
-| Push to `main`     | `:edge`, `:sha-<short>`                                        |
-| Push tag `vX.Y.Z`  | `:X.Y.Z`, `:X.Y`, `:latest`                                    |
+| Trigger             | What is created                                           |
+|---------------------|-----------------------------------------------------------|
+| Pull request / main | Tests run only (no image, no release)                     |
+| Push tag `vX.Y.Z`   | Docker images `:X.Y.Z`, `:X.Y`, `:latest` + Forgejo release with auto-generated notes |
 
 ## Cutting a release
 
+Use the release script — it validates all preconditions and runs every step in order:
+
 ```bash
-# 1. Bump the version in both manifests
-#    - package.json (root)
-#    - apps/bridge/package.json
-$EDITOR package.json apps/bridge/package.json
-
-# 2. Commit the bump
-git commit -am "chore: release vX.Y.Z"
-
-# 3. Tag (annotated) and push
-git tag -a vX.Y.Z -m "vX.Y.Z"
-git push && git push --tags
+pnpm release 0.2.0
+# or directly:
+bash dev/scripts/release.sh 0.2.0
 ```
 
-The `docker` workflow then runs the test job and, on success, builds and pushes
-the release images. Verify under **Packages** in the Forgejo project, then deploy
-by pulling `codeberg.org/bstaeheli/matrix-threema-bridge:X.Y.Z`.
+**Do not include the `v` prefix** — the script adds it.
+
+What the script does:
+1. Validates format (`X.Y.Z`), clean working tree, `main` branch, in sync with `origin/main`.
+2. Bumps `package.json` (root) and `apps/bridge/package.json` to the new version.
+3. Commits: `chore: release vX.Y.Z`.
+4. Creates an annotated tag `vX.Y.Z`.
+5. Pushes the commit and the tag.
+
+The CI then runs tests, builds the Docker image, and creates a Forgejo release with
+auto-generated notes. Check progress under **Actions** and the result under **Releases** and
+**Packages** in the Forgejo project.
 
 ## CI prerequisites
 
-- A Forgejo runner whose labels match `runs-on` in
-  `.forgejo/workflows/docker.yml` (currently `debian`), with a Docker daemon
-  available.
+- A Forgejo runner matching the `runs-on` labels in `.forgejo/workflows/docker.yml`
+  (`node-22` for test/release; the image job overrides its container to `docker:cli`
+  with a privileged `dind` service — the runner must allow privileged service containers).
 - **Registry auth — no secret needed by default.** The workflow pushes with the
   automatic Actions job token (`github.token`) and `permissions: packages: write`.
   Only if your instance restricts package push via the auto token do you need a

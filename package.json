@@ -10,7 +10,8 @@
     "dev:bridge": "pnpm --filter @matrix-threema-bridge/bridge dev",
     "install:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs",
     "start:bridge": "pnpm --filter @matrix-threema-bridge/bridge start",
-    "test:bridge": "pnpm --filter @matrix-threema-bridge/bridge test"
+    "test:bridge": "pnpm --filter @matrix-threema-bridge/bridge test",
+    "release": "bash dev/scripts/release.sh"
   },
   "devDependencies": {
     "typescript": "^5.8.3"
