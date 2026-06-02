@@ -96,12 +96,32 @@ RUN pnpm install --frozen-lockfile --prod
 # Ensure upstream Threema deps are present (tweetnacl needed for blob decryption)
 RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
 
+# argon2 (threema-ch fork) is a native node-gyp addon. The upstream install above runs
+# with --ignore-scripts (so electron & friends are not compiled), which leaves argon2's
+# build/Release/argon2.node missing. The headless key-storage path imports argon2 eagerly
+# at module load, so device pairing fails without it. Build just this one native module
+# here (toolchain installed and removed in the same layer to keep the image slim).
+# better-sqlcipher already ships a usable prebuilt binary, so it needs no rebuild.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
+    && (cd vendor/threema-desktop && pnpm rebuild -r argon2) \
+    && node -e "require('module').createRequire(require('url').pathToFileURL('/app/vendor/threema-desktop/apps/desktop/package.json'))('argon2'); console.log('argon2 native binding loads OK');" \
+    && (apt-get purge -y python3 build-essential && apt-get autoremove -y || true) \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy entrypoint
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 # Create data directories
 RUN mkdir -p /data/profiles /data/config && chown -R node:node /data
+
+# The headless backend loaders bundle the upstream Desktop backend with esbuild at
+# runtime and write the bundle into a temp dir inside apps/desktop before importing it
+# (the bundle keeps better-sqlcipher/argon2/tweetnacl/libthreema-wasm external, so the
+# probe module must resolve them against the upstream node_modules). The container runs
+# as uid 1000 (node), so this directory must be writable by that user; otherwise device
+# pairing fails with "EACCES ... mkdtemp '.../apps/desktop/.matrix-threema-bridge-...'".
+RUN chown node:node /app/vendor/threema-desktop/apps/desktop
 
 # Version metadata (injected by the build pipeline; default "dev" for local builds)
 ARG BRIDGE_VERSION=dev
