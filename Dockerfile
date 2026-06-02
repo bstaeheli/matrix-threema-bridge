@@ -96,15 +96,19 @@ RUN pnpm install --frozen-lockfile --prod
 # Ensure upstream Threema deps are present (tweetnacl needed for blob decryption)
 RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
 
-# argon2 (threema-ch fork) is a native node-gyp addon. The upstream install above runs
-# with --ignore-scripts (so electron & friends are not compiled), which leaves argon2's
-# build/Release/argon2.node missing. The headless key-storage path imports argon2 eagerly
-# at module load, so device pairing fails without it. Build just this one native module
-# here (toolchain installed and removed in the same layer to keep the image slim).
-# better-sqlcipher already ships a usable prebuilt binary, so it needs no rebuild.
+# argon2 and better-sqlcipher (both threema-ch forks) are native node-gyp addons. The
+# upstream install above runs with --ignore-scripts (so electron & friends are not
+# compiled), which leaves their build/Release/*.node binaries missing. The headless
+# backend needs both: key-storage imports argon2 eagerly, and the db factory constructs
+# a better-sqlcipher Database during pairing (createFromDeviceJoin). Build exactly these
+# two native modules here (toolchain installed and removed in the same layer to keep the
+# image slim). They belong to the apps/desktop workspace project, so the rebuild must be
+# recursive (pnpm rebuild -r ...); a non-recursive root-scope rebuild silently does
+# nothing. The verify both requires argon2 (eager native load) and opens an in-memory
+# better-sqlcipher database (its native binding loads lazily, only on construction).
 RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
-    && (cd vendor/threema-desktop && pnpm rebuild -r argon2) \
-    && node -e "require('module').createRequire(require('url').pathToFileURL('/app/vendor/threema-desktop/apps/desktop/package.json'))('argon2'); console.log('argon2 native binding loads OK');" \
+    && (cd vendor/threema-desktop && pnpm rebuild -r argon2 better-sqlcipher) \
+    && node -e "const {createRequire}=require('module'); const {pathToFileURL}=require('url'); const req=createRequire(pathToFileURL('/app/vendor/threema-desktop/apps/desktop/package.json')); req('argon2'); const DB=req('better-sqlcipher'); new DB(':memory:').close(); console.log('argon2 + better-sqlcipher native bindings load OK');" \
     && (apt-get purge -y python3 build-essential && apt-get autoremove -y || true) \
     && rm -rf /var/lib/apt/lists/*
 
