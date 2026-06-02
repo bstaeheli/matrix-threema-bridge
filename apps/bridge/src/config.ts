@@ -61,11 +61,13 @@ export async function loadConfig(configPath: string): Promise<BridgeConfig> {
 /**
  * Creates a matcher function based on the allowed_users patterns from config.
  * Supports simple glob patterns: `*` matches any characters within a segment.
- * If no patterns are provided, all users are allowed.
+ * Fail-closed: if no patterns are provided (missing or empty list), no user is
+ * allowed. An open bridge must opt in explicitly with a wildcard such as
+ * `@*:your.domain`.
  */
 export function createAllowedUserMatcher(patterns: readonly string[] | undefined): (matrixUserId: string) => boolean {
   if (patterns === undefined || patterns.length === 0) {
-    return () => true;
+    return () => false;
   }
 
   const regexes = patterns.map((pattern) => {

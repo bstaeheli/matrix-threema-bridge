@@ -133,6 +133,19 @@ async function main(): Promise<void> {
       "Matrix-Threema bridge starting"
     );
 
+    // --- Key-storage password (fail-fast) ---
+    // This secret encrypts every user's Threema key storage at rest. An empty
+    // value would leave identities effectively unencrypted, so refuse to start
+    // rather than silently degrade security.
+    const keyStoragePassword = process.env.THREEMA_KEY_STORAGE_PASSWORD ?? "";
+    if (keyStoragePassword === "") {
+      bootstrapLogger.error(
+        "THREEMA_KEY_STORAGE_PASSWORD is not set. Refusing to start: an empty key-storage password leaves Threema identities unencrypted at rest."
+      );
+      process.exitCode = 1;
+      return;
+    }
+
     // --- Database ---
     const database = await openDatabase(config);
     await database.migrate();
@@ -246,7 +259,7 @@ async function main(): Promise<void> {
     sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
-      keyStoragePasswordForLogin: async () => process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""
+      keyStoragePasswordForLogin: async () => keyStoragePassword
     });
 
     // --- Matrix Bot identity ---
@@ -326,7 +339,7 @@ async function main(): Promise<void> {
         return await sessionManager.getClient(matrixUserId, login.loginId);
       },
       messenger,
-      keyStoragePasswordForUser: async () => process.env.THREEMA_KEY_STORAGE_PASSWORD ?? "",
+      keyStoragePasswordForUser: async () => keyStoragePassword,
       statusForUser: async (matrixUserId) => {
         const status = await sessionManager.getStatus(matrixUserId);
         if (status === undefined) return undefined;
@@ -455,7 +468,8 @@ async function main(): Promise<void> {
       path: "/health",
       authenticate: false,
       handler: (_req, res) => {
-        res.status(200).json({ ok: true, version: BRIDGE_VERSION });
+        // Unauthenticated liveness probe: do not disclose the version here.
+        res.status(200).json({ ok: true });
       }
     });
 

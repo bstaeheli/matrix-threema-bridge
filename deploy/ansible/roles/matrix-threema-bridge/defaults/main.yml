@@ -30,6 +30,14 @@ matrix_threema_bridge_port: 9000
 matrix_threema_bridge_uid: 1000
 matrix_threema_bridge_gid: 1000
 
+# Group that owns registration.yaml. That file holds the AS/HS tokens and is
+# read by the homeserver (Synapse) via a read-only bind mount, so it must be
+# group-readable by a group the Synapse process belongs to. Owning it by the
+# shared matrix group lets us drop world-read (mode 0640) on a secrets file.
+# Defaults to MDAD's matrix group; when running standalone with a Synapse under
+# a different group, override this with that group's name or gid.
+matrix_threema_bridge_registration_group: "{{ matrix_user_groupname | default(matrix_threema_bridge_gid) }}"
+
 # Networking (the key fix for segmented MDAD networks):
 #   - main network = the homeserver (Synapse) network, attached at create time
 #   - additional networks = the Postgres network, attached via `docker network

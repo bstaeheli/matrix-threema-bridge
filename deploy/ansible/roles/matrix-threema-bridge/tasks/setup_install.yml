@@ -27,11 +27,12 @@
   ansible.builtin.template:
     src: "{{ role_path }}/templates/registration.yaml.j2"
     dest: "{{ matrix_threema_bridge_config_path }}/registration.yaml"
-    # World-readable so Synapse (a different container/user) can read it via
-    # its read-only bind mount.
-    mode: "0644"
+    # Contains the AS/HS tokens, so it must NOT be world-readable. Synapse (a
+    # different container/user) reads it via a read-only bind mount, so it is
+    # group-owned by the shared matrix group and group-readable only (0640).
+    mode: "0640"
     owner: "{{ matrix_threema_bridge_uid }}"
-    group: "{{ matrix_threema_bridge_gid }}"
+    group: "{{ matrix_threema_bridge_registration_group }}"
   register: matrix_threema_bridge_registration_result
 
 - name: Ensure matrix-threema-bridge.service is installed

@@ -86,6 +86,11 @@ matrix_synapse_container_additional_volumes:
 > `matrix_synapse_container_additional_volumes` for another service, extend the
 > existing lists instead of redefining them.
 
+> `registration.yaml` holds the AS/HS tokens and is written `0640` (not
+> world-readable), group-owned so Synapse can still read it via the bind mount.
+> See [DEPLOYMENT.md → registration.yaml permissions](../../docs/DEPLOYMENT.md#registrationyaml-permissions-synapse-read-access)
+> for when to override `matrix_threema_bridge_registration_group`.
+
 ## 4. Log in to the image registry on the server (private image)
 
 ```bash
@@ -135,4 +140,5 @@ defaults. The most relevant overrides:
 | `matrix_threema_bridge_container_network` | `matrix_addons_homeserver_container_network` | Main (Synapse) network |
 | `matrix_threema_bridge_container_additional_networks` | Postgres network (auto) | Extra networks attached after create |
 | `matrix_threema_bridge_threema_environment` | `live` | `live` or `sandbox` |
-| `matrix_threema_bridge_allowed_users` | `["@*:{{ matrix_domain }}"]` | Who may use the bridge |
+| `matrix_threema_bridge_allowed_users` | `["@*:{{ matrix_domain }}"]` | Who may use the bridge (empty/unset = **deny all**, fail-closed) |
+| `matrix_threema_bridge_registration_group` | `matrix_user_groupname` (matrix group) | Group that owns `registration.yaml` (`0640`); must be a group Synapse can read as |

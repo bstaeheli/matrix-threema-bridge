@@ -1,330 +1,344 @@
-# Code-Review: matrix-threema-bridge
+# Code Review: matrix-threema-bridge
 
-- **Datum:** 2026-06-02
-- **Reviewter Stand:** `main` @ `08a42d4`
-- **Methode:** Vier sequentielle Passes (Sicherheit → Korrektheit & Stabilität → Wartbarkeit & Qualität → Architektur & Design). Jeder Befund ist mit `Datei:Zeile` verankert; Stellen wurden tatsächlich geöffnet.
-- **Tiefe:** **Review-only — es wird kein Quellcode geändert.** Dieser Bericht ist der einzige Schreibvorgang. Findings + konkrete Fix-Empfehlungen dienen als priorisiertes Backlog für eine spätere, separate Umsetzungsphase.
+- **Date:** 2026-06-02
+- **Reviewed state:** `main` @ `08a42d4`
+- **Method:** Four sequential passes (Security → Correctness & Stability → Maintainability & Quality → Architecture & Design). Every finding is anchored to `file:line`; the locations were actually opened.
+- **Depth:** **Review-only — no source code is changed.** This report was the only write. Findings + concrete fix recommendations serve as a prioritized backlog for a later, separate implementation phase. (Tier 1 has since been implemented — see the resolved callouts below.)
 
 ## Scope
 
-- **In Scope (First-Party):** `apps/bridge/src/**`, `apps/bridge/test/**`, `Dockerfile` + `docker/`, `deploy/ansible/**`, `.forgejo/workflows/**`, Config-/Workspace-Dateien.
-- **Out of Scope:** `vendor/threema-desktop` (Git-Submodule, Upstream third-party). Nur die *Schnittstelle*, die die Bridge nutzt (Kopplung/Drift), wird betrachtet — nicht der Upstream-Code selbst.
+- **In scope (first-party):** `apps/bridge/src/**`, `apps/bridge/test/**`, `Dockerfile` + `docker/`, `deploy/ansible/**`, `.forgejo/workflows/**`, config/workspace files.
+- **Out of scope:** `vendor/threema-desktop` (git submodule, upstream third-party). Only the *interface* the bridge uses (coupling/drift) is considered — not the upstream code itself.
 
-## Severity-Definitionen
+## Severity definitions
 
-| Severity | Bedeutung |
+| Severity | Meaning |
 |---|---|
-| **Critical** | Direkt ausnutzbar, hoher Schaden (z. B. Daten-Leak über Nutzergrenzen, RCE). Sofort beheben. |
-| **High** | Ernste Schwäche, unter realistischen Umständen ausnutzbar/fehlerhaft. Vor Produktion beheben. |
-| **Medium** | Relevantes Risiko/Defekt mit Einschränkungen oder Voraussetzungen. Einplanen. |
-| **Low** | Geringe Auswirkung oder latent (derzeit nicht erreichbar). Aufräumen. |
-| **Info** | Beobachtung/Härtungshinweis, kein konkreter Defekt. |
+| **Critical** | Directly exploitable, high impact (e.g. cross-user data leak, RCE). Fix immediately. |
+| **High** | Serious weakness, exploitable/broken under realistic conditions. Fix before production. |
+| **Medium** | Relevant risk/defect with constraints or preconditions. Schedule it. |
+| **Low** | Low impact or latent (not currently reachable). Clean up. |
+| **Info** | Observation/hardening note, no concrete defect. |
 
 ## Summary
 
-| Schwerpunkt | Critical | High | Medium | Low | Info | Σ |
+| Area | Critical | High | Medium | Low | Info | Σ |
 |---|---|---|---|---|---|---|
-| Sicherheit (SEC) | 0 | 2 | 3 | 3 | 1 | 9 |
-| Korrektheit & Stabilität (COR) | 0 | 1 | 4 | 2 | 0 | 7 |
-| Wartbarkeit & Qualität (QUA) | 0 | 0 | 2 | 3 | 0 | 5 |
-| Architektur & Design (ARC) | 0 | 1 | 4 | 2 | 0 | 7 |
+| Security (SEC) | 0 | 2 | 3 | 3 | 1 | 9 |
+| Correctness & Stability (COR) | 0 | 1 | 4 | 2 | 0 | 7 |
+| Maintainability & Quality (QUA) | 0 | 0 | 2 | 3 | 0 | 5 |
+| Architecture & Design (ARC) | 0 | 1 | 4 | 2 | 0 | 7 |
 | **Σ** | **0** | **4** | **13** | **10** | **1** | **28** |
 
-> Keine Critical-Findings. Die 4 High-Punkte sind 3 Konfigurations-/Fail-open-Schwächen (SEC) und ein Lifecycle-Designdefekt (COR-01/ARC-01, derselbe Wurzelgrund). Das Kern-Isolationsmodell auf Inhaltsebene ist solide.
+> No critical findings. The 4 high-severity items are 3 configuration/fail-open weaknesses (SEC) and one lifecycle design defect (COR-01/ARC-01, the same root cause). The core isolation model at the content layer is solid.
 
 ---
 
-## Pass 1 — Sicherheit
+## Pass 1 — Security
 
-### [SEC-01] Zugangskontrolle ist „fail-open" bei fehlender/leerer `allowed_users`            Severity: High
+### [SEC-01] Access control is "fail-open" when `allowed_users` is missing/empty            Severity: High
 
-- **Datei:** `apps/bridge/src/config.ts:66-77`; Default-Matcher in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts` (`isAllowedUser` ~Zeile 64/81)
-- **Befund:** `createAllowedUserMatcher` liefert `() => true`, wenn die Pattern-Liste `undefined` **oder leer** ist. Fehlt der Block `bridge.allowed_users` in der Config (oder wird er versehentlich leer gerendert), erlaubt die Bridge **jeden** Matrix-Nutzer.
-- **Auswirkung:** Bei weggelassener/leerer Allowlist kann jeder beliebige (auch föderierte) Matrix-Account die Bridge ansprechen, ein Threema-Pairing starten und Ressourcen/Sessions anlegen. Die Beispiel- und Ansible-Configs setzen `allowed_users` zwar (z. B. `@*:domain`), aber das Weglassen scheitert **still** offen statt geschlossen.
-- **Empfehlung:** Fail-closed: leere/undefinierte Liste → **deny all**. Ein offener Betrieb sollte einen expliziten Wildcard (`@*:domain`) erfordern, niemals das Fehlen der Einstellung. Optional beim Start eine Warnung loggen, wenn ein Wildcard aktiv ist.
+> ✅ **Resolved** (Tier 1, branch `fix/tier1-hardening`): `createAllowedUserMatcher` is now fail-closed — an empty/missing list denies all. Tests updated.
 
-### [SEC-02] Globales, geteiltes Key-Storage-Passwort mit Leer-Fallback            Severity: High
+- **File:** `apps/bridge/src/config.ts:66-77`; default matcher in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts` (`isAllowedUser`, ~lines 64/81)
+- **Finding:** `createAllowedUserMatcher` returns `() => true` when the pattern list is `undefined` **or empty**. If the `bridge.allowed_users` block is missing from the config (or accidentally rendered empty), the bridge allows **every** Matrix user.
+- **Impact:** With an omitted/empty allowlist, any (even federated) Matrix account can use the bridge, start a Threema pairing, and create resources/sessions. The example and Ansible configs do set `allowed_users` (e.g. `@*:domain`), but omitting it fails **open silently** instead of closed.
+- **Recommendation:** Fail-closed: an empty/undefined list → **deny all**. An open deployment should require an explicit wildcard (`@*:domain`), never the absence of the setting. Optionally log a warning at startup when a wildcard is active.
 
-- **Datei:** `apps/bridge/src/main.ts:249` und `apps/bridge/src/main.ts:329` — `process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""`
-- **Befund:** Das Passwort für die Threema-Keystorage **aller** Nutzer kommt aus einer einzigen Umgebungsvariable; ist sie nicht gesetzt, wird der **leere String** verwendet. Die Argon2-Ableitung über ein leeres Passwort macht die Keystorage praktisch ungeschützt.
-- **Auswirkung:** (1) Ein einziges kompromittiertes Secret entsperrt die Threema-Identitäten **sämtlicher** Bridge-Nutzer — das untergräbt die ansonsten saubere Pro-Nutzer-Isolation genau beim sensibelsten Material (private Threema-Keys). (2) Ohne gesetzte Variable liegen die Identitäten effektiv **unverschlüsselt** at-rest im Profilverzeichnis.
-- **Empfehlung:** Pro Login ein zufälliges Secret erzeugen und sicher ablegen (DB-Spalte/Secret-Store), statt eines globalen Werts. Beim leeren Passwort den Start **verweigern** oder zumindest laut warnen; niemals auf `""` defaulten.
+### [SEC-02] Global shared key-storage password with empty fallback            Severity: High
 
-### [SEC-03] `registration.yaml` mit AS/HS-Token wird host-weltlesbar geschrieben (0644)            Severity: High
+> ✅ **Partially resolved** (Tier 1, branch `fix/tier1-hardening`): an empty `THREEMA_KEY_STORAGE_PASSWORD` now causes a fail-fast (start refused). The refactor to a **per-login secret** (instead of a global value) is still outstanding.
 
-- **Datei:** `deploy/ansible/roles/matrix-threema-bridge/tasks/setup_install.yml:32` (mode `0644`); Template `deploy/ansible/roles/matrix-threema-bridge/templates/registration.yaml.j2:9-10` bettet `as_token`/`hs_token` ein
-- **Befund:** Die `registration.yaml` enthält naturgemäß `as_token` und `hs_token`, wird aber mit Modus `0644` (weltlesbar) auf den Host geschrieben — während die `config.yaml` korrekt `0640` erhält (`setup_install.yml:21`).
-- **Auswirkung:** Jeder lokale Account auf dem Host kann die AppService-Tokens lesen. Mit dem `as_token` lässt sich die Bridge vollständig impersonieren (Nachrichten als beliebiger Ghost senden, Events lesen); der `hs_token` erlaubt das Fälschen von Homeserver→AS-Transaktionen.
-- **Empfehlung:** Modus auf `0640` (oder `0600`) setzen, Eigentümer = Bridge-uid (1000), analog zur `config.yaml`.
+- **File:** `apps/bridge/src/main.ts:249` and `apps/bridge/src/main.ts:329` — `process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""`
+- **Finding:** The password for **all** users' Threema key storage comes from a single environment variable; if unset, the **empty string** is used. Deriving via Argon2 over an empty password leaves the key storage effectively unprotected.
+- **Impact:** (1) A single compromised secret unlocks the Threema identities of **all** bridge users — undermining the otherwise clean per-user isolation exactly at the most sensitive material (private Threema keys). (2) Without the variable set, identities are effectively **unencrypted** at rest in the profile directory.
+- **Recommendation:** Generate a random per-login secret and store it securely (DB column/secret store) instead of a global value. **Refuse** to start on an empty password, or at least warn loudly; never default to `""`.
 
-### [SEC-04] AppService-Namespace-Regex zu breit / nicht domain-verankert            Severity: Medium
+### [SEC-03] `registration.yaml` with AS/HS tokens is written host-world-readable (0644)            Severity: High
 
-- **Datei:** `apps/bridge/src/matrix/MatrixAppServiceRegistration.ts:46-47`; gespiegelt in `deploy/ansible/roles/matrix-threema-bridge/templates/registration.yaml.j2:15-18`
-- **Befund:** Die User-Namespaces lauten `@threema_.*` (exclusive) und `@<senderLocalpart>:.*` (non-exclusive). Beide sind weder auf die Homeserver-Domain noch am Ende verankert (`$` fehlt). `@threema_.*` beansprucht damit `@threema_*`-Localparts auf **allen** Domains.
-- **Auswirkung:** Über-Beanspruchung: Der exklusive Anspruch ist nicht auf den lokalen HS begrenzt und kann mit anderen Bridges kollidieren; unverankerte `.*`-Muster matchen mehr als beabsichtigt. In der Praxis routet Synapse zwar nur für die eigene Domain, der Registrierungseintrag ist aber dennoch zu weit und semantisch falsch.
-- **Empfehlung:** Auf Domain und Ende verankern, z. B. `@threema_.*:your\.domain$` (Domain escapen). Generator (`createMatrixAppServiceRegistration`) und Ansible-Template gemeinsam anpassen; Domain als Option durchreichen.
+> ✅ **Resolved** (Tier 1, branch `fix/tier1-hardening`): mode is now `0640`, group-owned via `matrix_threema_bridge_registration_group` (default: MDAD's `matrix` group) so Synapse can still read it. Documented in `docs/DEPLOYMENT.md`.
 
-### [SEC-05] Logging im Headless-Runtime umgeht die Pino-Redaction            Severity: Medium
+- **File:** `deploy/ansible/roles/matrix-threema-bridge/tasks/setup_install.yml:32` (mode `0644`); template `deploy/ansible/roles/matrix-threema-bridge/templates/registration.yaml.j2:9-10` embeds `as_token`/`hs_token`
+- **Finding:** `registration.yaml` inherently contains `as_token` and `hs_token`, yet is written with mode `0644` (world-readable) to the host — while `config.yaml` correctly gets `0640` (`setup_install.yml:21`).
+- **Impact:** Any local account on the host can read the AppService tokens. With the `as_token` the bridge can be fully impersonated (send messages as any ghost, read events); the `hs_token` allows forging homeserver→AS transactions.
+- **Recommendation:** Set mode to `0640` (or `0600`), owner = bridge uid (1000), analogous to `config.yaml`.
 
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` — u. a. Blob-URL-Log `:309`, DGID-Capture/Log `:805-816`, Device-IDs `:793-799`, diverse `console.info/debug/warn` im Virtual-Source
-- **Befund:** Der gebündelte Headless-Runtime nutzt durchgängig `console.*`. Diese Ausgaben laufen **nicht** durch die in `main.ts:52-68` definierte Pino-Redaction-Allowlist. Geloggt werden u. a. die DGID (64-stelliger Hex-Device-Group-Identifier), Device-IDs, (teil-)maskierte Blob-URLs und Kontakt-Identitäten.
-- **Auswirkung:** Sensible Identifier landen unabhängig von der Redaction-Konfiguration auf stdout; in `format: json`-Produktionslogs werden sie persistiert und sind aggregierbar. Schwächt die Vertraulichkeit der Geräte-/Identitätsmetadaten.
-- **Empfehlung:** Runtime-Logging über die ohnehin injizierte Logger-Factory bzw. eine redaction-fähige Senke leiten; DGID/Device-IDs/URLs nicht auf `info` loggen, sondern auf `debug` und/oder maskiert.
+### [SEC-04] AppService namespace regex too broad / not domain-anchored            Severity: Medium
 
-### [SEC-06] Latenter Path-Traversal in der Profilpfad-Auflösung            Severity: Low
+- **File:** `apps/bridge/src/matrix/MatrixAppServiceRegistration.ts:46-47`; mirrored in `deploy/ansible/roles/matrix-threema-bridge/templates/registration.yaml.j2:15-18`
+- **Finding:** The user namespaces are `@threema_.*` (exclusive) and `@<senderLocalpart>:.*` (non-exclusive). Neither is anchored to the homeserver domain nor at the end (`$` missing). `@threema_.*` thus claims `@threema_*` localparts on **all** domains.
+- **Impact:** Over-claiming: the exclusive claim is not limited to the local HS and can collide with other bridges; unanchored `.*` patterns match more than intended. In practice Synapse only routes for its own domain, but the registration entry is still too broad and semantically wrong.
+- **Recommendation:** Anchor to domain and end, e.g. `@threema_.*:your\.domain$` (escape the domain). Adjust the generator (`createMatrixAppServiceRegistration`) and the Ansible template together; thread the domain through as an option.
 
-- **Datei:** `apps/bridge/src/storage/profile-paths.ts:9` (`path.resolve(profileRoot, loginId)` ohne Containment-Check); Aufnahme caller-gelieferter `loginId` in `apps/bridge/src/storage/SqlUserLoginStore.ts:75`
-- **Befund:** Der Resolver verkettet `profileRoot` mit der `loginId` ohne Prüfung, dass das Ergebnis innerhalb von `profileRoot` bleibt. `createUserLogin` akzeptiert eine optionale, von außen gelieferte `loginId`.
-- **Auswirkung:** Derzeit **nicht erreichbar**: produktiv wird `loginId` via `createLoginId` als `sha256/base64url`(22 Zeichen) erzeugt (`user-logins.ts:42-44`) — der Zeichensatz `[A-Za-z0-9_-]` enthält weder `.` noch `/`. Käme künftig eine angreiferbeeinflusste `loginId` an den Resolver, würde `../` aus `profileRoot` ausbrechen.
-- **Empfehlung:** `loginId`-Zeichensatz validieren und nach `path.resolve` per `path.relative(profileRoot, resolved)`-Containment-Check absichern (keine `..`-Segmente, kein absoluter Re-Root).
+### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium
 
-### [SEC-07] Dedup nur über Threema-Message-ID, nicht nutzer-/login-skopiert            Severity: Low
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` — among others the blob-URL log `:309`, DGID capture/log `:805-816`, device IDs `:793-799`, various `console.info/debug/warn` in the virtual source
+- **Finding:** The bundled headless runtime uses `console.*` throughout. These outputs do **not** go through the Pino redaction allowlist defined in `main.ts:52-68`. Logged items include the DGID (64-char hex device-group identifier), device IDs, (partially) masked blob URLs, and contact identities.
+- **Impact:** Sensitive identifiers land on stdout regardless of the redaction config; in `format: json` production logs they are persisted and can be aggregated. Weakens the confidentiality of device/identity metadata.
+- **Recommendation:** Route runtime logging through the already-injected logger factory or a redaction-aware sink; do not log DGID/device IDs/URLs at `info`, but at `debug` and/or masked.
 
-- **Datei:** `apps/bridge/src/storage/SqlBridgeEventStore.ts:66-72` (`hasEventForThreemaMessage` ohne `owner`/`login`-Filter); `listEvents` `:47-54` (global, unskopiert)
-- **Befund:** Die Dedup-Prüfung beim Backfill (`main.ts:487`) fragt nur nach `threema_message_id`. Diese IDs sind client-seitig zufällige u64-Werte (siehe Generierung in `HeadlessBackendRuntimeLoader.ts:863-865`). `listEvents()` liefert zudem alle Events ohne Owner-Filter (aktuell nicht extern exponiert).
-- **Auswirkung:** Theoretische Cross-User-Kollision einer Message-ID könnte eine legitime eingehende Nachricht eines **anderen** Nutzers unterdrücken. Geringe Wahrscheinlichkeit, aber eine Isolations-/Skopierungslücke; `listEvents` wäre bei künftiger Nutzung ein Daten-Leak-Pfad.
-- **Empfehlung:** Dedup auf `(owner_matrix_user_id, login_id, threema_message_id)` skopieren; jede Listing-API vor Exponierung mit Owner-Filter versehen.
+### [SEC-06] Latent path traversal in profile path resolution            Severity: Low
 
-### [SEC-08] Unauthentifizierter Health-Endpoint gibt Versionsinfo preis            Severity: Low
+- **File:** `apps/bridge/src/storage/profile-paths.ts:9` (`path.resolve(profileRoot, loginId)` without a containment check); ingestion of a caller-supplied `loginId` in `apps/bridge/src/storage/SqlUserLoginStore.ts:75`
+- **Finding:** The resolver joins `profileRoot` with `loginId` without verifying the result stays inside `profileRoot`. `createUserLogin` accepts an optional, externally supplied `loginId`.
+- **Impact:** Currently **not reachable**: in production `loginId` is generated via `createLoginId` as `sha256/base64url` (22 chars) (`user-logins.ts:42-44`) — the charset `[A-Za-z0-9_-]` contains neither `.` nor `/`. If an attacker-influenced `loginId` ever reached the resolver, `../` would escape `profileRoot`.
+- **Recommendation:** Validate the `loginId` charset and, after `path.resolve`, enforce containment via a `path.relative(profileRoot, resolved)` check (no `..` segments, no absolute re-root).
 
-- **Datei:** `apps/bridge/src/main.ts:453-459` — `/health`, `authenticate: false`, Response `{ ok: true, version: BRIDGE_VERSION }`
-- **Befund:** Der Health-Check ist bewusst unauthentifiziert (sinnvoll für Liveness-Probes), gibt aber die exakte Bridge-Version zurück.
-- **Auswirkung:** Unauthentifizierte Versionspreisgabe erleichtert gezielte Angriffe gegen bekannte Schwachstellen einer Version. Geringe Auswirkung.
-- **Empfehlung:** In der unauthentifizierten Antwort nur `{ ok: true }` zurückgeben; Version hinter Auth legen oder ganz weglassen.
+### [SEC-07] Dedup keyed only by Threema message ID, not scoped per user/login            Severity: Low
 
-### [SEC-09] Direkter Blob-Download-Fallback nutzt Standard-TLS ohne Pinning            Severity: Info
+- **File:** `apps/bridge/src/storage/SqlBridgeEventStore.ts:66-72` (`hasEventForThreemaMessage` without an `owner`/`login` filter); `listEvents` `:47-54` (global, unscoped)
+- **Finding:** The dedup check during backfill (`main.ts:487`) queries only by `threema_message_id`. These IDs are client-side random u64 values (see generation in `HeadlessBackendRuntimeLoader.ts:863-865`). `listEvents()` additionally returns all events without an owner filter (currently not exposed externally).
+- **Impact:** A theoretical cross-user collision of a message ID could suppress a legitimate inbound message of **another** user. Low probability, but an isolation/scoping gap; `listEvents` would be a data-leak path if used in the future.
+- **Recommendation:** Scope dedup to `(owner_matrix_user_id, login_id, threema_message_id)`; add an owner filter to any listing API before exposing it.
 
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:280-370` (`directBlobDownload`, `httpsGet` `:315`)
-- **Befund:** Wenn der interne Blob-Download im Headless-Modus hängt, lädt ein Fallback den verschlüsselten Blob direkt vom Threema-Blob-Mirror per `https.get` (System-CA, kein Pinning) und entschlüsselt ihn in-memory via `tweetnacl.secretbox` (Nonce 24 Bytes, letztes Byte `1`).
-- **Auswirkung:** Gering: Die Nutzlast ist Ende-zu-Ende per NaCl verschlüsselt — ein MITM auf der TLS-Schicht erhielte nur Ciphertext; der Schlüssel stammt aus dem (bereits entschlüsselten) Message-View. Positiv: Medien werden **in-memory** verarbeitet, keine Temp-Dateien. Timeouts (30 s/5 s/15 s) sind gesetzt.
-- **Empfehlung:** Als bewussten Fallback dokumentieren; akzeptabel. Optional erwägen, den Fallback hinter ein Config-Flag zu legen.
+### [SEC-08] Unauthenticated health endpoint discloses version info            Severity: Low
 
-### Positives / Stärken (Sicherheit)
+> ✅ **Resolved** (Tier 1, branch `fix/tier1-hardening`): `/health` now returns only `{ ok: true }`, no version.
 
-- **Parameterisierte SQL durchgängig:** alle `Sql*Store`-Klassen nutzen `?`-Platzhalter, keine String-Konkatenation (`SqlUserLoginStore.ts`, `SqlRemoteUserStore.ts`, `SqlBridgeEventStore.ts`, `SqlPortalStore.ts`).
-- **Owner-skopierte Datenmodelle:** `remote_users`, `portals`, `bridge_state` haben zusammengesetzte Primärschlüssel **inkl.** `owner_matrix_user_id` (`schema.ts:14-53`); Lese-/Schreibpfade filtern konsistent nach Owner+Login.
-- **Doppelte Ownership-Durchsetzung:** Matrix→Threema-Send prüft `event.sender === portal.ownerMatrixUserId` (`AppServiceTextMessageRouter.ts:95-97`); Session-Zugriffe gehen über `#requireOwnedLogin` (`BridgeSessionManager.ts:188-194`).
-- **Ghost-Localpart-Sanitisierung:** `sanitizeLocalpart` in `remote-users.ts` beschränkt auf `[a-z0-9._=-]`.
-- **Echo-Schutz:** `suppressEcho` + Bot/Ghost-Sender-Filter (`MatrixAppServiceRuntime.handleMatrixEvent`), plus Outbound-Filter (`direction === 1`) im Headless-Runtime.
-- **AS-Auth an Library delegiert:** `hs_token`-Verifikation eingehender Transaktionen übernimmt `matrix-appservice-bridge`.
-- **Sichere Laufzeit-Artefakte:** esbuild-Runtime-Bundle wird in ein `mkdtemp`-Verzeichnis geschrieben und im `finally` wieder entfernt (`HeadlessBackendRuntimeLoader.ts:146-156`).
-- **Redaction-Allowlist** für Tokens, DB-URI, `joinUri`, `qrCode.*` vorhanden (`main.ts:52-68`).
-- **Infra-Härtung:** Container läuft als Non-Root (`Dockerfile:146`, `USER node`, uid 1000); keine Secrets ins Image gebacken; `validate_config.yml` erzwingt nicht-leere Tokens/DB-Passwort; `config.yaml` `0640`.
+- **File:** `apps/bridge/src/main.ts:453-459` — `/health`, `authenticate: false`, response `{ ok: true, version: BRIDGE_VERSION }`
+- **Finding:** The health check is intentionally unauthenticated (reasonable for liveness probes), but returns the exact bridge version.
+- **Impact:** Unauthenticated version disclosure facilitates targeted attacks against known weaknesses of a version. Low impact.
+- **Recommendation:** Return only `{ ok: true }` in the unauthenticated response; put the version behind auth or omit it entirely.
 
----
+### [SEC-09] Direct blob-download fallback uses default TLS without pinning            Severity: Info
 
-### [COR-01] Sessions werden nie wirklich beendet (`stop()` ist No-op) → „Duplicate connection" bei Reconnect/Neustart            Severity: High
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:280-370` (`directBlobDownload`, `httpsGet` `:315`)
+- **Finding:** When the internal blob download hangs in headless mode, a fallback fetches the encrypted blob directly from the Threema blob mirror via `https.get` (system CA, no pinning) and decrypts it in-memory via `tweetnacl.secretbox` (24-byte nonce, last byte `1`).
+- **Impact:** Low: the payload is end-to-end NaCl-encrypted — a MITM at the TLS layer would only get ciphertext; the key comes from the (already decrypted) message view. Positive: media is processed **in-memory**, no temp files. Timeouts (30s/5s/15s) are set.
+- **Recommendation:** Document as a deliberate fallback; acceptable. Optionally consider gating the fallback behind a config flag.
 
-- **Datei:** `apps/bridge/src/session/BridgeSessionManager.ts:248-250` (`UserBridgeSession.stop()` setzt nur `#status = "stopped"`); Reuse derselben Session in `:196-205` (`#getOrCreateSession`); Reconnect-Pfad `:90-94`; `start()`-Early-Return `:223-226`; Trigger in `apps/bridge/src/main.ts:234-243`. Der zugrunde liegende Client (`ThreemaBridgeClient`/`ThreemaDesktopAdapter`) hat **keine** `disconnect()`-Methode.
-- **Befund:** `stop()` markiert die Session nur als gestoppt, schließt aber **weder** die Threema-Backend-Verbindung **noch** entsorgt es die geladene Identität. `reconnectSession()` ruft `stopSession()` → `startSession()`; weil dieselbe `UserBridgeSession`-Instanz im `#sessions`-Map verbleibt und wieder verwendet wird, ruft `start()` erneut `loadExistingIdentity()` auf demselben Client auf → es entsteht eine **zweite** Backend-Verbindung, während die erste noch lebt.
-- **Auswirkung:** Threema lehnt die Zweitverbindung ab (`code=4112 Duplicate connection`, DESK-487). Der `onConnectionError`-Handler (`main.ts:234-243`) löst daraufhin nach 5 s **erneut** einen Reconnect aus, der wieder eine Duplicate-Connection erzeugt → **Endlos-Flap-Schleife**. Dasselbe Muster beim Neustart: Da beim Shutdown nicht sauber getrennt wird (siehe COR-07), hält der Threema-Server die alte Geräteverbindung noch, und `startStoredSessions()` läuft in dieselbe Kollision. Dies ist der in `PROJECTPLAN.md` notierte Known-Issue — hier mit Wirkkette bestätigt.
-- **Empfehlung:** Eine echte `disconnect()`/`dispose()`-Operation auf dem `ThreemaBridgeClient` einführen, die den Backend-Endpoint/die Connection schließt und die WASM-/Endpoint-Ressourcen freigibt; `UserBridgeSession.stop()` muss sie **awaiten** und den Status erst danach setzen. Beim Reconnect entweder die Session aus `#sessions` entfernen und einen **frischen** Client bauen, oder den Client explizit erst trennen, bevor neu verbunden wird. Reconnect mit Backoff + Obergrenze versehen, um die Flap-Schleife zu kappen.
+### Positives / strengths (Security)
 
-### [COR-02] `unhandledRejection`-Listener akkumulieren pro Identity-Load            Severity: Medium
-
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:833-846`
-- **Befund:** Jeder `loadExistingIdentity`-Aufruf registriert via `process.on('unhandledRejection', connectionErrorHandler)` einen neuen prozessweiten Handler. Dieser entfernt sich selbst **nur**, wenn die abgelehnte Rejection als Connection-Fehler erkannt wird. Bei jedem Reconnect/Reload (siehe COR-01) kommt ein weiterer Handler hinzu; nicht-passende Rejections lassen alle alten Handler installiert.
-- **Auswirkung:** Listener-Leak mit `MaxListenersExceededWarning`; bei einer einzelnen passenden Rejection feuern **mehrere** stale Handler → mehrfach parallel ausgelöste Reconnects, was die Flap-Schleife aus COR-01 verstärkt.
-- **Empfehlung:** Genau **einen** prozessweiten Handler registrieren (z. B. im Loader-Konstruktor), oder den vorherigen Handler vor dem Hinzufügen entfernen und die Handler-Lebensdauer an die Session koppeln (Entfernen in `stop()`).
-
-### [COR-03] `unhandledRejection` im Hauptprozess wird verschluckt (kein Exit), inkonsistent zu `uncaughtException`            Severity: Medium
-
-- **Datei:** `apps/bridge/src/main.ts:580-582` (nur Fatal-Log) gegenüber `:576-578` (`uncaughtException` → `process.exit(1)`)
-- **Befund:** Eine unbehandelte Promise-Rejection wird lediglich geloggt; der Prozess läuft in potenziell inkonsistentem Zustand weiter. `uncaughtException` hingegen beendet den Prozess. Node beendet sich seit v15 bei `unhandledRejection` standardmäßig — hier wird das bewusst unterdrückt.
-- **Auswirkung:** Nach einer unbehandelten Rejection (z. B. fehlgeschlagener DB-Write mit halbfertigem State) arbeitet die Bridge halb-defekt weiter, statt sich vom Orchestrator neu starten zu lassen — Fehler werden maskiert. Zusätzlich subtile Wechselwirkung mit dem Connection-Error-Handler (COR-02), der ebenfalls auf `unhandledRejection` lauscht.
-- **Empfehlung:** Policy explizit festlegen: entweder als fatal behandeln (sauber loggen → `exit`, Restart dem Orchestrator überlassen) oder gezielt typisiert behandeln. Die Abweichung zu `uncaughtException` dokumentieren bzw. angleichen.
-
-### [COR-04] Race bei Erstkontakt: gleichzeitige Nachrichten erzeugen doppelte Räume / verworfene Nachricht            Severity: Medium
-
-- **Datei:** `apps/bridge/src/matrix/ThreemaIncomingTextRouter.ts:280-318` (`#ensureGhostAndPortal`) und `:320-348` (Gruppen-Variante); `createPortal` Check-then-Insert in `apps/bridge/src/storage/SqlPortalStore.ts:55-61`
-- **Befund:** `#ensureGhostAndPortal` macht `getPortalByConversation` → falls leer `#createDirectPortal`. Treffen zwei Nachrichten derselben **neuen** Konversation nebenläufig ein, sehen beide „kein Portal", rufen beide `ensureDirectRoom` (→ **zwei** Matrix-Räume) und dann `createPortal`. Der zweite `createPortal` wirft `DuplicatePortalError`, der hier **nicht** abgefangen wird (anders als im Recovery-Pfad `#sendWithPortalRecovery:264-275`) → die Exception propagiert nach `main.ts` und die Nachricht wird verworfen.
-- **Auswirkung:** Verwaiste Matrix-Räume (einer ohne Portal-Eintrag) und eine als Fehler geloggte, **nicht zugestellte** Nachricht. Threema liefert pro Verbindung weitgehend seriell, daher mittleres Risiko — aber Backfill (async IIFE) und Live-Dispatch laufen gleichzeitig.
-- **Empfehlung:** Pro Konversation serialisieren (In-Memory-Mutex keyed auf `threemaConversationId`), **oder** `DuplicatePortalError` in `#ensureGhostAndPortal` abfangen und das Portal neu laden (wie im Recovery-Pfad bereits umgesetzt). Idealerweise den DB-Portal-Eintrag reservieren, **bevor** der Matrix-Raum erstellt wird, um verwaiste Räume zu vermeiden.
-
-### [COR-05] Kein Dedup-Schutz auf dem Matrix→Threema-Pfad (Redelivery → Doppel-Sendung)            Severity: Medium
-
-- **Datei:** `apps/bridge/src/matrix/AppServiceTextMessageRouter.ts:89-111`; Gegenstück mit Dedup auf Threema→Matrix: `apps/bridge/src/main.ts:487`
-- **Befund:** `routeMatrixEvent` sendet zuerst an Threema und ruft **danach** `recordEvent`, prüft aber **nie**, ob `event.eventId` bereits verarbeitet wurde. Es existiert keine `hasEventForMatrixMessage`-Abfrage (im Gegensatz zum eingehenden Pfad, der `hasEventForThreemaMessage` nutzt). Die Dedup gegen Transaktions-Wiederholungen liegt allein bei `matrix-appservice-bridge`.
-- **Auswirkung:** Wird ein Matrix-Event erneut zugestellt (Transaktions-Retry über einen Neustart hinweg oder ein Library-Edge-Case), wird es **erneut** an Threema gesendet (doppelte Threema-Nachricht). Risiko abhängig vom Txn-Store der Library.
-- **Empfehlung:** Vor dem Senden `events` auf existierende `matrix_event_id` prüfen (z. B. neue `hasEventForMatrixMessage`-Methode) und überspringen — oder die Annahme „Library dedupliziert" explizit dokumentieren und absichern.
-
-### [COR-06] Dedup-Fenster zwischen Backfill und Live-Dispatch ist nicht atomar            Severity: Low
-
-- **Datei:** `apps/bridge/src/main.ts:474-547` (Backfill als `void`-IIFE, läuft parallel zum Live-`onIncomingMessage`); Dedup-Check `:487`; kein stützender Unique-Index in `apps/bridge/src/storage/schema.ts:37-45`
-- **Befund:** Backfill und Live-Zustellung laufen gleichzeitig. Die Dedup ist Check-then-Route-then-Record (`hasEventForThreemaMessage` → routen → `recordEvent`) und **nicht** atomar: Eine Live-Nachricht und ihre per Backfill nachgeladene Kopie können beide den Check passieren, bevor eine von beiden `recordEvent` schreibt → doppelte Zustellung nach Matrix. `recordEvent` erfolgt zudem nur nach erfolgreichem Send; bei Send-Fehler kein Marker → nächster Backfill sendet erneut (akzeptabler Retry, aber ohne Obergrenze).
-- **Auswirkung:** Seltene Duplikat-Nachrichten in Matrix beim Start. Gering.
-- **Empfehlung:** Idempotenz über einen Unique-Index auf `events(owner_matrix_user_id, login_id, threema_message_id, direction)` erzwingen und `recordEvent` zur Dedup-Autorität machen (Insert-or-ignore), statt sich auf den Read-Check zu verlassen.
-
-### [COR-07] Graceful Shutdown schließt weder HTTP-Listener noch trennt es Threema sauber            Severity: Low
-
-- **Datei:** `apps/bridge/src/main.ts:549-568` (Shutdown-Tasks + Signal-Handler); `stopAllSessions` → `session.stop()` (No-op, siehe COR-01) in `apps/bridge/src/session/BridgeSessionManager.ts:118-125`
-- **Befund:** Die Shutdown-Tasks sind `stop-threema-sessions` (ruft das No-op `stop()`) und `close-database`. Der AppService-HTTP-Listener wird nicht geschlossen, laufende Backfill-IIFEs werden weder abgewartet noch abgebrochen, und die Threema-Verbindungen werden nicht aktiv getrennt — sie sterben erst mit `process.exit(0)`.
-- **Auswirkung:** Da die Geräteverbindung nicht sauber abgemeldet wird, hält der Threema-Server sie noch für eine Weile → der nächste Start kollidiert mit „Duplicate connection" bis zum serverseitigen Timeout (direkte Ursache der Wirkkette in COR-01).
-- **Empfehlung:** Echtes `disconnect()` im Shutdown (siehe COR-01); HTTP-Listener schließen; in-flight Routing/Backfill verfolgen und mit beschränktem Timeout settlen, bevor `exit`.
-
-### Positives / Stärken (Korrektheit & Stabilität)
-
-- **Fehler-Isolation pro Nachricht:** Sowohl Live-Dispatch (`main.ts:204-228`) als auch Backfill-Schleife (`:485-540`) kapseln jede Nachricht in `try/catch` — eine fehlerhafte Nachricht killt nicht die ganze Session.
-- **Stale-Portal-Recovery:** `#sendWithPortalRecovery` (`ThreemaIncomingTextRouter.ts:250-278`) erkennt `M_FORBIDDEN` (Ghost aus Raum entfernt), löscht das Portal, baut den Raum neu auf und behandelt dabei einen nebenläufigen `DuplicatePortalError` korrekt durch Re-Fetch.
-- **Backfill mit Dedup + Ordering:** nutzt `hasEventForThreemaMessage` und sortiert nach `receivedAt` (`HeadlessBackendRuntimeLoader.ts:574`).
-- **Echo-Schutz auf beiden Ebenen:** Outbound-Filter `direction === 1` im Runtime + Bot/Ghost-Sender-Filter im `MatrixAppServiceRuntime`.
-- **Shutdown-Framework:** `GracefulShutdown` führt Tasks in umgekehrter Reihenfolge aus, fängt Fehler je Task einzeln und verhindert das Hinzufügen nach Start (`GracefulShutdown.ts`).
-- **Signal-Abdeckung:** `SIGTERM`/`SIGINT`/`SIGABRT` werden behandelt; `uncaughtException` führt zum sauberen Exit.
+- **Parameterized SQL throughout:** all `Sql*Store` classes use `?` placeholders, no string concatenation (`SqlUserLoginStore.ts`, `SqlRemoteUserStore.ts`, `SqlBridgeEventStore.ts`, `SqlPortalStore.ts`).
+- **Owner-scoped data models:** `remote_users`, `portals`, `bridge_state` have composite primary keys **including** `owner_matrix_user_id` (`schema.ts:14-53`); read/write paths filter consistently by owner+login.
+- **Dual ownership enforcement:** Matrix→Threema send checks `event.sender === portal.ownerMatrixUserId` (`AppServiceTextMessageRouter.ts:95-97`); session access goes through `#requireOwnedLogin` (`BridgeSessionManager.ts:188-194`).
+- **Ghost localpart sanitization:** `sanitizeLocalpart` in `remote-users.ts` restricts to `[a-z0-9._=-]`.
+- **Echo protection:** `suppressEcho` + bot/ghost sender filters (`MatrixAppServiceRuntime.handleMatrixEvent`), plus an outbound filter (`direction === 1`) in the headless runtime.
+- **AS auth delegated to the library:** `hs_token` verification of inbound transactions is handled by `matrix-appservice-bridge`.
+- **Safe runtime artifacts:** the esbuild runtime bundle is written into an `mkdtemp` directory and removed again in `finally` (`HeadlessBackendRuntimeLoader.ts:146-156`).
+- **Redaction allowlist** for tokens, DB URI, `joinUri`, `qrCode.*` is present (`main.ts:52-68`).
+- **Infra hardening:** the container runs as non-root (`Dockerfile:146`, `USER node`, uid 1000); no secrets baked into the image; `validate_config.yml` enforces non-empty tokens/DB password; `config.yaml` is `0640`.
 
 ---
 
-**Teststand (geerdet):** `pnpm test:bridge` → **105 Tests, 104 pass / 0 fail / 1 skipped**; `pnpm build:bridge` (`tsc --noEmit`-äquivalent) sauber. 25 Testdateien unter `apps/bridge/test/`.
+## Pass 2 — Correctness & Stability
 
-### [QUA-01] Kein Linter/Formatter im First-Party-Workspace            Severity: Medium
+### [COR-01] Sessions are never really stopped (`stop()` is a no-op) → "Duplicate connection" on reconnect/restart            Severity: High
 
-- **Datei:** keine `eslint.config.*` / `.eslintrc*` / `.prettierrc*` im First-Party-Baum vorhanden; `package.json` (root) und `apps/bridge/package.json:9-13` haben **keine** `lint`/`format`-Scripts; CI (`.forgejo/workflows/docker.yml`) führt nur `build:bridge` + `test:bridge` aus (Zeilen 72/75), keinen Lint-Schritt
-- **Befund:** Es gibt keine automatisierte Stil-/Korrektheits-Prüfung. Gerade bei den im Code häufigen `void promise.catch(...)`-Mustern und prozessweiten `process.on(...)`-Lifecycles würde ein typ-bewusstes Lint-Setup echte Bugs fangen.
-- **Auswirkung:** Klassen von Defekten bleiben unentdeckt — z. B. `no-floating-promises`/`no-misused-promises` hätte den Listener-Leak aus **COR-02** und den toten Export aus **QUA-02** markiert; `require-await`/`no-unused-vars` halten den Code konsistent. Stil-Drift muss manuell im Review aufgefangen werden.
-- **Empfehlung:** ESLint (typescript-eslint, typed) + Prettier mit korrektheitsfokussiertem Regelsatz (`no-floating-promises`, `no-misused-promises`, `require-await`, `no-unused-vars`, `consistent-type-imports`) einführen, `lint`-Script ergänzen und als CI-Schritt vor `test` verdrahten.
+- **File:** `apps/bridge/src/session/BridgeSessionManager.ts:248-250` (`UserBridgeSession.stop()` only sets `#status = "stopped"`); reuse of the same session at `:196-205` (`#getOrCreateSession`); reconnect path `:90-94`; `start()` early-return `:223-226`; trigger in `apps/bridge/src/main.ts:234-243`. The underlying client (`ThreemaBridgeClient`/`ThreemaDesktopAdapter`) has **no** `disconnect()` method.
+- **Finding:** `stop()` only marks the session as stopped, but **neither** closes the Threema backend connection **nor** disposes the loaded identity. `reconnectSession()` calls `stopSession()` → `startSession()`; because the same `UserBridgeSession` instance remains in the `#sessions` map and is reused, `start()` calls `loadExistingIdentity()` again on the same client → a **second** backend connection is created while the first is still alive.
+- **Impact:** Threema rejects the second connection (`code=4112 Duplicate connection`, DESK-487). The `onConnectionError` handler (`main.ts:234-243`) then triggers **another** reconnect after 5s, which again produces a duplicate connection → an **endless flap loop**. The same pattern occurs on restart: because shutdown does not disconnect cleanly (see COR-07), the Threema server still holds the old device connection, and `startStoredSessions()` runs into the same collision. This is the known issue noted in `PROJECTPLAN.md` — confirmed here with its causal chain.
+- **Recommendation:** Introduce a real `disconnect()`/`dispose()` operation on `ThreemaBridgeClient` that closes the backend endpoint/connection and frees the WASM/endpoint resources; `UserBridgeSession.stop()` must **await** it and set the status only afterwards. On reconnect, either remove the session from `#sessions` and build a **fresh** client, or explicitly disconnect the client before reconnecting. Add backoff + a cap to reconnect to break the flap loop.
 
-### [QUA-02] Toter Export `toMatrixTextMessageEvent` mit divergierender Semantik            Severity: Low
+### [COR-02] `unhandledRejection` listeners accumulate per identity load            Severity: Medium
 
-- **Datei:** `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:335-349`
-- **Befund:** Die Funktion ist exportiert, wird aber weder in `src/` noch in `test/` referenziert (nur die eigene Definition + kompiliertes `dist/`). Zudem **verwirft** sie die Medienfelder (`url`/`filename`/`info`) und weicht damit vom Live-Pfad ab (`handleMatrixEvent:113-124`, der diese Felder durchreicht).
-- **Auswirkung:** Toter Code; schlimmer noch eine **Falle**: würde jemand diesen „Mapper" künftig verdrahten, gingen Medien-Nachrichten still verloren.
-- **Empfehlung:** Entfernen — oder, falls als kanonischer Mapper gedacht, in `handleMatrixEvent` tatsächlich verwenden **und** die Medienfelder ergänzen. (Ein Linter, QUA-01, würde den ungenutzten Export melden.)
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:833-846`
+- **Finding:** Every `loadExistingIdentity` call registers a new process-wide handler via `process.on('unhandledRejection', connectionErrorHandler)`. That handler removes itself **only** when the rejected reason is recognized as a connection error. On every reconnect/reload (see COR-01) another handler is added; non-matching rejections leave all old handlers installed.
+- **Impact:** Listener leak with `MaxListenersExceededWarning`; on a single matching rejection **multiple** stale handlers fire → multiple reconnects triggered in parallel, amplifying the flap loop from COR-01.
+- **Recommendation:** Register exactly **one** process-wide handler (e.g. in the loader constructor), or remove the previous handler before adding a new one and tie the handler's lifetime to the session (remove in `stop()`).
 
-### [QUA-03] Zwei parallele Logging-Systeme: `console.*` neben Pino            Severity: Low
+### [COR-03] `unhandledRejection` in the main process is swallowed (no exit), inconsistent with `uncaughtException`            Severity: Medium
 
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendPrimitives.ts:70-74` sowie der Inline-Runtime-Quelltext in `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (`createLoggerFactory`, diverse `console.*`)
-- **Befund:** Der Backend-/Runtime-Layer baut `console`-basierte Logger, die die zentrale Pino-Instanz (Levels, `format: json`, Redaction-Allowlist aus `main.ts:46-69`) umgehen. Es koexistieren zwei Logging-Wege; in Produktion (`format: json`) wird nur Pino sauber strukturiert.
-- **Auswirkung:** Inkonsistente Logs (unstrukturierte `console`-Zeilen mischen sich in den JSON-Stream), uneinheitliche Level-Steuerung. Die Sicherheitsfacette (Redaction-Bypass) ist als **SEC-05** erfasst.
-- **Empfehlung:** Backend-/Runtime-Logging über einen injizierten Pino-Child bzw. einen dünnen Adapter leiten, sodass Levels, JSON-Format und Redaction einheitlich greifen.
+- **File:** `apps/bridge/src/main.ts:580-582` (fatal log only) versus `:576-578` (`uncaughtException` → `process.exit(1)`)
+- **Finding:** An unhandled promise rejection is merely logged; the process keeps running in a potentially inconsistent state. `uncaughtException`, by contrast, terminates the process. Node has terminated on `unhandledRejection` by default since v15 — here that is deliberately suppressed.
+- **Impact:** After an unhandled rejection (e.g. a failed DB write with half-finished state) the bridge keeps running half-broken instead of letting the orchestrator restart it — errors are masked. There is also a subtle interaction with the connection-error handler (COR-02), which also listens on `unhandledRejection`.
+- **Recommendation:** Define the policy explicitly: either treat as fatal (log cleanly → `exit`, leave the restart to the orchestrator) or handle it in a typed, targeted way. Document or align the deviation from `uncaughtException`.
 
-### [QUA-04] tsconfig könnte strenger sein            Severity: Low
+### [COR-04] First-contact race: concurrent messages create duplicate rooms / a dropped message            Severity: Medium
 
-- **Datei:** `tsconfig.base.json`
-- **Befund:** `strict: true` und `noUncheckedIndexedAccess: true` sind aktiv (gut). Es fehlen jedoch `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch` und `exactOptionalPropertyTypes`. Bei den vielen `#private`-Klassenhierarchien und optional-lastigen Interfaces brächten diese zusätzliche Sicherheit.
-- **Auswirkung:** Gering — entgangene Compile-Zeit-Checks (ungenutzte Symbole, vergessene `override`-Marker, Switch-Fallthrough).
-- **Empfehlung:** Mindestens `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noUnusedLocals`/`noUnusedParameters` aktivieren. `exactOptionalPropertyTypes` erfordert vermutlich kleinere Anpassungen (der Code nutzt durchgängig `?:` + `?? undefined`-Muster) — separat einführen.
+- **File:** `apps/bridge/src/matrix/ThreemaIncomingTextRouter.ts:280-318` (`#ensureGhostAndPortal`) and `:320-348` (group variant); `createPortal` check-then-insert in `apps/bridge/src/storage/SqlPortalStore.ts:55-61`
+- **Finding:** `#ensureGhostAndPortal` does `getPortalByConversation` → if empty, `#createDirectPortal`. If two messages of the same **new** conversation arrive concurrently, both see "no portal", both call `ensureDirectRoom` (→ **two** Matrix rooms) and then `createPortal`. The second `createPortal` throws `DuplicatePortalError`, which is **not** caught here (unlike the recovery path `#sendWithPortalRecovery:264-275`) → the exception propagates to `main.ts` and the message is dropped.
+- **Impact:** Orphaned Matrix rooms (one without a portal record) and an error-logged, **undelivered** message. Threema delivers largely serially per connection, hence moderate risk — but backfill (async IIFE) and live dispatch run concurrently.
+- **Recommendation:** Serialize per conversation (in-memory mutex keyed on `threemaConversationId`), **or** catch `DuplicatePortalError` in `#ensureGhostAndPortal` and reload the portal (as already done in the recovery path). Ideally reserve the DB portal record **before** creating the Matrix room to avoid orphaned rooms.
 
-### [QUA-05] Sehr große Module / als String eingebetteter Runtime-Code            Severity: Medium
+### [COR-05] No dedup guard on the Matrix→Threema path (redelivery → duplicate send)            Severity: Medium
 
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (1181 Zeilen, davon ein ~850-Zeilen-JS-Template als String in `createVirtualRuntimeSource:200-1052`); `apps/bridge/src/main.ts` (612 Zeilen)
-- **Befund:** Der fragilste Teil — der in den Upstream-Backend gebündelte Headless-Runtime — liegt als **String-Literal** vor: keine Typprüfung, kein Lint, kein Unit-Test auf seinen Inhalt. `main.ts` vermischt Config-Wiring, Live-Dispatch, Backfill und Shutdown in einer Funktion.
-- **Auswirkung:** Schlechte Testbarkeit/Wartbarkeit genau dort, wo die Upstream-Kopplung am brüchigsten ist; Refactorings am Runtime-String sind ungeschützt.
-- **Empfehlung:** Den Runtime-Quelltext in eine echte `.ts/.mts`-Datei auslagern und als esbuild-Entrypoint bündeln (statt Inline-String) → Typprüfung + Lint + Unit-Tests werden möglich; `main.ts` in Bootstrap-/Wiring-Module zerlegen. (Architektur-Vertiefung in Pass 4.)
+- **File:** `apps/bridge/src/matrix/AppServiceTextMessageRouter.ts:89-111`; counterpart with dedup on Threema→Matrix: `apps/bridge/src/main.ts:487`
+- **Finding:** `routeMatrixEvent` first sends to Threema and **then** calls `recordEvent`, but **never** checks whether `event.eventId` was already processed. There is no `hasEventForMatrixMessage` query (unlike the inbound path, which uses `hasEventForThreemaMessage`). Dedup against transaction retries rests solely on `matrix-appservice-bridge`.
+- **Impact:** If a Matrix event is redelivered (transaction retry across a restart, or a library edge case), it is sent to Threema **again** (duplicate Threema message). Risk depends on the library's txn store.
+- **Recommendation:** Before sending, check `events` for an existing `matrix_event_id` (e.g. a new `hasEventForMatrixMessage` method) and skip — or explicitly document and safeguard the assumption "the library deduplicates".
 
-### Positives / Stärken (Wartbarkeit & Qualität)
+### [COR-06] The dedup window between backfill and live dispatch is not atomic            Severity: Low
 
-- **Durchdachte Test-Suite:** nativer Node-Test-Runner via `tsx`, 25 Testdateien, 104/105 grün. Besonders stark: gezielte **Contract-/Inventory-Tests gegen Upstream-Drift** (`headless-backend-contract-inventory`, `headless-backend-factory-inventory`, `upstream-desktop-dependency-setup`) — sie erkennen Brüche der vendor-Schnittstelle früh.
-- **Strikte Compiler-Basis:** `strict: true` + `noUncheckedIndexedAccess`; Zod-Validierung der Config; konsequente `#private`-Felder und benannte Error-Klassen (`MatrixEventOwnershipError`, `DuplicatePortalError`, …).
-- **Testbare Extraktionen:** `createMatrixAppServiceBridgeOptions` wird separat getestet (`matrix-appservice-runtime.test.ts:653`); reine Hilfsfunktionen (`formatGhostDisplayName`, `normalizeMimeType`, `mediaMsgtype`) sind gut isoliert.
-- **Kaum Schuldenmarker im Code:** praktisch keine echten `TODO`/`FIXME`/`HACK` (die drei Treffer sind `XXXXXXXX`-Platzhaltertext) — der Backlog wird bewusst in `PROJECTPLAN.md` geführt.
-- **CI vorhanden:** `build:bridge` + `test:bridge` bei jedem Push/PR; Image-Build nur bei Tags (`.forgejo/workflows/docker.yml`).
+- **File:** `apps/bridge/src/main.ts:474-547` (backfill as a `void` IIFE, runs in parallel with live `onIncomingMessage`); dedup check `:487`; no supporting unique index in `apps/bridge/src/storage/schema.ts:37-45`
+- **Finding:** Backfill and live delivery run concurrently. Dedup is check-then-route-then-record (`hasEventForThreemaMessage` → route → `recordEvent`) and **not** atomic: a live message and its backfilled copy can both pass the check before either writes `recordEvent` → double delivery to Matrix. `recordEvent` also only happens after a successful send; on a send failure there is no marker → the next backfill resends (acceptable retry, but uncapped).
+- **Impact:** Rare duplicate messages in Matrix at startup. Low.
+- **Recommendation:** Enforce idempotency via a unique index on `events(owner_matrix_user_id, login_id, threema_message_id, direction)` and make `recordEvent` the dedup authority (insert-or-ignore) instead of relying on the read check.
 
----
+### [COR-07] Graceful shutdown closes neither the HTTP listener nor disconnects Threema cleanly            Severity: Low
 
-### [ARC-01] `ThreemaBridgeClient`-Vertrag bietet keinen Teardown            Severity: High
+- **File:** `apps/bridge/src/main.ts:549-568` (shutdown tasks + signal handlers); `stopAllSessions` → `session.stop()` (no-op, see COR-01) in `apps/bridge/src/session/BridgeSessionManager.ts:118-125`
+- **Finding:** The shutdown tasks are `stop-threema-sessions` (calls the no-op `stop()`) and `close-database`. The AppService HTTP listener is not closed, running backfill IIFEs are neither awaited nor cancelled, and the Threema connections are not actively disconnected — they only die with `process.exit(0)`.
+- **Impact:** Because the device connection is not cleanly unregistered, the Threema server still holds it for a while → the next start collides with "Duplicate connection" until the server-side timeout (the direct cause of the chain in COR-01).
+- **Recommendation:** Real `disconnect()` in shutdown (see COR-01); close the HTTP listener; track in-flight routing/backfill and settle them with a bounded timeout before `exit`.
 
-- **Datei:** `apps/bridge/src/threema/ThreemaBridgeClient.ts:1-8` (Interface ohne `disconnect`/`dispose`/`stop`); `LoadedThreemaIdentity:57-70` exponiert nur Send/Backfill, keinen Close-Handle. Die im Runtime erzeugte Verbindung (`Backend.createFromKeyStorage` → `backendEndpoint`/`connectionManager` in `HeadlessBackendRuntimeLoader.ts:818-825`) wird nie in entsorgbarer Form nach außen gereicht.
-- **Befund:** Die zentrale Abstraktion kennt kein „Verbindung schließen". Damit **kann** keine darüberliegende Schicht (`ThreemaDesktopAdapter`, `UserBridgeSession`, `BridgeSessionManager`) sauber trennen.
-- **Auswirkung:** Design-Ursache des „Duplicate connection"-Defekts (**COR-01/02/07**). Der No-op `stop()` ist nur das Symptom — die Wurzel ist der fehlende Teardown im Vertrag.
-- **Empfehlung:** Interface um `disconnect()` (bzw. `[Symbol.asyncDispose]`) erweitern; einen echten Teardown-Handle vom Headless-Runtime durch `LoadedThreemaIdentity` → `ThreemaDesktopAdapter` → `UserBridgeSession.stop()` fädeln. Dies ist der ermöglichende Refactor für COR-01. (In `PROJECTPLAN.md:165-170` als Known Limitation dokumentiert.)
+### Positives / strengths (Correctness & Stability)
 
-### [ARC-02] Upstream-Kopplung via Laufzeit-esbuild-Bundling ist strukturell fragil            Severity: Medium
-
-- **Datei:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (Alias-Bundling, Inline-Runtime), `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:77-85` (handgepflegte ~7 Alias-Pfade in `apps/desktop/src`), `:30-74` (handgespiegeltes `import.meta.env`)
-- **Befund:** Der Backend wird zur Laufzeit aus dem Vendor-Tree gebündelt; der ~850-Zeilen-Inline-Runtime greift tief in Upstream-Interna (`handle.model.contacts`, `viewModel.conversation`, `message.controller.sender`, numerische `ReceiverType`-Konstanten `0`/`2`, `direction === 1`, Notification-`tag`-Formate). Jeder Upstream-Refactor kann das **still** brechen.
-- **Auswirkung:** Hohe Wartungskosten bei Vendor-Bumps; der tiefe Zugriff auf private Model-APIs ist das strukturelle Kernrisiko des Projekts.
-- **Empfehlung:** Die vorhandenen Drift-Stolperdrähte beibehalten/ausbauen (Inventory-/Contract-Tests, Build-Zeit-Guards, die bei unaufgelösten Aliassen/`import.meta.env`-Keys werfen — `HeadlessBackendRuntimeLoader.ts:139-144`); den Vendor-Submodule-Commit explizit pinnen und Bumps an einen grünen Inventory-Lauf koppeln; Inline-Runtime aus dem String lösen (siehe **QUA-05**), damit dieser Layer typgeprüft ist.
-
-### [ARC-03] Ghost-Matrix-IDs sind nicht pro Owner namespaced (geteilte Ghosts)            Severity: Medium
-
-- **Datei:** `apps/bridge/src/storage/remote-users.ts:63-64` (`createGhostMatrixUserId(threemaIdentity, homeserverDomain)` ohne Owner); globaler Profil-Set in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:285-288` (`ensureGhostProfile` → `intent.setDisplayName`)
-- **Befund:** Die Ghost-Localpart enthält **nur** die Threema-Identität, nicht den Owner. Zwei Matrix-Owner mit demselben Threema-Kontakt teilen sich **ein** Ghost-Matrix-Konto; dessen Display-Name wird global gesetzt — der Name von Owner A überschreibt den von Owner B.
-- **Auswirkung:** Portale isolieren **Inhalt/Konversationen** sauber (eigene Räume, owner-skopierte PKs), aber das Ghost-**Profil** (Name, künftig Avatar) ist global → Cross-Owner-Metadaten-Bleed; derselbe Ghost ist Mitglied in den DM-Räumen mehrerer Owner. Für Self-Host/Familie akzeptabel, für echten Multi-Tenant-Betrieb eine reale Isolationslücke.
-- **Empfehlung:** Ghost-Localpart pro Owner namespacen (z. B. Kurz-Hash von `ownerMatrixUserId`/`loginId` einweben), wenn Multi-Tenant-Isolation gefordert ist. Die `remote_users`-Tabelle ist bereits owner-keyed, die Mapping-Schicht also vorbereitet. (Known Limitation, `PROJECTPLAN.md:158-159`.)
-
-### [ARC-04] Schema-Verwaltung nur über `CREATE TABLE IF NOT EXISTS`, keine Migrationen/Versionierung            Severity: Medium
-
-- **Datei:** `apps/bridge/src/storage/schema.ts:3-58` (rein `IF NOT EXISTS`-DDL); `SqliteBridgeDatabase.migrate` (`SqliteBridgeDatabase.ts:24-28`), `PostgresBridgeDatabase.migrate` (`PostgresBridgeDatabase.ts:28-32`)
-- **Befund:** `migrate()` führt nur `CREATE TABLE/INDEX IF NOT EXISTS` aus. Es gibt kein `schema_version`, keinen `ALTER`-Pfad. Eine neue Spalte auf einer bestehenden Deployment-DB wird **nicht** angewandt (`IF NOT EXISTS` ist ein No-op auf der existierenden Tabelle).
-- **Auswirkung:** Künftige Schema-Evolution erfordert manuellen DB-Eingriff oder riskiert Datenverlust — heikel für einen persistenten Multi-User-Store.
-- **Empfehlung:** Einen versionierten, forward-only Migration-Runner einführen (eine `schema_version` in der bereits vorhandenen `bridge_state`-Tabelle oder eine dedizierte `migrations`-Tabelle). `SqlExecutor` ist die saubere Naht dafür.
-
-### [ARC-05] DB-Schicht ohne Connection-Pool, Auto-Reconnect und Transaktionen            Severity: Low
-
-- **Datei:** `apps/bridge/src/storage/PostgresBridgeDatabase.ts:16-25` (einzelner `pg.Client`, kein `Pool`); `apps/bridge/src/storage/sql.ts:4-8` (`SqlExecutor` nur `run`/`get`/`all`, kein `begin`/`commit`)
-- **Befund:** Postgres läuft über **eine** Client-Verbindung: alle Queries serialisieren darauf, und ein Verbindungsabbruch hat **keinen** Auto-Reconnect → DB-Operationen scheitern bis zum Prozess-Neustart. Mangels Transaktions-API können Check-then-Insert-Abläufe (`createPortal`, `recordEvent`) nicht atomar sein (stützt **COR-04/COR-06**).
-- **Auswirkung:** Durchsatz-Decke + Single-Point-of-Failure auf der PG-Verbindung; nicht-atomare Mehrschritt-Writes. Bei aktueller Self-Host-Skala gering.
-- **Empfehlung:** `pg.Pool` mit Health/Reconnect verwenden; `SqlExecutor` um ein optionales `transaction(fn)` erweitern und die Check-then-Insert-Pfade darin kapseln.
-
-### [ARC-06] TLS-Cert-Pinning im Headless-Build deaktiviert            Severity: Medium
-
-- **Datei:** `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:65` — `TLS_CERTIFICATE_PINS: []`
-- **Befund:** Das Headless-Wiring leert die Pin-Liste, die Upstream-Threema-Desktop ausliefert. Der CSP-Chat-Layer behält zwar seinen statischen `CHAT_SERVER_KEY` (`:105-110`/`:122-127`, E2E-Authentisierung unabhängig von TLS), aber Directory-/Blob-/Safe-/Rendezvous-Verkehr über HTTPS/WSS verlässt sich nur noch auf System-CA-TLS.
-- **Auswirkung:** Ein TLS-MITM (rogue CA) könnte Nicht-CSP-Verkehr beobachten/umleiten (Directory-Lookups, Blob-Fetches); Chat-Payloads bleiben Ende-zu-Ende verschlüsselt und serverauthentisiert. Netto: geschwächte Transport-Härtung gegenüber Upstream, überwiegend Metadaten-Exposition. Querverweis **SEC-09**.
-- **Empfehlung:** Die öffentlichen Upstream-Pins ins Headless-Wiring übernehmen — oder die Entpinnung als bewusste Abwägung dokumentieren.
-
-### [ARC-07] Gruppen-Rooms mit unvollständiger Mitgliedschaft            Severity: Low
-
-- **Datei:** `apps/bridge/src/matrix/ThreemaIncomingTextRouter.ts:371-385` (`#createGroupPortal` erstellt Raum, keine Mitglieder-Reconciliation)
-- **Befund:** Gruppen-Portale enthalten nur Owner + Bot + Ghosts bereits gesehener Sender; Joins/Leaves, Name- und Avatar-Sync fehlen.
-- **Auswirkung:** Gruppen-Räume wirken in Matrix unvollständig, bis jedes Mitglied einmal schreibt. Kosmetisch/Funktionslücke.
-- **Empfehlung:** Mitgliedschaft bei Portal-Erstellung aus dem Gruppen-Model abgleichen (Ghosts aller Mitglieder einladen). In `PROJECTPLAN.md:161` als Known Limitation und in der Roadmap geplant.
-
-### Positives / Stärken (Architektur & Design)
-
-- **Saubere Ports-&-Adapters-Naht:** `ThreemaBridgeClient`-Interface + `ThreemaDesktopAdapter` + `HeadlessThreemaBackendHost` + `HeadlessBackendRuntimeLoader` sind klar geschichtet und injiziert; echte In-Memory-Test-Doubles (`InMemoryUserLoginStore`, `InMemoryRemoteUserStore`) belegen, dass die Nähte tragen.
-- **Aufgeräumte DB-Dialekt-Abstraktion:** ein einziger `SqlExecutor`, dialekt-neutrale `?`-Platzhalter mit PG-Übersetzung (`toPostgresSql`), gemeinsames DDL; die Stores hängen nur an `SqlExecutor` — leichtgewichtig und testbar.
-- **Solides Multi-Tenant-Fundament auf der Inhaltsebene:** owner-/login-skopiertes Datenmodell mit zusammengesetzten PKs isoliert Konversationen korrekt.
-- **Starke Upstream-Drift-Verteidigung:** Build-Zeit-Guards (werfen bei unaufgelöstem Alias/`import.meta.env`-Key) plus die Inventory-/Contract-Test-Suite als Tripwire.
-- **Korrekt durchgereichte Konfiguration:** `threema.environment` fließt verifiziert von der Config über `HeadlessThreemaBackendHost` bis ins Build-Wiring (`main.ts:154` → `DesktopBackendBuildWiring`), inkl. environmentspezifischer Server-URLs/Keys.
+- **Per-message error isolation:** both live dispatch (`main.ts:204-228`) and the backfill loop (`:485-540`) wrap each message in `try/catch` — a faulty message does not kill the whole session.
+- **Stale-portal recovery:** `#sendWithPortalRecovery` (`ThreemaIncomingTextRouter.ts:250-278`) detects `M_FORBIDDEN` (ghost removed from room), deletes the portal, recreates the room, and correctly handles a concurrent `DuplicatePortalError` via re-fetch.
+- **Backfill with dedup + ordering:** uses `hasEventForThreemaMessage` and sorts by `receivedAt` (`HeadlessBackendRuntimeLoader.ts:574`).
+- **Echo protection at both layers:** outbound filter `direction === 1` in the runtime + bot/ghost sender filters in `MatrixAppServiceRuntime`.
+- **Shutdown framework:** `GracefulShutdown` runs tasks in reverse order, captures per-task errors individually, and prevents adding tasks after start (`GracefulShutdown.ts`).
+- **Signal coverage:** `SIGTERM`/`SIGINT`/`SIGABRT` are handled; `uncaughtException` leads to a clean exit.
 
 ---
 
-## Priorisiertes Fix-Backlog
+## Pass 3 — Maintainability & Quality
 
-Empfehlung zur Reihenfolge (Review-only — Umsetzung ist ein separater Schritt). Gruppiert nach Aufwand/Wirkung, nicht streng nach Severity.
+**Test baseline (grounded):** `pnpm test:bridge` → **105 tests, 104 pass / 0 fail / 1 skipped**; `pnpm build:bridge` (equivalent to `tsc --noEmit`) clean. 25 test files under `apps/bridge/test/`.
 
-### Tier 1 — Vor Produktion / Multi-Tenant-Betrieb (Quick Wins mit hoher Wirkung)
+### [QUA-01] No linter/formatter in the first-party workspace            Severity: Medium
 
-1. **SEC-01** — `allowed_users` fail-closed machen (leere/fehlende Liste → deny all). *Kleiner Patch, schließt eine offene Tür.*
-2. **SEC-03** — `registration.yaml` mit `0640`/`0600` schreiben (Ansible). *Einzeiler, schützt AS/HS-Token.*
-3. **SEC-02** — Leeres Key-Storage-Passwort beim Start ablehnen; mittelfristig auf Pro-Login-Secret umstellen. *Sofort: Fail-fast; danach Isolations-Refactor.*
-4. **SEC-08** — Version aus unauth. `/health` entfernen. *Trivial.*
+- **File:** no `eslint.config.*` / `.eslintrc*` / `.prettierrc*` present in the first-party tree; `package.json` (root) and `apps/bridge/package.json:9-13` have **no** `lint`/`format` scripts; CI (`.forgejo/workflows/docker.yml`) only runs `build:bridge` + `test:bridge` (lines 72/75), no lint step
+- **Finding:** There is no automated style/correctness check. Especially with the `void promise.catch(...)` patterns and process-wide `process.on(...)` lifecycles common in the code, a type-aware lint setup would catch real bugs.
+- **Impact:** Classes of defects go undetected — e.g. `no-floating-promises`/`no-misused-promises` would have flagged the listener leak from **COR-02** and the dead export from **QUA-02**; `require-await`/`no-unused-vars` keep the code consistent. Style drift must be caught manually in review.
+- **Recommendation:** Introduce ESLint (typescript-eslint, typed) + Prettier with a correctness-focused rule set (`no-floating-promises`, `no-misused-promises`, `require-await`, `no-unused-vars`, `consistent-type-imports`), add a `lint` script, and wire it as a CI step before `test`.
 
-### Tier 2 — Lifecycle-Refactor (löst den dominierenden Stabilitätsdefekt)
+### [QUA-02] Dead export `toMatrixTextMessageEvent` with divergent semantics            Severity: Low
 
-5. **ARC-01 + COR-01** — Teardown in den `ThreemaBridgeClient`-Vertrag aufnehmen und vom Runtime bis `UserBridgeSession.stop()` durchfädeln. *Ein zusammenhängender Refactor.*
-6. **COR-07** — Echtes `disconnect()` in den Graceful-Shutdown einhängen; HTTP-Listener schließen; in-flight Backfill settlen.
-7. **COR-02** — `unhandledRejection`-Handler im Runtime auf genau einen reduzieren (Lifecycle an Session koppeln).
-8. **COR-03** — Policy für `unhandledRejection` im Main entscheiden (fatal vs. typisiert behandeln) — konsistent zu `uncaughtException`.
+- **File:** `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:335-349`
+- **Finding:** The function is exported but referenced neither in `src/` nor in `test/` (only its own definition + compiled `dist/`). Worse, it **drops** the media fields (`url`/`filename`/`info`) and thereby diverges from the live path (`handleMatrixEvent:113-124`, which passes those fields through).
+- **Impact:** Dead code; worse, a **trap**: if someone wired this "mapper" up in the future, media messages would be silently lost.
+- **Recommendation:** Remove it — or, if intended as the canonical mapper, actually use it in `handleMatrixEvent` **and** add the media fields. (A linter, QUA-01, would report the unused export.)
 
-   *→ Punkte 5–8 gemeinsam beenden die „Duplicate connection"-Flap-Schleife.*
+### [QUA-03] Two parallel logging systems: `console.*` alongside Pino            Severity: Low
 
-### Tier 3 — Korrektheits-Härtung (Dedup & Races)
+- **File:** `apps/bridge/src/threema/HeadlessBackendPrimitives.ts:70-74` and the inline runtime source in `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (`createLoggerFactory`, various `console.*`)
+- **Finding:** The backend/runtime layer builds `console`-based loggers that bypass the central Pino instance (levels, `format: json`, the redaction allowlist from `main.ts:46-69`). Two logging paths coexist; in production (`format: json`) only Pino is structured cleanly.
+- **Impact:** Inconsistent logs (unstructured `console` lines mix into the JSON stream), uneven level control. The security facet (redaction bypass) is captured as **SEC-05**.
+- **Recommendation:** Route backend/runtime logging through an injected Pino child or a thin adapter, so levels, JSON format, and redaction apply uniformly.
 
-9. **COR-04** — Erstkontakt-Race entschärfen: `DuplicatePortalError` in `#ensureGhostAndPortal` abfangen + re-fetch (oder Per-Conversation-Mutex); Portal-Reservierung vor Raum-Erstellung.
-10. **COR-05 / COR-06** — Idempotenz über Unique-Index auf `events(owner, login, threema_message_id, direction)`; Dedup auch auf dem Matrix→Threema-Pfad (`matrix_event_id`). *Stützt sich auf ARC-04/ARC-05 (Migrationen + Transaktionen).*
-11. **SEC-07** — Dedup-/Listing-Queries owner-skopieren (`hasEventForThreemaMessage`, `listEvents`).
+### [QUA-04] tsconfig could be stricter            Severity: Low
 
-### Tier 4 — Tooling, Schema & Struktur (mittelfristig)
+- **File:** `tsconfig.base.json`
+- **Finding:** `strict: true` and `noUncheckedIndexedAccess: true` are enabled (good). However, `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`, and `exactOptionalPropertyTypes` are missing. Given the many `#private` class hierarchies and optional-heavy interfaces, these would add safety.
+- **Impact:** Low — missed compile-time checks (unused symbols, forgotten `override` markers, switch fallthrough).
+- **Recommendation:** Enable at least `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noUnusedLocals`/`noUnusedParameters`. `exactOptionalPropertyTypes` likely needs small adjustments (the code uses `?:` + `?? undefined` patterns throughout) — introduce it separately.
 
-12. **QUA-01** — ESLint (typed) + Prettier + `lint`-CI-Schritt. *Fängt künftig Klassen wie COR-02/QUA-02 automatisch.*
-13. **ARC-04** — Versionierter Migration-Runner (forward-only) auf `SqlExecutor`.
-14. **ARC-05** — `pg.Pool` mit Reconnect; optionales `transaction(fn)`.
-15. **QUA-05 / ARC-02** — Inline-Runtime-String in eine echte `.ts`-Datei auslagern (Typprüfung/Lint/Test); Vendor-Commit pinnen, Bumps an grünen Inventory-Lauf koppeln.
-16. **QUA-02** — Toten Export `toMatrixTextMessageEvent` entfernen oder korrekt verdrahten.
-17. **QUA-03 / SEC-05** — Runtime-`console.*`-Logging über Pino-Child leiten (einheitliche Redaction/Levels/JSON).
+### [QUA-05] Very large modules / runtime code embedded as a string            Severity: Medium
 
-### Tier 5 — Bekannte Limitierungen / Härtungshinweise (bewusst, nach Bedarf)
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (1181 lines, of which a ~850-line JS template lives as a string in `createVirtualRuntimeSource:200-1052`); `apps/bridge/src/main.ts` (612 lines)
+- **Finding:** The most fragile part — the headless runtime bundled into the upstream backend — exists as a **string literal**: no type checking, no lint, no unit test on its contents. `main.ts` mixes config wiring, live dispatch, backfill, and shutdown into one function.
+- **Impact:** Poor testability/maintainability exactly where the upstream coupling is most brittle; refactors of the runtime string are unprotected.
+- **Recommendation:** Extract the runtime source into a real `.ts/.mts` file and bundle it as an esbuild entrypoint (instead of an inline string) → type checking + lint + unit tests become possible; decompose `main.ts` into bootstrap/wiring modules. (Architecture deep-dive in Pass 4.)
 
-18. **ARC-03** — Pro-Owner-Ghost-Namespacing, falls echter Multi-Tenant-Betrieb. *(Known Limitation.)*
-19. **ARC-07** — Gruppen-Mitgliedschaft synchronisieren. *(Known Limitation, Roadmap.)*
-20. **SEC-04** — Namespace-Regex auf Domain/Ende verankern.
-21. **ARC-06 / SEC-09** — TLS-Pins ins Headless-Wiring übernehmen oder Entpinnung dokumentieren.
-22. **SEC-06 / QUA-04** — Profilpfad-Containment-Check; strengere tsconfig-Flags.
+### Positives / strengths (Maintainability & Quality)
 
-### Abgleich mit `PROJECTPLAN.md` (Known Issues)
+- **Thoughtful test suite:** native Node test runner via `tsx`, 25 test files, 104/105 green. Particularly strong: targeted **contract/inventory tests against upstream drift** (`headless-backend-contract-inventory`, `headless-backend-factory-inventory`, `upstream-desktop-dependency-setup`) — they catch breaks of the vendor interface early.
+- **Strict compiler baseline:** `strict: true` + `noUncheckedIndexedAccess`; Zod validation of the config; consistent `#private` fields and named error classes (`MatrixEventOwnershipError`, `DuplicatePortalError`, …).
+- **Testable extractions:** `createMatrixAppServiceBridgeOptions` is tested separately (`matrix-appservice-runtime.test.ts:653`); pure helper functions (`formatGhostDisplayName`, `normalizeMimeType`, `mediaMsgtype`) are well isolated.
+- **Almost no debt markers in the code:** practically no real `TODO`/`FIXME`/`HACK` (the three matches are `XXXXXXXX` placeholder text) — the backlog is deliberately kept in `PROJECTPLAN.md`.
+- **CI in place:** `build:bridge` + `test:bridge` on every push/PR; image build only on tags (`.forgejo/workflows/docker.yml`).
 
-- **`stop()`-No-op / „Duplicate connection"** → erfasst als **COR-01** (+ Designwurzel **ARC-01**), mit voller Wirkkette inkl. **COR-02/COR-07**.
-- **Ghost-IDs nicht pro Owner namespaced** → **ARC-03**.
-- **Gruppen-Rooms unvollständige Mitgliedschaft** → **ARC-07**.
-- Status-/Observability-Lücken sind implizit in **COR-03** (Fehlerbehandlungs-Policy) und den Logging-Findings **SEC-05/QUA-03** adressiert.
+---
+
+## Pass 4 — Architecture & Design
+
+### [ARC-01] The `ThreemaBridgeClient` contract offers no teardown            Severity: High
+
+- **File:** `apps/bridge/src/threema/ThreemaBridgeClient.ts:1-8` (interface without `disconnect`/`dispose`/`stop`); `LoadedThreemaIdentity:57-70` exposes only send/backfill, no close handle. The connection created in the runtime (`Backend.createFromKeyStorage` → `backendEndpoint`/`connectionManager` in `HeadlessBackendRuntimeLoader.ts:818-825`) is never surfaced in a disposable form.
+- **Finding:** The central abstraction has no notion of "close the connection". As a result **no** layer above it (`ThreemaDesktopAdapter`, `UserBridgeSession`, `BridgeSessionManager`) *can* disconnect cleanly.
+- **Impact:** Design root cause of the "Duplicate connection" defect (**COR-01/02/07**). The no-op `stop()` is only the symptom — the root is the missing teardown in the contract.
+- **Recommendation:** Extend the interface with `disconnect()` (or `[Symbol.asyncDispose]`); thread a real teardown handle from the headless runtime through `LoadedThreemaIdentity` → `ThreemaDesktopAdapter` → `UserBridgeSession.stop()`. This is the enabling refactor for COR-01. (Documented as a known limitation in `PROJECTPLAN.md:165-170`.)
+
+### [ARC-02] Upstream coupling via runtime esbuild bundling is structurally fragile            Severity: Medium
+
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (alias bundling, inline runtime), `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:77-85` (hand-maintained ~7 alias paths into `apps/desktop/src`), `:30-74` (hand-mirrored `import.meta.env`)
+- **Finding:** The backend is bundled from the vendor tree at runtime; the ~850-line inline runtime reaches deep into upstream internals (`handle.model.contacts`, `viewModel.conversation`, `message.controller.sender`, numeric `ReceiverType` constants `0`/`2`, `direction === 1`, notification `tag` formats). Any upstream refactor can break this **silently**.
+- **Impact:** High maintenance cost on vendor bumps; the deep reach into private model APIs is the structural core risk of the project.
+- **Recommendation:** Keep/extend the existing drift tripwires (inventory/contract tests, build-time guards that throw on unresolved aliases/`import.meta.env` keys — `HeadlessBackendRuntimeLoader.ts:139-144`); pin the vendor submodule commit explicitly and gate bumps on a green inventory run; extract the inline runtime out of the string (see **QUA-05**) so this layer is type-checked.
+
+### [ARC-03] Ghost Matrix IDs are not namespaced per owner (shared ghosts)            Severity: Medium
+
+- **File:** `apps/bridge/src/storage/remote-users.ts:63-64` (`createGhostMatrixUserId(threemaIdentity, homeserverDomain)` without owner); global profile set in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:285-288` (`ensureGhostProfile` → `intent.setDisplayName`)
+- **Finding:** The ghost localpart contains **only** the Threema identity, not the owner. Two Matrix owners sharing the same Threema contact share **one** ghost Matrix account; its display name is set globally — owner A's name overwrites owner B's.
+- **Impact:** Portals isolate **content/conversations** cleanly (separate rooms, owner-scoped PKs), but the ghost **profile** (name, future avatar) is global → cross-owner metadata bleed; the same ghost is a member of multiple owners' DM rooms. Acceptable for self-host/family, a real isolation gap for true multi-tenant operation.
+- **Recommendation:** Namespace the ghost localpart per owner (e.g. weave in a short hash of `ownerMatrixUserId`/`loginId`) when multi-tenant isolation is required. The `remote_users` table is already owner-keyed, so the mapping layer is ready. (Known limitation, `PROJECTPLAN.md:158-159`.)
+
+### [ARC-04] Schema management only via `CREATE TABLE IF NOT EXISTS`, no migrations/versioning            Severity: Medium
+
+- **File:** `apps/bridge/src/storage/schema.ts:3-58` (purely `IF NOT EXISTS` DDL); `SqliteBridgeDatabase.migrate` (`SqliteBridgeDatabase.ts:24-28`), `PostgresBridgeDatabase.migrate` (`PostgresBridgeDatabase.ts:28-32`)
+- **Finding:** `migrate()` only runs `CREATE TABLE/INDEX IF NOT EXISTS`. There is no `schema_version`, no `ALTER` path. A new column on an existing deployment DB is **not** applied (`IF NOT EXISTS` is a no-op on the existing table).
+- **Impact:** Future schema evolution requires manual DB intervention or risks data loss — delicate for a persistent multi-user store.
+- **Recommendation:** Introduce a versioned, forward-only migration runner (a `schema_version` in the existing `bridge_state` table, or a dedicated `migrations` table). `SqlExecutor` is the clean seam for it.
+
+### [ARC-05] DB layer without connection pool, auto-reconnect, and transactions            Severity: Low
+
+- **File:** `apps/bridge/src/storage/PostgresBridgeDatabase.ts:16-25` (single `pg.Client`, no `Pool`); `apps/bridge/src/storage/sql.ts:4-8` (`SqlExecutor` only `run`/`get`/`all`, no `begin`/`commit`)
+- **Finding:** Postgres runs over **one** client connection: all queries serialize on it, and a dropped connection has **no** auto-reconnect → DB operations fail until process restart. Lacking a transaction API, check-then-insert flows (`createPortal`, `recordEvent`) cannot be atomic (supports **COR-04/COR-06**).
+- **Impact:** Throughput ceiling + single point of failure on the PG connection; non-atomic multi-step writes. Low at the current self-host scale.
+- **Recommendation:** Use `pg.Pool` with health/reconnect; extend `SqlExecutor` with an optional `transaction(fn)` and wrap the check-then-insert paths in it.
+
+### [ARC-06] TLS cert pinning disabled in the headless build            Severity: Medium
+
+- **File:** `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:65` — `TLS_CERTIFICATE_PINS: []`
+- **Finding:** The headless wiring blanks the pin list that upstream Threema Desktop ships. The CSP chat layer does keep its static `CHAT_SERVER_KEY` (`:105-110`/`:122-127`, E2E authentication independent of TLS), but directory/blob/safe/rendezvous traffic over HTTPS/WSS now relies only on system-CA TLS.
+- **Impact:** A TLS MITM (rogue CA) could observe/redirect non-CSP traffic (directory lookups, blob fetches); chat payloads remain end-to-end encrypted and server-authenticated. Net: weakened transport hardening vs. upstream, mostly metadata exposure. Cross-reference **SEC-09**.
+- **Recommendation:** Adopt the public upstream pins into the headless wiring — or document the de-pinning as a deliberate trade-off.
+
+### [ARC-07] Group rooms with incomplete membership            Severity: Low
+
+- **File:** `apps/bridge/src/matrix/ThreemaIncomingTextRouter.ts:371-385` (`#createGroupPortal` creates the room, no membership reconciliation)
+- **Finding:** Group portals contain only owner + bot + ghosts of already-seen senders; joins/leaves, name and avatar sync are missing.
+- **Impact:** Group rooms look incomplete in Matrix until each member has spoken once. Cosmetic/functional gap.
+- **Recommendation:** Reconcile membership from the group model on portal creation (invite the ghosts of all members). Noted in `PROJECTPLAN.md:161` as a known limitation and planned on the roadmap.
+
+### Positives / strengths (Architecture & Design)
+
+- **Clean ports-and-adapters seam:** the `ThreemaBridgeClient` interface + `ThreemaDesktopAdapter` + `HeadlessThreemaBackendHost` + `HeadlessBackendRuntimeLoader` are clearly layered and injected; real in-memory test doubles (`InMemoryUserLoginStore`, `InMemoryRemoteUserStore`) prove the seams hold.
+- **Tidy DB-dialect abstraction:** a single `SqlExecutor`, dialect-neutral `?` placeholders with PG translation (`toPostgresSql`), shared DDL; the stores depend only on `SqlExecutor` — lightweight and testable.
+- **Solid multi-tenant foundation at the content layer:** an owner-/login-scoped data model with composite PKs isolates conversations correctly.
+- **Strong upstream-drift defense:** build-time guards (throw on unresolved alias/`import.meta.env` key) plus the inventory/contract test suite as a tripwire.
+- **Correctly threaded configuration:** `threema.environment` flows, verified, from the config through `HeadlessThreemaBackendHost` into the build wiring (`main.ts:154` → `DesktopBackendBuildWiring`), including environment-specific server URLs/keys.
+
+---
+
+## Prioritized fix backlog
+
+Recommended ordering (review-only — implementation is a separate step). Grouped by effort/impact, not strictly by severity.
+
+### Tier 1 — Before production / multi-tenant operation (quick wins, high impact) — ✅ done (`fix/tier1-hardening`)
+
+1. ✅ **SEC-01** — `allowed_users` fail-closed (empty/missing list → deny all).
+2. ✅ **SEC-03** — `registration.yaml` `0640` + Synapse group (`matrix_threema_bridge_registration_group`).
+3. 🟡 **SEC-02** — empty key-storage password now refused at start (fail-fast). *Open: switch to a per-login secret.*
+4. ✅ **SEC-08** — version removed from unauthenticated `/health`.
+
+### Tier 2 — Lifecycle refactor (fixes the dominant stability defect)
+
+5. **ARC-01 + COR-01** — add teardown to the `ThreemaBridgeClient` contract and thread it from the runtime down to `UserBridgeSession.stop()`. *One cohesive refactor.*
+6. **COR-07** — hook a real `disconnect()` into graceful shutdown; close the HTTP listener; settle in-flight backfill.
+7. **COR-02** — reduce the runtime's `unhandledRejection` handlers to exactly one (tie lifecycle to the session).
+8. **COR-03** — decide the `unhandledRejection` policy in main (fatal vs. typed handling) — consistent with `uncaughtException`.
+
+   *→ Items 5–8 together end the "Duplicate connection" flap loop.*
+
+### Tier 3 — Correctness hardening (dedup & races)
+
+9. **COR-04** — defuse the first-contact race: catch `DuplicatePortalError` in `#ensureGhostAndPortal` + re-fetch (or per-conversation mutex); reserve the portal before room creation.
+10. **COR-05 / COR-06** — idempotency via a unique index on `events(owner, login, threema_message_id, direction)`; dedup on the Matrix→Threema path too (`matrix_event_id`). *Builds on ARC-04/ARC-05 (migrations + transactions).*
+11. **SEC-07** — scope dedup/listing queries by owner (`hasEventForThreemaMessage`, `listEvents`).
+
+### Tier 4 — Tooling, schema & structure (mid-term)
+
+12. **QUA-01** — ESLint (typed) + Prettier + a `lint` CI step. *Catches classes like COR-02/QUA-02 automatically going forward.*
+13. **ARC-04** — versioned migration runner (forward-only) on `SqlExecutor`.
+14. **ARC-05** — `pg.Pool` with reconnect; optional `transaction(fn)`.
+15. **QUA-05 / ARC-02** — extract the inline runtime string into a real `.ts` file (type checking/lint/test); pin the vendor commit, gate bumps on a green inventory run.
+16. **QUA-02** — remove or correctly wire the dead export `toMatrixTextMessageEvent`.
+17. **QUA-03 / SEC-05** — route runtime `console.*` logging through a Pino child (uniform redaction/levels/JSON).
+
+### Tier 5 — Known limitations / hardening notes (deliberate, as needed)
+
+18. **ARC-03** — per-owner ghost namespacing, if true multi-tenant operation. *(Known limitation.)*
+19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
+20. **SEC-04** — anchor the namespace regex to domain/end.
+21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
+22. **SEC-06 / QUA-04** — profile-path containment check; stricter tsconfig flags.
+
+### Cross-check against `PROJECTPLAN.md` (known issues)
+
+- **`stop()` no-op / "Duplicate connection"** → captured as **COR-01** (+ design root **ARC-01**), with the full causal chain incl. **COR-02/COR-07**.
+- **Ghost IDs not namespaced per owner** → **ARC-03**.
+- **Group rooms with incomplete membership** → **ARC-07**.
+- Status/observability gaps are addressed implicitly in **COR-03** (error-handling policy) and the logging findings **SEC-05/QUA-03**.

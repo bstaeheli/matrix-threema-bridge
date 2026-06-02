@@ -20,14 +20,14 @@ test("loads the development example config", async () => {
   assert.deepEqual(config.bridge.allowed_users, ["@*:localhost"]);
 });
 
-test("createAllowedUserMatcher allows all when no patterns given", () => {
+test("createAllowedUserMatcher denies all when no patterns given (fail-closed)", () => {
   const matcher = createAllowedUserMatcher(undefined);
-  assert.equal(matcher("@anyone:example.com"), true);
+  assert.equal(matcher("@anyone:example.com"), false);
 });
 
-test("createAllowedUserMatcher allows all when empty array given", () => {
+test("createAllowedUserMatcher denies all when empty array given (fail-closed)", () => {
   const matcher = createAllowedUserMatcher([]);
-  assert.equal(matcher("@anyone:example.com"), true);
+  assert.equal(matcher("@anyone:example.com"), false);
 });
 
 test("createAllowedUserMatcher matches glob patterns", () => {

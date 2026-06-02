@@ -108,7 +108,44 @@ Notes:
 - All other settings have sensible defaults; see
   [`deploy/ansible/roles/matrix-threema-bridge/defaults/main.yml`](../deploy/ansible/roles/matrix-threema-bridge/defaults/main.yml).
   Common overrides: `matrix_threema_bridge_threema_environment` (`live`/`sandbox`),
-  `matrix_threema_bridge_allowed_users`.
+  `matrix_threema_bridge_allowed_users`,
+  `matrix_threema_bridge_registration_group` (see below).
+
+### `registration.yaml` permissions (Synapse read access)
+
+`registration.yaml` contains the AppService **`as_token` and `hs_token`** — full
+impersonation credentials for the bridge. The role therefore writes it **not
+world-readable**: mode `0640`, owned by the bridge user (uid `1000`) and
+**group-owned by the matrix group** so Synapse can still read it through the
+read-only bind mount you configured in Step 3.
+
+Which group owns the file is controlled by
+`matrix_threema_bridge_registration_group`. It defaults to MDAD's
+`matrix_user_groupname` (the `matrix` group). On a standard MDAD host this works
+out of the box: Synapse runs as `matrix:matrix`, so it reads the file via the
+group bit, and no other host user can read the tokens.
+
+**When to override it:** only if your Synapse container runs under a *different*
+group than the bridge's default. A wrong group means Synapse cannot read the
+registration and will fail to load the AppService (see the "Registration not
+found / unreadable" row under [Troubleshooting](#troubleshooting)). Find the
+group Synapse runs as, then set the variable to that group's name or numeric gid:
+
+```bash
+# uid:gid the running Synapse container uses (e.g. "991:991"):
+ssh matrix.<your-domain> "docker inspect matrix-synapse --format '{{.Config.User}}'"
+```
+
+```yaml
+# vars.yml — only needed if the above is NOT the default matrix group:
+matrix_threema_bridge_registration_group: "matrix"   # group name or numeric gid
+```
+
+> **Standalone (non-MDAD) note:** when `matrix_user_groupname` is undefined the
+> default falls back to the bridge's own gid (`1000`). If a separate Synapse then
+> runs under another group, you **must** set
+> `matrix_threema_bridge_registration_group` to that group — otherwise Synapse
+> loses read access to the registration.
 
 ## Step 4: Deploy
 
@@ -137,7 +174,7 @@ ssh matrix.<your-domain> "docker inspect matrix-threema-bridge \
 # Health check (from the homeserver network)
 ssh matrix.<your-domain> "docker run --rm --network=matrix-homeserver curlimages/curl \
   -s http://matrix-threema-bridge:9000/health"
-# → {"ok":true,"version":"0.1.0"}
+# → {"ok":true}   (unauthenticated liveness probe; intentionally no version)
 ```
 
 ## Step 6: Pair Your Threema Account
@@ -167,8 +204,9 @@ ansible-playbook -i inventory/hosts \
   /path/to/matrix-threema-bridge/deploy/ansible/threema-bridge.yml --tags=setup-all,start
 ```
 
-To confirm the running version: send `!threema status` in the management room,
-or curl the `/health` endpoint (see Step 5).
+To confirm the running version: send `!threema status` in the management room.
+(The `/health` endpoint is an unauthenticated liveness probe and intentionally
+does not expose the version.)
 
 ## Architecture Notes
 
@@ -217,6 +255,7 @@ Key points:
 | `EACCES: permission denied … config.yaml` | Config not readable by the container user | The role owns config as uid 1000; ensure `matrix_threema_bridge_uid` matches the image user (1000) |
 | "Cannot connect to homeserver" | Wrong/missing homeserver network | Confirm the container is on Synapse's network (`docker inspect … NetworkSettings.Networks`) |
 | "Registration not found" | Synapse doesn't see the registration | Check the `matrix_synapse_*` vars from Step 3 and restart Synapse (`just install-all`) |
+| Registration not found / unreadable, despite the mount | Synapse runs under a group that can't read the `0640` `registration.yaml` | Set `matrix_threema_bridge_registration_group` to Synapse's group (see [registration.yaml permissions](#registrationyaml-permissions-synapse-read-access)) and re-run the bridge playbook |
 | "Key storage password wrong" | Wrong `matrix_threema_bridge_key_storage_password` | Fix the value and re-run the bridge playbook |
 | Threema session lost after restart | Profile dir not persisted | Ensure `/matrix/threema-bridge/profiles/` exists and is owned by uid 1000 |
 | Ghost users can't join rooms | Token mismatch | `as_token`/`hs_token` must match in config and registration (both come from the same vars) |
