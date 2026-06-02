@@ -46,6 +46,16 @@
     daemon_reload: true
   when: matrix_threema_bridge_systemd_service_result.changed | bool
 
+# The systemd unit runs `docker create`/`docker start`, which never pull. Pull here
+# so re-running the playbook actually picks up a new image. `docker pull` re-checks the
+# registry every time, so this also handles moving tags (e.g. `:0.1`, `:latest`): a
+# newer digest prints "Downloaded newer image" -> changed -> the restart below fires.
+- name: Ensure matrix-threema-bridge container image is pulled
+  ansible.builtin.command:
+    cmd: "{{ matrix_threema_bridge_host_command_docker }} pull {{ matrix_threema_bridge_container_image }}"
+  register: matrix_threema_bridge_image_pull_result
+  changed_when: "'Downloaded newer image' in matrix_threema_bridge_image_pull_result.stdout"
+
 - name: Ensure matrix-threema-bridge is started and enabled
   ansible.builtin.systemd:
     name: matrix-threema-bridge.service
@@ -54,11 +64,12 @@
   tags:
     - start
 
-- name: Ensure matrix-threema-bridge is restarted after config/registration changes
+- name: Ensure matrix-threema-bridge is restarted after image/config/registration changes
   ansible.builtin.systemd:
     name: matrix-threema-bridge.service
     state: restarted
   when: >-
-    (matrix_threema_bridge_config_result.changed | default(false))
+    (matrix_threema_bridge_image_pull_result.changed | default(false))
+    or (matrix_threema_bridge_config_result.changed | default(false))
     or (matrix_threema_bridge_registration_result.changed | default(false))
     or (matrix_threema_bridge_systemd_service_result.changed | default(false))
