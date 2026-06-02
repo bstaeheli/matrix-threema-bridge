@@ -114,6 +114,35 @@ Acceptance:
 Touched: new credential storage, `MatrixAppServiceRuntime`/room service, crypto/E2EE integration,
 `config.ts`.
 
+### Phase 5 — Start conversations from Matrix (open by Threema ID)
+
+Goal: let a Matrix user initiate a 1:1 Threema conversation by ID, instead of only being able
+to reply once a contact has messaged them. (Independent of Phases 1–4 and relatively low-effort;
+can be picked up early.)
+
+Scope:
+- Management command `!threema open <THREEMA-ID>` (aliases `dm`/`pm`) in `ManagementCommandHandler`:
+  extend `#parseCommand` to also return the argument (today it drops everything after the verb),
+  add the verb(s) to `#knownCommands`, validate the ID (`^[0-9A-Z*][0-9A-Z]{7}$`), and add an
+  `openConversationForUser` callback.
+- New client capability `openConversation(threemaId)` on `ThreemaBridgeClient`/`LoadedThreemaIdentity`,
+  plumbed through the headless runtime. Upstream already supports add-by-identity: `model.contacts`
+  does a directory lookup (`this._services.directory.identity(id)`,
+  `vendor/threema-desktop/apps/desktop/src/common/model/contact.ts:563`) and `add.fromLocal(...)`
+  when the contact is missing; return the `contact-<ID>` tag plus display name.
+- Create the portal proactively by factoring an "ensure portal for a contact conversation" helper
+  out of `ThreemaIncomingTextRouter.#ensureGhostAndPortal` and sharing it; key on `contact-<ID>` so
+  a later incoming message reuses the same room.
+
+Acceptance:
+- `!threema open <ID>` for a never-contacted ID creates a Matrix portal; a message typed there is
+  delivered on Threema; a reply lands in the same room. Idempotent for an existing contact; friendly
+  errors for invalid/unknown IDs.
+
+Touched: `management/ManagementCommandHandler.ts`, `main.ts` (wiring),
+`threema/ThreemaBridgeClient.ts` + `threema/HeadlessBackendRuntimeLoader.ts` (new capability),
+`matrix/ThreemaIncomingTextRouter.ts` (shared ensure-portal helper).
+
 ## Critical Risks
 
 | Risk | Impact | Mitigation |
@@ -133,3 +162,16 @@ Touched: new credential storage, `MatrixAppServiceRuntime`/room service, crypto/
   Phase 1 lands full membership sync.
 - `stop-pairing` provides management UX; real cancellation depends on the underlying Threema pairing
   operation exposing a cancellable handle.
+- **`UserBridgeSession.stop()` is a no-op** (`session/BridgeSessionManager.ts:248`): it only flips the
+  status flag and does not tear down the headless backend / Threema connection. The connection-error
+  reconnect path (`main.ts` `onConnectionError` → `reconnectSession`) therefore creates a *new* backend
+  without disposing the old one, stacking mediator connections with the same device ID →
+  `code=4112 Duplicate connection` flap. Needs a real `dispose()`/disconnect plumbed from the headless
+  runtime through `LoadedThreemaIdentity`/`ThreemaDesktopAdapter` into `stop()`, plus overlap-safe
+  reconnect. (Qualifies the "reconnect / graceful shutdown" item under Completed.)
+- **`status` observability gaps** (`management/ManagementCommandHandler.#sendStatus`): the bridge
+  version is only printed when a login exists (not in the "no login yet" reply); and `Session status:
+  running` reflects only that `loadExistingIdentity()` resolved (backend created) — it is never updated
+  from the live Threema connection, so it can read `running` while the mediator link is down. Print the
+  version in both branches and surface a real connection state (the runtime already logs
+  `loadingState 'ready'` / `connection.*` transitions).
