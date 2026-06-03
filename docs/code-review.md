@@ -27,8 +27,8 @@
 | Security (SEC) | 0 | 2 | 3 | 3 | 1 | 9 |
 | Correctness & Stability (COR) | 0 | 1 | 4 | 2 | 0 | 7 |
 | Maintainability & Quality (QUA) | 0 | 0 | 2 | 3 | 0 | 5 |
-| Architecture & Design (ARC) | 0 | 1 | 4 | 2 | 0 | 7 |
-| **Σ** | **0** | **4** | **13** | **10** | **1** | **28** |
+| Architecture & Design (ARC) | 0 | 1 | 3 | 3 | 0 | 7 |
+| **Σ** | **0** | **4** | **12** | **11** | **1** | **28** |
 
 > No critical findings. The 4 high-severity items are 3 configuration/fail-open weaknesses (SEC) and one lifecycle design defect (COR-01/ARC-01, the same root cause). The core isolation model at the content layer is solid.
 
@@ -248,12 +248,13 @@
 - **Impact:** High maintenance cost on vendor bumps; the deep reach into private model APIs is the structural core risk of the project.
 - **Recommendation:** Keep/extend the existing drift tripwires (inventory/contract tests, build-time guards that throw on unresolved aliases/`import.meta.env` keys — `HeadlessBackendRuntimeLoader.ts:139-144`); pin the vendor submodule commit explicitly and gate bumps on a green inventory run; extract the inline runtime out of the string (see **QUA-05**) so this layer is type-checked.
 
-### [ARC-03] Ghost Matrix IDs are not namespaced per owner (shared ghosts)            Severity: Medium
+### [ARC-03] Ghost Matrix IDs are shared per Threema identity (one ghost per contact)            Severity: Low — accepted design
 
-- **File:** `apps/bridge/src/storage/remote-users.ts:63-64` (`createGhostMatrixUserId(threemaIdentity, homeserverDomain)` without owner); global profile set in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:285-288` (`ensureGhostProfile` → `intent.setDisplayName`)
-- **Finding:** The ghost localpart contains **only** the Threema identity, not the owner. Two Matrix owners sharing the same Threema contact share **one** ghost Matrix account; its display name is set globally — owner A's name overwrites owner B's.
-- **Impact:** Portals isolate **content/conversations** cleanly (separate rooms, owner-scoped PKs), but the ghost **profile** (name, future avatar) is global → cross-owner metadata bleed; the same ghost is a member of multiple owners' DM rooms. Acceptable for self-host/family, a real isolation gap for true multi-tenant operation.
-- **Recommendation:** Namespace the ghost localpart per owner (e.g. weave in a short hash of `ownerMatrixUserId`/`loginId`) when multi-tenant isolation is required. The `remote_users` table is already owner-keyed, so the mapping layer is ready. (Known limitation, `PROJECTPLAN.md:158-159`.)
+- **File:** `apps/bridge/src/storage/remote-users.ts:63-64` (`createGhostMatrixUserId(threemaIdentity, homeserverDomain)` without owner); global profile set in `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:285-288` (`ensureGhostProfile` → `intent.setDisplayName`); name source `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:538` (`senderName = receiver.view.displayName`)
+- **Observation:** The ghost localpart contains **only** the Threema identity, not the owner. Two Matrix owners who both talk to the same Threema contact share **one** ghost Matrix account, and its display name is set globally on that account.
+- **Assessment — deliberate design, not a defect:** A Threema contact is **one global identity** (the 8-char ID); the same external person leaves the same trace regardless of which of the server's users talks to them, so mapping that identity to a single shared ghost is the correct model. This matches **mautrix bridges** (e.g. mautrix-signal): their ghost table is keyed by `(bridge_id, remote_user_id)` — global per remote user, not per login — with display name/avatar set globally on that shared ghost. Content stays isolated regardless (separate portals, owner-scoped PKs), and Matrix room membership is **not** cross-visible (owner A cannot see owner B's DM rooms).
+- **Only caveat:** because `intent.setDisplayName` writes the **shared** account, the display name is last-writer-wins. The name comes from Threema's `view.displayName`, which is normally the contact's own broadcast nickname (global, like Signal's profile name → no collision) but **can** be a locally assigned first/last name if an owner renamed the contact in their Threema app — only then do two owners overwrite each other's name. Cosmetic for a self-host/trusted server; relevant only under hostile multi-tenant operation.
+- **Recommendation:** Keep the shared-ghost model. To remove even the cosmetic last-writer-wins, prefer the contact's broadcast nickname over a locally assigned name when setting the global display name (as mautrix-signal leans on the Signal profile name). Per-owner ghost localpart namespacing (weave in a hash of `ownerMatrixUserId`/`loginId`; the `remote_users` table is already owner-keyed) is reserved for true hostile multi-tenant isolation only. (Known limitation, `PROJECTPLAN.md:158-159`.)
 
 ### [ARC-04] Schema management only via `CREATE TABLE IF NOT EXISTS`, no migrations/versioning            Severity: Medium — ✅ resolved
 
@@ -331,7 +332,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 
 ### Tier 5 — Known limitations / hardening notes (deliberate, as needed)
 
-18. **ARC-03** — per-owner ghost namespacing, if true multi-tenant operation. *(Known limitation.)*
+18. **ARC-03** — *accepted design* (shared ghost per Threema identity, consistent with mautrix-signal). Optional: prefer the contact's broadcast nickname over a locally assigned name to remove the cosmetic last-writer-wins; per-owner namespacing only for hostile multi-tenant.
 19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
 20. **SEC-04** — anchor the namespace regex to domain/end.
 21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
