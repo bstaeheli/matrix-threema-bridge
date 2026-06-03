@@ -49,6 +49,35 @@ Read these documents before implementation work:
   - `remote_users` for Threema contact ghost mappings.
   - `events` for Matrix/Threema message mappings.
 
+## Schema Migrations (production-critical)
+
+The bridge runs against live, persistent multi-user databases. Schema changes must never
+reach a deployed database without a migration. This is a hard requirement, not a guideline.
+
+- **Every schema change ships as a versioned, forward-only migration.** Adding/altering a
+  table, column, index, or constraint requires a new migration step with a monotonically
+  increasing version. Never edit an already-released migration.
+- **`CREATE TABLE IF NOT EXISTS` is NOT a migration.** It is a no-op on an existing table, so
+  a new column silently never lands on deployed databases. Do not add columns by editing the
+  `IF NOT EXISTS` DDL in `apps/bridge/src/storage/schema.ts` and assuming it will apply.
+- **Migrations run automatically on startup.** `migrate()` must detect the database's current
+  schema version, apply only the outstanding steps in order, and record the new version
+  (e.g. a `schema_version` row in `bridge_state` or a dedicated `migrations` table). A fresh
+  database and an existing one must converge to the same schema with no manual SQL.
+- **One migration runner, both dialects.** Migrations go through the `SqlExecutor` seam and
+  must apply identically to PostgreSQL (first-class) and SQLite. Keep dialect differences out
+  of domain logic. Wrap multi-statement migrations in a transaction where the dialect supports
+  it, and make each step idempotent/safe to re-run.
+- **No destructive change without an explicit, reviewed path.** Dropping or renaming a column
+  or table, or narrowing a type, requires a deliberate migration that preserves or intentionally
+  discards data — call it out in the change description. Never rely on data loss as the upgrade
+  mechanism.
+- **Test every migration.** A migration needs a test that starts from the prior schema, applies
+  the step, and asserts the resulting schema/data — plus the fresh-install path. Both must be
+  green before the change is considered done.
+- Until the versioned runner exists, treat building it (review finding **ARC-04**,
+  `docs/code-review.md`) as a prerequisite for any further schema change.
+
 ## Current Capabilities
 
 The MVP is complete and the project is past it. The "do not implement before the text MVP"
