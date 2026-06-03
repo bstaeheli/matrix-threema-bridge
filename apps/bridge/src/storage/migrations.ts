@@ -1,0 +1,174 @@
+import { schemaStatementsFor, type DatabaseDialect } from "./schema.js";
+import { toIsoTimestamp, type SqlExecutor } from "./sql.js";
+
+/**
+ * A single forward-only schema migration.
+ *
+ * Each migration carries a monotonically increasing {@link version}, a human-readable
+ * {@link name}, and an {@link up} routine that issues its statements through the
+ * dialect-neutral {@link SqlExecutor} seam. Migrations are never edited once released;
+ * schema evolution always appends a new step with a higher version (see the
+ * "Schema Migrations" section in `AGENTS.md`).
+ */
+export interface Migration {
+  readonly version: number;
+  readonly name: string;
+  up(executor: SqlExecutor, dialect: DatabaseDialect): Promise<void>;
+}
+
+/**
+ * Transactional execution boundary for a single migration step.
+ *
+ * Both backends apply migrations over a single connection, so wrapping the step's
+ * statements plus the version-record INSERT in one transaction guarantees we never
+ * leave a half-applied step with (or without) a recorded version:
+ *
+ * - SQLite (`node:sqlite` `DatabaseSync`) runs `BEGIN`/`COMMIT`/`ROLLBACK` on its one handle.
+ * - PostgreSQL runs on a single `pg.Client` (review finding ARC-05), so `BEGIN`/`COMMIT`/
+ *   `ROLLBACK` issued as plain statements apply to that same connection. There is no
+ *   connection pool to confuse the transaction with — which is exactly why the simple
+ *   `run("BEGIN")` / `run("COMMIT")` approach is safe here today. If ARC-05 later
+ *   introduces a `pg.Pool`, this boundary must move to a pinned/checked-out connection.
+ */
+export interface MigrationTransaction {
+  begin(): Promise<void>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+}
+
+/**
+ * Default transaction boundary that issues plain SQL through the executor. Works for both
+ * dialects given the single-connection model described on {@link MigrationTransaction}.
+ */
+export function executorTransaction(executor: SqlExecutor): MigrationTransaction {
+  return {
+    begin: () => executor.run("BEGIN"),
+    commit: () => executor.run("COMMIT"),
+    rollback: () => executor.run("ROLLBACK")
+  };
+}
+
+const SCHEMA_MIGRATIONS_TABLE = `CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+  )`;
+
+/**
+ * The ordered, forward-only list of production migrations.
+ *
+ * Migration #1 is the baseline schema. It is intentionally the exact set of
+ * `CREATE TABLE/INDEX IF NOT EXISTS` statements that the pre-migration code applied via
+ * `schemaStatementsFor()`. Keeping every v1 statement `IF NOT EXISTS` makes *baseline
+ * adoption* non-destructive: a database created by the old "loop all DDL" code already has
+ * these tables but an empty `schema_migrations`. Re-running v1 against it is a no-op (the
+ * tables already exist), after which we record version 1 to adopt that existing database
+ * into the versioned scheme. A fresh database runs the same statements to create everything
+ * and likewise records version 1, so both paths converge to an identical, version-1 schema.
+ */
+export const MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    name: "baseline-schema",
+    async up(executor, dialect) {
+      for (const statement of schemaStatementsFor(dialect)) {
+        await executor.run(statement);
+      }
+    }
+  }
+];
+
+/**
+ * Forward-only migration runner shared by every database backend.
+ *
+ * On {@link run} it ensures the `schema_migrations` bookkeeping table exists, reads the
+ * current version, then applies every outstanding migration in ascending order — each one
+ * wrapped in its own transaction together with its version-record INSERT.
+ */
+export class MigrationRunner {
+  readonly #executor: SqlExecutor;
+  readonly #dialect: DatabaseDialect;
+  readonly #migrations: readonly Migration[];
+  readonly #transaction: MigrationTransaction;
+  readonly #now: () => Date;
+
+  public constructor(options: {
+    readonly executor: SqlExecutor;
+    readonly dialect: DatabaseDialect;
+    /** Override the migration list for testing. Defaults to the production {@link MIGRATIONS}. */
+    readonly migrations?: readonly Migration[];
+    /** Override the transaction boundary. Defaults to {@link executorTransaction}. */
+    readonly transaction?: MigrationTransaction;
+    readonly now?: () => Date;
+  }) {
+    this.#executor = options.executor;
+    this.#dialect = options.dialect;
+    this.#migrations = options.migrations ?? MIGRATIONS;
+    this.#transaction = options.transaction ?? executorTransaction(options.executor);
+    this.#now = options.now ?? (() => new Date());
+
+    assertStrictlyIncreasingVersions(this.#migrations);
+  }
+
+  public async run(): Promise<void> {
+    await this.#executor.run(SCHEMA_MIGRATIONS_TABLE);
+
+    const currentVersion = await this.#currentVersion();
+
+    for (const migration of this.#migrations) {
+      if (migration.version <= currentVersion) {
+        continue;
+      }
+      await this.#applyStep(migration);
+    }
+  }
+
+  async #currentVersion(): Promise<number> {
+    const row = await this.#executor.get<{ readonly version: number | bigint | null }>(
+      "SELECT MAX(version) AS version FROM schema_migrations"
+    );
+    const value = row?.version;
+    if (value === null || value === undefined) {
+      return 0;
+    }
+    return Number(value);
+  }
+
+  async #applyStep(migration: Migration): Promise<void> {
+    await this.#transaction.begin();
+    try {
+      await migration.up(this.#executor, this.#dialect);
+      await this.#executor.run("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", [
+        migration.version,
+        toIsoTimestamp(this.#now())
+      ]);
+      await this.#transaction.commit();
+    } catch (error) {
+      await this.#transaction.rollback();
+      throw new MigrationError(migration, { cause: error });
+    }
+  }
+}
+
+export class MigrationError extends Error {
+  public readonly version: number;
+  public readonly migrationName: string;
+
+  public constructor(migration: Migration, options?: { readonly cause?: unknown }) {
+    super(`Migration ${migration.version} (${migration.name}) failed`, options);
+    this.name = "MigrationError";
+    this.version = migration.version;
+    this.migrationName = migration.name;
+  }
+}
+
+function assertStrictlyIncreasingVersions(migrations: readonly Migration[]): void {
+  let previous = 0;
+  for (const migration of migrations) {
+    if (migration.version <= previous) {
+      throw new Error(
+        `Migrations must have strictly increasing versions; got ${migration.version} after ${previous}`
+      );
+    }
+    previous = migration.version;
+  }
+}

@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { schemaStatementsFor } from "./schema.js";
+import { MigrationRunner, type MigrationTransaction } from "./migrations.js";
 import type { SqlExecutor, SqlRow, SqlValue } from "./sql.js";
 
 export class SqliteBridgeDatabase implements SqlExecutor {
@@ -22,9 +22,14 @@ export class SqliteBridgeDatabase implements SqlExecutor {
   }
 
   public async migrate(): Promise<void> {
-    for (const statement of schemaStatementsFor("sqlite")) {
-      await this.run(statement);
-    }
+    // `node:sqlite` runs transaction-control statements through `exec`, not prepared
+    // statements, so we drive BEGIN/COMMIT/ROLLBACK that way rather than via `run`.
+    const transaction: MigrationTransaction = {
+      begin: async () => this.#database.exec("BEGIN"),
+      commit: async () => this.#database.exec("COMMIT"),
+      rollback: async () => this.#database.exec("ROLLBACK")
+    };
+    await new MigrationRunner({ executor: this, dialect: "sqlite", transaction }).run();
   }
 
   public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<void> {

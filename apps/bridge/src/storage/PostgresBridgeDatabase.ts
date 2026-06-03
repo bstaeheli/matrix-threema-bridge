@@ -1,5 +1,5 @@
 import { Client } from "pg";
-import { schemaStatementsFor } from "./schema.js";
+import { MigrationRunner } from "./migrations.js";
 import type { SqlExecutor, SqlRow, SqlValue } from "./sql.js";
 
 export class PostgresBridgeDatabase implements SqlExecutor {
@@ -26,9 +26,7 @@ export class PostgresBridgeDatabase implements SqlExecutor {
   }
 
   public async migrate(): Promise<void> {
-    for (const statement of schemaStatementsFor("postgres")) {
-      await this.run(statement);
-    }
+    await new MigrationRunner({ executor: this, dialect: "postgres" }).run();
   }
 
   public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<void> {
