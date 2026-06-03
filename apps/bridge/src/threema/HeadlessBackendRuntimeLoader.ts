@@ -73,10 +73,12 @@ export class HeadlessBackendRuntimeLoader {
         }
       ) => Promise<{ messageId: string }>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
+      disconnect?: () => Promise<void>;
     };
 
     return {
       profileDir: input.profileDir,
+      disconnect: result.disconnect,
       sendTextMessage: result.sendTextMessage,
       sendMediaMessage: result.sendMediaMessage,
       sendGroupTextMessage: result.sendGroupTextMessage,
@@ -829,9 +831,12 @@ function createVirtualRuntimeSource(): string {
       console.info = origConsoleInfo;
 
       // Catch connection errors (e.g. DESK-487 / code=4112 Duplicate connection) to prevent
-      // unhandled rejection from crashing the process via WASM abort.
+      // unhandled rejection from crashing the process via WASM abort. Hoisted to the function
+      // scope so disconnect() can deregister it; otherwise every loadExistingIdentity leaks a
+      // process-level 'unhandledRejection' listener (one per session load).
+      let connectionErrorHandler = undefined;
       if (options.onConnectionError) {
-        const connectionErrorHandler = (reason) => {
+        connectionErrorHandler = (reason) => {
           if (reason instanceof Error && (
             reason.message.includes('TODO(DESK-') ||
             reason.message.includes('Duplicate connection') ||
@@ -839,10 +844,26 @@ function createVirtualRuntimeSource(): string {
             reason.message.includes('Connection closed with unrecoverable')
           )) {
             process.off('unhandledRejection', connectionErrorHandler);
+            connectionErrorHandler = undefined;
             options.onConnectionError(reason);
           }
         };
         process.on('unhandledRejection', connectionErrorHandler);
+      }
+
+      // Tear the session down: close the CSP connection AND disable auto-connect (so the
+      // backend does not immediately reconnect and trigger a fresh 'Duplicate connection'),
+      // then deregister the connection-error listener registered above.
+      async function disconnect() {
+        if (connectionErrorHandler) {
+          process.off('unhandledRejection', connectionErrorHandler);
+          connectionErrorHandler = undefined;
+        }
+        try {
+          capturedHandle?.connectionManager?.disconnectAndDisableAutoConnect?.();
+        } catch {
+          // Best-effort teardown: a backend that never fully connected has nothing to close.
+        }
       }
 
       async function sendTextMessage(recipientIdentity, text) {
@@ -1026,7 +1047,7 @@ function createVirtualRuntimeSource(): string {
         return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, backfillMessagesSince };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, backfillMessagesSince };
     }
 
     export async function ${pairingRuntimeExportName}(options) {

@@ -190,6 +190,50 @@ test("sendTextMessage delegates to loaded identity and extracts identity from co
   }
 });
 
+test("disconnect tears down the loaded identity and blocks further sends until reloaded", async () => {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
+
+  try {
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.bin"), "");
+
+    let disconnectCalls = 0;
+    const adapter = new ThreemaDesktopAdapter({
+      profileDir,
+      backendHost: {
+        async loadExistingIdentity() {
+          return {
+            profileDir,
+            sendTextMessage: async () => ({ messageId: "msg-1" }),
+            disconnect: async () => {
+              disconnectCalls += 1;
+            }
+          };
+        },
+        async startPairing() {
+          throw new Error("not used");
+        }
+      }
+    });
+
+    await adapter.loadExistingIdentity({ keyStoragePassword: "" });
+    await adapter.disconnect();
+
+    assert.equal(disconnectCalls, 1);
+    // After disconnect the loaded identity is cleared, so sending fails until a fresh load.
+    await assert.rejects(
+      adapter.sendTextMessage({ conversationId: "contact-ABCD1234", text: "hi" }),
+      ThreemaBackendIntegrationBlockedError
+    );
+
+    // disconnect is idempotent / safe with no loaded identity.
+    await adapter.disconnect();
+    assert.equal(disconnectCalls, 1);
+  } finally {
+    await rm(profileDir, { recursive: true, force: true });
+  }
+});
+
 test("incoming message callback is passed through to backend host", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 

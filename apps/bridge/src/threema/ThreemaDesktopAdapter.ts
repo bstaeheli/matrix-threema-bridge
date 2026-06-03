@@ -122,6 +122,11 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     }
     return await backfillFn(sinceMs, maxMessages);
   }
+
+  public async disconnect(): Promise<void> {
+    await this.#loadedIdentity?.disconnect?.();
+    this.#loadedIdentity = undefined;
+  }
 }
 
 /**

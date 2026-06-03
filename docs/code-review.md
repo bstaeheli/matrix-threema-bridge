@@ -123,26 +123,29 @@
 
 ## Pass 2 — Correctness & Stability
 
-### [COR-01] Sessions are never really stopped (`stop()` is a no-op) → "Duplicate connection" on reconnect/restart            Severity: High
+### [COR-01] Sessions are never really stopped (`stop()` is a no-op) → "Duplicate connection" on reconnect/restart            Severity: High — ✅ resolved
 
 - **File:** `apps/bridge/src/session/BridgeSessionManager.ts:248-250` (`UserBridgeSession.stop()` only sets `#status = "stopped"`); reuse of the same session at `:196-205` (`#getOrCreateSession`); reconnect path `:90-94`; `start()` early-return `:223-226`; trigger in `apps/bridge/src/main.ts:234-243`. The underlying client (`ThreemaBridgeClient`/`ThreemaDesktopAdapter`) has **no** `disconnect()` method.
 - **Finding:** `stop()` only marks the session as stopped, but **neither** closes the Threema backend connection **nor** disposes the loaded identity. `reconnectSession()` calls `stopSession()` → `startSession()`; because the same `UserBridgeSession` instance remains in the `#sessions` map and is reused, `start()` calls `loadExistingIdentity()` again on the same client → a **second** backend connection is created while the first is still alive.
 - **Impact:** Threema rejects the second connection (`code=4112 Duplicate connection`, DESK-487). The `onConnectionError` handler (`main.ts:234-243`) then triggers **another** reconnect after 5s, which again produces a duplicate connection → an **endless flap loop**. The same pattern occurs on restart: because shutdown does not disconnect cleanly (see COR-07), the Threema server still holds the old device connection, and `startStoredSessions()` runs into the same collision. This is the known issue noted in `PROJECTPLAN.md` — confirmed here with its causal chain.
 - **Recommendation:** Introduce a real `disconnect()`/`dispose()` operation on `ThreemaBridgeClient` that closes the backend endpoint/connection and frees the WASM/endpoint resources; `UserBridgeSession.stop()` must **await** it and set the status only afterwards. On reconnect, either remove the session from `#sessions` and build a **fresh** client, or explicitly disconnect the client before reconnecting. Add backoff + a cap to reconnect to break the flap loop.
+- **✅ Resolution:** Added `disconnect()` to `ThreemaBridgeClient`, threaded from the runtime (`HeadlessBackendRuntimeLoader` now exposes a `disconnect()` that calls `connectionManager.disconnectAndDisableAutoConnect()` — closes the CSP connection **and** disables auto-reconnect) → adapter → `UserBridgeSession.stop()` (now `async`, awaits the disconnect). `stopSession()`/`stopAllSessions()`/`unpairUser()` await it, and `stopSession()` **evicts** the session from `#sessions` so `reconnectSession()` (= stop→start) builds a **fresh** client/backend — no second connection against a live one. Covered by new tests in `bridge-session-manager.test.ts` (disconnect-on-stop + eviction, reconnect rebuilds, robust stop-all) and `threema-adapter.test.ts`.
 
-### [COR-02] `unhandledRejection` listeners accumulate per identity load            Severity: Medium
+### [COR-02] `unhandledRejection` listeners accumulate per identity load            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:833-846`
 - **Finding:** Every `loadExistingIdentity` call registers a new process-wide handler via `process.on('unhandledRejection', connectionErrorHandler)`. That handler removes itself **only** when the rejected reason is recognized as a connection error. On every reconnect/reload (see COR-01) another handler is added; non-matching rejections leave all old handlers installed.
 - **Impact:** Listener leak with `MaxListenersExceededWarning`; on a single matching rejection **multiple** stale handlers fire → multiple reconnects triggered in parallel, amplifying the flap loop from COR-01.
 - **Recommendation:** Register exactly **one** process-wide handler (e.g. in the loader constructor), or remove the previous handler before adding a new one and tie the handler's lifetime to the session (remove in `stop()`).
+- **✅ Resolution:** The per-load `connectionErrorHandler` is now hoisted and **deregistered on `disconnect()`** (and still self-removes when it fires), so its lifetime is bounded to the live session and removed on stop — no accumulation across reconnects/reloads.
 
-### [COR-03] `unhandledRejection` in the main process is swallowed (no exit), inconsistent with `uncaughtException`            Severity: Medium
+### [COR-03] `unhandledRejection` in the main process is swallowed (no exit), inconsistent with `uncaughtException`            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/main.ts:580-582` (fatal log only) versus `:576-578` (`uncaughtException` → `process.exit(1)`)
 - **Finding:** An unhandled promise rejection is merely logged; the process keeps running in a potentially inconsistent state. `uncaughtException`, by contrast, terminates the process. Node has terminated on `unhandledRejection` by default since v15 — here that is deliberately suppressed.
 - **Impact:** After an unhandled rejection (e.g. a failed DB write with half-finished state) the bridge keeps running half-broken instead of letting the orchestrator restart it — errors are masked. There is also a subtle interaction with the connection-error handler (COR-02), which also listens on `unhandledRejection`.
 - **Recommendation:** Define the policy explicitly: either treat as fatal (log cleanly → `exit`, leave the restart to the orchestrator) or handle it in a typed, targeted way. Document or align the deviation from `uncaughtException`.
+- **✅ Resolution:** Policy decided and documented in code: **non-fatal by design** for a multi-user bridge. The known Threema connection rejections are now handled and deregistered per session in the runtime; the global handler logs genuinely unexpected rejections at `error` level (down from `fatal`) and intentionally does **not** exit — killing the process would tear down every user's session for one stray rejection. The deviation from `uncaughtException` is now explained in a comment.
 
 ### [COR-04] First-contact race: concurrent messages create duplicate rooms / a dropped message            Severity: Medium
 
@@ -165,12 +168,13 @@
 - **Impact:** Rare duplicate messages in Matrix at startup. Low.
 - **Recommendation:** Enforce idempotency via a unique index on `events(owner_matrix_user_id, login_id, threema_message_id, direction)` and make `recordEvent` the dedup authority (insert-or-ignore) instead of relying on the read check.
 
-### [COR-07] Graceful shutdown closes neither the HTTP listener nor disconnects Threema cleanly            Severity: Low
+### [COR-07] Graceful shutdown closes neither the HTTP listener nor disconnects Threema cleanly            Severity: Low — ✅ mostly resolved
 
 - **File:** `apps/bridge/src/main.ts:549-568` (shutdown tasks + signal handlers); `stopAllSessions` → `session.stop()` (no-op, see COR-01) in `apps/bridge/src/session/BridgeSessionManager.ts:118-125`
 - **Finding:** The shutdown tasks are `stop-threema-sessions` (calls the no-op `stop()`) and `close-database`. The AppService HTTP listener is not closed, running backfill IIFEs are neither awaited nor cancelled, and the Threema connections are not actively disconnected — they only die with `process.exit(0)`.
 - **Impact:** Because the device connection is not cleanly unregistered, the Threema server still holds it for a while → the next start collides with "Duplicate connection" until the server-side timeout (the direct cause of the chain in COR-01).
 - **Recommendation:** Real `disconnect()` in shutdown (see COR-01); close the HTTP listener; track in-flight routing/backfill and settle them with a bounded timeout before `exit`.
+- **✅ Resolution:** Shutdown now (in order) closes the Matrix HTTP listener (`bridge.close()`), then disconnects all Threema sessions via the real `stopAllSessions()` → `disconnect()` (so the device connection is unregistered server-side, removing the duplicate-connection-on-restart cause), then closes the database. *Remaining (minor):* in-flight backfill IIFEs are still not explicitly awaited/cancelled with a bounded timeout — left as a small follow-up.
 
 ### Positives / strengths (Correctness & Stability)
 
@@ -234,12 +238,13 @@
 
 ## Pass 4 — Architecture & Design
 
-### [ARC-01] The `ThreemaBridgeClient` contract offers no teardown            Severity: High
+### [ARC-01] The `ThreemaBridgeClient` contract offers no teardown            Severity: High — ✅ resolved
 
 - **File:** `apps/bridge/src/threema/ThreemaBridgeClient.ts:1-8` (interface without `disconnect`/`dispose`/`stop`); `LoadedThreemaIdentity:57-70` exposes only send/backfill, no close handle. The connection created in the runtime (`Backend.createFromKeyStorage` → `backendEndpoint`/`connectionManager` in `HeadlessBackendRuntimeLoader.ts:818-825`) is never surfaced in a disposable form.
 - **Finding:** The central abstraction has no notion of "close the connection". As a result **no** layer above it (`ThreemaDesktopAdapter`, `UserBridgeSession`, `BridgeSessionManager`) *can* disconnect cleanly.
 - **Impact:** Design root cause of the "Duplicate connection" defect (**COR-01/02/07**). The no-op `stop()` is only the symptom — the root is the missing teardown in the contract.
 - **Recommendation:** Extend the interface with `disconnect()` (or `[Symbol.asyncDispose]`); thread a real teardown handle from the headless runtime through `LoadedThreemaIdentity` → `ThreemaDesktopAdapter` → `UserBridgeSession.stop()`. This is the enabling refactor for COR-01. (Documented as a known limitation in `PROJECTPLAN.md:165-170`.)
+- **✅ Resolution:** `ThreemaBridgeClient` now declares `disconnect(): Promise<void>` and `LoadedThreemaIdentity` carries an optional `disconnect` handle. The teardown is threaded runtime → `LoadedThreemaIdentity` → `ThreemaDesktopAdapter.disconnect()` (also clears the loaded identity) → `UserBridgeSession.stop()`. See COR-01 for the full chain.
 
 ### [ARC-02] Upstream coupling via runtime esbuild bundling is structurally fragile            Severity: Medium
 
@@ -306,12 +311,12 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 3. 🟡 **SEC-02** — empty key-storage password now refused at start (fail-fast). *Open: switch to a per-login secret.*
 4. ✅ **SEC-08** — version removed from unauthenticated `/health`.
 
-### Tier 2 — Lifecycle refactor (fixes the dominant stability defect)
+### Tier 2 — Lifecycle refactor (fixes the dominant stability defect) — ✅ done (`feat/lifecycle-teardown`)
 
-5. **ARC-01 + COR-01** — add teardown to the `ThreemaBridgeClient` contract and thread it from the runtime down to `UserBridgeSession.stop()`. *One cohesive refactor.*
-6. **COR-07** — hook a real `disconnect()` into graceful shutdown; close the HTTP listener; settle in-flight backfill.
-7. **COR-02** — reduce the runtime's `unhandledRejection` handlers to exactly one (tie lifecycle to the session).
-8. **COR-03** — decide the `unhandledRejection` policy in main (fatal vs. typed handling) — consistent with `uncaughtException`.
+5. ✅ **ARC-01 + COR-01** — `disconnect()` added to the `ThreemaBridgeClient` contract and threaded from the runtime (`connectionManager.disconnectAndDisableAutoConnect()`) down to async `UserBridgeSession.stop()`; reconnect evicts + rebuilds a fresh client.
+6. ✅ **COR-07** — graceful shutdown closes the Matrix HTTP listener (`bridge.close()`), then disconnects sessions, then closes the DB. *(Minor follow-up: bound in-flight backfill.)*
+7. ✅ **COR-02** — the runtime's `unhandledRejection` handler is hoisted and deregistered on `disconnect()` — bounded to the live session, no accumulation.
+8. ✅ **COR-03** — policy decided: non-fatal, `error`-level log, documented in code (does not kill all sessions for one stray rejection).
 
    *→ Items 5–8 together end the "Duplicate connection" flap loop.*
 

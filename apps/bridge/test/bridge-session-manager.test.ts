@@ -16,6 +16,7 @@ class FakeSessionClient implements ThreemaBridgeClient {
   public loadCalls: LoadExistingIdentityOptions[] = [];
   public sentTexts: SendTextMessageOptions[] = [];
   public sentMedia: SendMediaMessageOptions[] = [];
+  public disconnectCalls = 0;
 
   public constructor(private readonly identityExists: boolean) {}
 
@@ -40,6 +41,14 @@ class FakeSessionClient implements ThreemaBridgeClient {
   public async sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
     return { threemaMessageId: `media-${this.sentMedia.length}` };
+  }
+
+  public async backfillMessagesSince() {
+    return [];
+  }
+
+  public async disconnect(): Promise<void> {
+    this.disconnectCalls += 1;
   }
 }
 
@@ -134,6 +143,94 @@ test("restores paired sessions at startup and stops runtime sessions on shutdown
     })),
     [{ loginId: "alice-login", sessionStatus: "stopped" }]
   );
+});
+
+test("stopSession disconnects the client and evicts the session so the next start is fresh", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const clients: FakeSessionClient[] = [];
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => {
+      const client = new FakeSessionClient(true);
+      clients.push(client);
+      return client;
+    }
+  });
+
+  await manager.startSession("@alice:localhost", "alice-login");
+  const stopped = await manager.stopSession("@alice:localhost", "alice-login");
+
+  assert.equal(stopped?.sessionStatus, "stopped");
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0]?.disconnectCalls, 1);
+
+  // After eviction a fresh start must build a new client (new backend), not reuse the old one.
+  await manager.startSession("@alice:localhost", "alice-login");
+  assert.equal(clients.length, 2);
+  assert.equal(clients[1]?.loadCalls.length, 1);
+});
+
+test("reconnectSession disconnects the old client and builds a new one", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const clients: FakeSessionClient[] = [];
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => {
+      const client = new FakeSessionClient(true);
+      clients.push(client);
+      return client;
+    }
+  });
+
+  await manager.startSession("@alice:localhost", "alice-login");
+  const reconnected = await manager.reconnectSession("@alice:localhost", "alice-login");
+
+  assert.equal(reconnected.sessionStatus, "running");
+  assert.equal(clients.length, 2);
+  assert.equal(clients[0]?.disconnectCalls, 1);
+  assert.equal(clients[1]?.disconnectCalls, 0);
+});
+
+test("stopAllSessions stays robust when a client disconnect throws", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => ({
+      async hasIdentity() {
+        return true;
+      },
+      async loadExistingIdentity() {
+        return { profileDir: "profiles/fake" };
+      },
+      async startPairing() {
+        throw new Error("not used");
+      },
+      async sendTextMessage() {
+        throw new Error("not used");
+      },
+      async sendMediaMessage() {
+        throw new Error("not used");
+      },
+      async backfillMessagesSince() {
+        return [];
+      },
+      async disconnect() {
+        throw new Error("disconnect failed");
+      }
+    })
+  });
+
+  await manager.startSession("@alice:localhost", "alice-login");
+  const snapshots = await manager.stopAllSessions();
+
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0]?.sessionStatus, "stopped");
+  assert.equal(snapshots[0]?.lastError, "disconnect failed");
+  // The session map is cleared even when disconnect throws.
+  assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "stopped");
 });
 
 test("runs graceful shutdown tasks in reverse order and reports failures", async () => {

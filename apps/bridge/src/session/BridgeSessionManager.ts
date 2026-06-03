@@ -83,8 +83,12 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       };
     }
 
-    session.stop();
-    return session.snapshot();
+    await session.stop();
+    const snapshot = session.snapshot();
+    // Evict so the next startSession builds a fresh client (and a fresh backend connection)
+    // via #getOrCreateSession, rather than reusing a session whose backend is now torn down.
+    this.#sessions.delete(login.loginId);
+    return snapshot;
   }
 
   public async reconnectSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
@@ -118,9 +122,10 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
     const snapshots: UserBridgeSessionSnapshot[] = [];
     for (const session of this.#sessions.values()) {
-      session.stop();
+      await session.stop();
       snapshots.push(session.snapshot());
     }
+    this.#sessions.clear();
     return snapshots;
   }
 
@@ -133,7 +138,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     // Stop session if running
     const session = this.#sessions.get(login.loginId);
     if (session !== undefined) {
-      session.stop();
+      await session.stop();
       this.#sessions.delete(login.loginId);
     }
 
@@ -245,7 +250,12 @@ export class UserBridgeSession {
     }
   }
 
-  public stop(): void {
+  public async stop(): Promise<void> {
+    try {
+      await this.#client.disconnect();
+    } catch (error) {
+      this.#lastError = error instanceof Error ? error.message : String(error);
+    }
     this.#status = "stopped";
   }
 

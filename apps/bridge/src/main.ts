@@ -561,11 +561,18 @@ async function main(): Promise<void> {
     }
 
     // --- Graceful shutdown ---
+    // Tasks run in reverse add-order (see GracefulShutdown.run), so add them so that the
+    // Matrix HTTP listener closes first (stop accepting new events), then the Threema sessions
+    // disconnect cleanly, then the database closes.
     const shutdown = new GracefulShutdown();
-    shutdown.addTask({ name: "stop-threema-sessions", run: async () => { await sessionManager.stopAllSessions(); } });
     shutdown.addTask({
       name: "close-database",
       run: async () => { await database.close(); }
+    });
+    shutdown.addTask({ name: "stop-threema-sessions", run: async () => { await sessionManager.stopAllSessions(); } });
+    shutdown.addTask({
+      name: "close-matrix-listener",
+      run: async () => { await bridgeInstance?.close(); }
     });
 
     const handleShutdownSignal = async (signal: string) => {
@@ -592,7 +599,11 @@ async function main(): Promise<void> {
       process.exit(1);
     });
     process.on("unhandledRejection", (reason) => {
-      bootstrapLogger.fatal({ reason }, "Unhandled rejection in main process");
+      // Non-fatal by design: known Threema connection rejections (Duplicate connection, device
+      // limit, …) are handled and deregistered per session inside the headless runtime. This
+      // global handler only logs genuinely unexpected rejections — killing the process here
+      // would tear down every user's session for a single stray rejection.
+      bootstrapLogger.error({ reason }, "Unhandled rejection in main process");
     });
     process.on("exit", (code) => {
       bootstrapLogger.info({ code }, "Process exiting");

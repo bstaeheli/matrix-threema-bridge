@@ -5,6 +5,12 @@ export interface ThreemaBridgeClient {
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
   sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
   backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
+  /**
+   * Tear the Threema session down: close the connection and disable auto-reconnect. Safe to
+   * call when no identity is loaded (no-op). After this the client must be reloaded before it
+   * can send again.
+   */
+  disconnect(): Promise<void>;
 }
 
 export interface BackfillMessageMedia {
@@ -56,6 +62,8 @@ export interface LoadExistingIdentityOptions {
 
 export interface LoadedThreemaIdentity {
   readonly profileDir: string;
+  /** Closes the connection and disables auto-reconnect for this loaded identity. */
+  readonly disconnect?: () => Promise<void>;
   readonly sendTextMessage?: (recipientIdentity: string, text: string) => Promise<{ messageId: string }>;
   readonly sendMediaMessage?: (
     recipientIdentity: string,
