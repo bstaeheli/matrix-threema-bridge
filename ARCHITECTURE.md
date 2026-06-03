@@ -393,6 +393,40 @@ The `profile_dir` points to the Threema Desktop profile/key-storage directory fo
 not the primary source of bridge metadata. The database is the source of truth for which Matrix users
 are linked, which rooms exist, and how events map between networks.
 
+### Schema migrations
+
+The bridge runs against live, persistent multi-user databases, so the schema evolves through a
+**versioned, forward-only migration runner** rather than ad-hoc DDL. The runner lives in
+`apps/bridge/src/storage/migrations.ts` and runs on every startup via `migrate()`, which both
+`PostgresBridgeDatabase` and `SqliteBridgeDatabase` delegate to it through the shared `SqlExecutor`
+seam.
+
+How it works:
+
+- A bookkeeping table `schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`
+  records which versions have been applied. It is deliberately separate from `bridge_state`.
+- `MIGRATIONS` is an ordered, append-only list of steps, each with a strictly increasing integer
+  `version`, a `name`, and an `up(executor, dialect)` routine that issues statements through the
+  dialect-neutral `SqlExecutor`. The runner rejects a list whose versions are not strictly increasing.
+- On start, the runner ensures `schema_migrations` exists, reads the current `MAX(version)`, and
+  applies every step with a higher version in ascending order. Each step runs in its own transaction
+  (`BEGIN` → `up()` → record the version row → `COMMIT`, `ROLLBACK` on any error), so a database is
+  never left with a half-applied step or a recorded-but-unapplied version.
+- **Migration #1 (`baseline-schema`)** is the original `CREATE TABLE/INDEX IF NOT EXISTS` set. Because
+  those statements stay `IF NOT EXISTS`, a database created before the runner existed is *adopted*
+  non-destructively: re-running them is a no-op on the existing tables, after which version 1 is
+  recorded. A fresh database runs the same statements to create everything. Both converge to an
+  identical version-1 schema.
+- SQLite drives `BEGIN`/`COMMIT`/`ROLLBACK` through `DatabaseSync.exec`; PostgreSQL issues them as
+  plain statements on its single `pg.Client`. If a connection pool is ever introduced (review finding
+  ARC-05), the transaction boundary must move to a single pinned/checked-out connection.
+
+**Adding a schema change:** append a new `Migration` to `MIGRATIONS` with the next `version`, never
+edit a released one, keep its SQL dialect-neutral (or branch on `dialect` inside `up`), and add a test
+that starts from the prior schema, applies the step, and asserts the result — alongside the fresh
+install path. See the developer rules in `AGENTS.md` ("Schema Migrations") and the tests in
+`apps/bridge/test/migrations.test.ts`.
+
 ## Admin and Pairing Flow
 
 Pairing must be initiated by an authorized Matrix user.

@@ -60,10 +60,10 @@ reach a deployed database without a migration. This is a hard requirement, not a
 - **`CREATE TABLE IF NOT EXISTS` is NOT a migration.** It is a no-op on an existing table, so
   a new column silently never lands on deployed databases. Do not add columns by editing the
   `IF NOT EXISTS` DDL in `apps/bridge/src/storage/schema.ts` and assuming it will apply.
-- **Migrations run automatically on startup.** `migrate()` must detect the database's current
-  schema version, apply only the outstanding steps in order, and record the new version
-  (e.g. a `schema_version` row in `bridge_state` or a dedicated `migrations` table). A fresh
-  database and an existing one must converge to the same schema with no manual SQL.
+- **Migrations run automatically on startup.** `migrate()` detects the database's current schema
+  version (via the `schema_migrations` table), applies only the outstanding steps in order, and
+  records the new version. A fresh database and an existing one must converge to the same schema
+  with no manual SQL.
 - **One migration runner, both dialects.** Migrations go through the `SqlExecutor` seam and
   must apply identically to PostgreSQL (first-class) and SQLite. Keep dialect differences out
   of domain logic. Wrap multi-statement migrations in a transaction where the dialect supports
@@ -75,8 +75,30 @@ reach a deployed database without a migration. This is a hard requirement, not a
 - **Test every migration.** A migration needs a test that starts from the prior schema, applies
   the step, and asserts the resulting schema/data — plus the fresh-install path. Both must be
   green before the change is considered done.
-- Until the versioned runner exists, treat building it (review finding **ARC-04**,
-  `docs/code-review.md`) as a prerequisite for any further schema change.
+
+### How to add a migration
+
+The versioned runner exists: `apps/bridge/src/storage/migrations.ts` (`MigrationRunner` + the
+`MIGRATIONS` list), wired into `PostgresBridgeDatabase.migrate()` and `SqliteBridgeDatabase.migrate()`
+through the `SqlExecutor` seam, with applied versions tracked in the `schema_migrations` table. To
+evolve the schema:
+
+1. **Append** a new entry to the `MIGRATIONS` array in `migrations.ts` with the next integer
+   `version`, a short kebab-case `name`, and an `up(executor, dialect)` that issues its DDL/DML
+   through the `executor`. Never edit migration #1 (`baseline-schema`) or any other released step.
+2. Keep the SQL **dialect-neutral** (`?` placeholders, no SQLite- or Postgres-only syntax). If a step
+   genuinely needs dialect-specific SQL, branch on the `dialect` argument inside `up` — never in
+   domain logic.
+3. Do **not** add columns by editing `schema.ts`'s `IF NOT EXISTS` DDL; that only affects fresh
+   installs and silently skips existing databases. `schema.ts` is the baseline (v1) only.
+4. For a destructive change (drop/rename/narrow), write the deliberate data-preserving (or
+   intentionally discarding) step and call it out in the commit/PR description.
+5. **Add tests** in `apps/bridge/test/migrations.test.ts`: prior-schema → apply → assert, plus the
+   fresh-install path. Run `pnpm build:bridge` and `pnpm test:bridge` (both must be green).
+
+The runner applies outstanding steps in order on startup inside per-step transactions, so a correctly
+appended migration reaches every deployed database automatically on the next restart. Architecture
+details: `ARCHITECTURE.md` → "Schema migrations".
 
 ## Current Capabilities
 

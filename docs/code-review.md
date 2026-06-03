@@ -255,12 +255,13 @@
 - **Impact:** Portals isolate **content/conversations** cleanly (separate rooms, owner-scoped PKs), but the ghost **profile** (name, future avatar) is global → cross-owner metadata bleed; the same ghost is a member of multiple owners' DM rooms. Acceptable for self-host/family, a real isolation gap for true multi-tenant operation.
 - **Recommendation:** Namespace the ghost localpart per owner (e.g. weave in a short hash of `ownerMatrixUserId`/`loginId`) when multi-tenant isolation is required. The `remote_users` table is already owner-keyed, so the mapping layer is ready. (Known limitation, `PROJECTPLAN.md:158-159`.)
 
-### [ARC-04] Schema management only via `CREATE TABLE IF NOT EXISTS`, no migrations/versioning            Severity: Medium
+### [ARC-04] Schema management only via `CREATE TABLE IF NOT EXISTS`, no migrations/versioning            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/storage/schema.ts:3-58` (purely `IF NOT EXISTS` DDL); `SqliteBridgeDatabase.migrate` (`SqliteBridgeDatabase.ts:24-28`), `PostgresBridgeDatabase.migrate` (`PostgresBridgeDatabase.ts:28-32`)
 - **Finding:** `migrate()` only runs `CREATE TABLE/INDEX IF NOT EXISTS`. There is no `schema_version`, no `ALTER` path. A new column on an existing deployment DB is **not** applied (`IF NOT EXISTS` is a no-op on the existing table).
 - **Impact:** Future schema evolution requires manual DB intervention or risks data loss — delicate for a persistent multi-user store.
 - **Recommendation:** Introduce a versioned, forward-only migration runner (a `schema_version` in the existing `bridge_state` table, or a dedicated `migrations` table). `SqlExecutor` is the clean seam for it.
+- **✅ Resolution:** Added `apps/bridge/src/storage/migrations.ts` — a versioned, forward-only `MigrationRunner` behind the `SqlExecutor` seam, used by both backends' `migrate()`. Applied versions are tracked in a dedicated `schema_migrations` table; migration #1 (`baseline-schema`) replays the existing DDL so pre-existing databases are adopted non-destructively and fresh ones converge to the same v1. Each step runs in its own transaction. Covered by 7 tests in `apps/bridge/test/migrations.test.ts`. Developer process: `AGENTS.md` → "Schema Migrations" / "How to add a migration"; design: `ARCHITECTURE.md` → "Schema migrations".
 
 ### [ARC-05] DB layer without connection pool, auto-reconnect, and transactions            Severity: Low
 
@@ -322,7 +323,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 ### Tier 4 — Tooling, schema & structure (mid-term)
 
 12. **QUA-01** — ESLint (typed) + Prettier + a `lint` CI step. *Catches classes like COR-02/QUA-02 automatically going forward.*
-13. **ARC-04** — versioned migration runner (forward-only) on `SqlExecutor`.
+13. ✅ **ARC-04** — versioned, forward-only migration runner on `SqlExecutor` (`storage/migrations.ts`, `schema_migrations` table, per-step transactions, 7 tests).
 14. **ARC-05** — `pg.Pool` with reconnect; optional `transaction(fn)`.
 15. **QUA-05 / ARC-02** — extract the inline runtime string into a real `.ts` file (type checking/lint/test); pin the vendor commit, gate bumps on a green inventory run.
 16. **QUA-02** — remove or correctly wire the dead export `toMatrixTextMessageEvent`.
