@@ -138,6 +138,12 @@ export class ThreemaIncomingTextRouter {
   readonly #displaynameTemplate: string;
   /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
   readonly #knownDisplayNames = new Map<string, string>();
+  /**
+   * Per-conversation in-memory mutex (tail-promise chaining) serializing the ghost+portal
+   * provisioning for a single conversation. Prevents a first-contact race where two concurrent
+   * messages each try to create the same portal/room (COR-04).
+   */
+  readonly #conversationLocks = new Map<string, Promise<unknown>>();
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
@@ -147,7 +153,10 @@ export class ThreemaIncomingTextRouter {
     this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
   }
 
-  public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage> {
+  public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
+    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
+      return undefined;
+    }
     const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -171,7 +180,10 @@ export class ThreemaIncomingTextRouter {
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
   }
 
-  public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage> {
+  public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage | undefined> {
+    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
+      return undefined;
+    }
     const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -195,7 +207,10 @@ export class ThreemaIncomingTextRouter {
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
   }
 
-  public async routeIncomingGroupText(event: ThreemaIncomingGroupTextEvent): Promise<RoutedThreemaTextMessage> {
+  public async routeIncomingGroupText(event: ThreemaIncomingGroupTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
+    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
+      return undefined;
+    }
     const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -219,7 +234,10 @@ export class ThreemaIncomingTextRouter {
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
   }
 
-  public async routeIncomingGroupMedia(event: ThreemaIncomingGroupMediaEvent): Promise<RoutedThreemaTextMessage> {
+  public async routeIncomingGroupMedia(event: ThreemaIncomingGroupMediaEvent): Promise<RoutedThreemaTextMessage | undefined> {
+    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
+      return undefined;
+    }
     const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -277,7 +295,46 @@ export class ThreemaIncomingTextRouter {
     }
   }
 
+  /**
+   * Serialize an async task per conversation key via tail-promise chaining. The map entry is
+   * removed once the whole chain settles to avoid an unbounded leak.
+   */
+  async #withConversationLock<T>(
+    ownerMatrixUserId: string,
+    loginId: string,
+    conversationId: string,
+    task: () => Promise<T>
+  ): Promise<T> {
+    const key = `${ownerMatrixUserId}|${loginId}|${conversationId}`;
+    const previous = this.#conversationLocks.get(key) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    // Track the tail so the next caller chains after this one; swallow rejection in the tracker
+    // so a failed task doesn't poison the chain (callers still see the real rejection via `run`).
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    this.#conversationLocks.set(key, tail);
+    void tail.then(() => {
+      if (this.#conversationLocks.get(key) === tail) {
+        this.#conversationLocks.delete(key);
+      }
+    });
+    return run;
+  }
+
   async #ensureGhostAndPortal(
+    event: ThreemaIncomingBaseEvent
+  ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
+    return this.#withConversationLock(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId,
+      () => this.#ensureGhostAndPortalLocked(event)
+    );
+  }
+
+  async #ensureGhostAndPortalLocked(
     event: ThreemaIncomingBaseEvent
   ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
     const remoteUser = await this.#remoteUsers.upsertRemoteUser({
@@ -301,7 +358,7 @@ export class ThreemaIncomingTextRouter {
     );
     const portal =
       existingPortal ??
-      (await this.#createDirectPortal(event, remoteUser));
+      (await this.#createDirectPortalRecovering(event, remoteUser));
 
     // Update the DM room name when the contact's display name changes.
     if (existingPortal !== undefined) {
@@ -318,6 +375,17 @@ export class ThreemaIncomingTextRouter {
   }
 
   async #ensureGroupGhostAndPortal(
+    event: ThreemaIncomingGroupBaseEvent
+  ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
+    return this.#withConversationLock(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId,
+      () => this.#ensureGroupGhostAndPortalLocked(event)
+    );
+  }
+
+  async #ensureGroupGhostAndPortalLocked(
     event: ThreemaIncomingGroupBaseEvent
   ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
     const remoteUser = await this.#remoteUsers.upsertRemoteUser({
@@ -342,9 +410,45 @@ export class ThreemaIncomingTextRouter {
     );
     const portal =
       existingPortal ??
-      (await this.#createGroupPortal(event, remoteUser));
+      (await this.#createGroupPortalRecovering(event, remoteUser));
 
     return { remoteUser, portal };
+  }
+
+  /**
+   * Create a direct portal, recovering from a concurrent creator. If another in-flight task
+   * already created the portal (DuplicatePortalError), re-fetch and use the persisted one. This
+   * mirrors the recovery in {@link #sendWithPortalRecovery} and is belt-and-suspenders alongside
+   * the per-conversation lock.
+   */
+  async #createDirectPortalRecovering(event: ThreemaIncomingBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
+    try {
+      return await this.#createDirectPortal(event, remoteUser);
+    } catch (error: unknown) {
+      if (!(error instanceof DuplicatePortalError)) throw error;
+      const fetched = await this.#portals.getPortalByConversation(
+        event.ownerMatrixUserId,
+        event.loginId,
+        event.threemaConversationId
+      );
+      if (fetched === undefined) throw error;
+      return fetched;
+    }
+  }
+
+  async #createGroupPortalRecovering(event: ThreemaIncomingGroupBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
+    try {
+      return await this.#createGroupPortal(event, remoteUser);
+    } catch (error: unknown) {
+      if (!(error instanceof DuplicatePortalError)) throw error;
+      const fetched = await this.#portals.getPortalByConversation(
+        event.ownerMatrixUserId,
+        event.loginId,
+        event.threemaConversationId
+      );
+      if (fetched === undefined) throw error;
+      return fetched;
+    }
   }
 
   async #createDirectPortal(event: ThreemaIncomingBaseEvent, remoteUser: RemoteUser): Promise<Portal> {

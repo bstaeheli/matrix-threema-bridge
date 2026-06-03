@@ -29,8 +29,9 @@ export class PostgresBridgeDatabase implements SqlExecutor {
     await new MigrationRunner({ executor: this, dialect: "postgres" }).run();
   }
 
-  public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<void> {
-    await this.#client.query(toPostgresSql(sql), [...parameters]);
+  public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<{ readonly changes: number }> {
+    const res = await this.#client.query(toPostgresSql(sql), [...parameters]);
+    return { changes: res.rowCount ?? 0 };
   }
 
   public async get<Row extends SqlRow>(sql: string, parameters: readonly SqlValue[] = []): Promise<Row | undefined> {

@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { InMemoryBridgeEventStore, type BridgeEventStore } from "../src/storage/events.js";
+import { SqlBridgeEventStore } from "../src/storage/SqlBridgeEventStore.js";
+import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
+
+interface StoreFixture {
+  readonly store: BridgeEventStore;
+  close(): Promise<void> | void;
+}
+
+async function withSqlStore(): Promise<StoreFixture> {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  await database.migrate();
+  return {
+    store: new SqlBridgeEventStore({ executor: database, dialect: "sqlite" }),
+    close: () => database.close()
+  };
+}
+
+function withInMemoryStore(): StoreFixture {
+  return { store: new InMemoryBridgeEventStore(), close: () => undefined };
+}
+
+const implementations: Array<{ readonly name: string; readonly make: () => Promise<StoreFixture> | StoreFixture }> = [
+  { name: "SqlBridgeEventStore", make: withSqlStore },
+  { name: "InMemoryBridgeEventStore", make: withInMemoryStore }
+];
+
+for (const impl of implementations) {
+  test(`${impl.name}: hasEventForThreemaMessage is scoped by owner/login/direction`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "threema-to-matrix",
+        threemaMessageId: "tmid-1"
+      });
+
+      assert.equal(
+        await store.hasEventForThreemaMessage("@alice:localhost", "alice-login", "tmid-1"),
+        true
+      );
+      // Different owner does NOT match.
+      assert.equal(
+        await store.hasEventForThreemaMessage("@bob:localhost", "alice-login", "tmid-1"),
+        false
+      );
+      // Different login does NOT match.
+      assert.equal(
+        await store.hasEventForThreemaMessage("@alice:localhost", "bob-login", "tmid-1"),
+        false
+      );
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: hasEventForMatrixMessage is scoped to matrix-to-threema`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+
+      assert.equal(await store.hasEventForMatrixMessage("@alice:localhost", "alice-login", "$evt-1"), true);
+      assert.equal(await store.hasEventForMatrixMessage("@bob:localhost", "alice-login", "$evt-1"), false);
+      assert.equal(await store.hasEventForMatrixMessage("@alice:localhost", "bob-login", "$evt-1"), false);
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: recordEvent returns inserted:false on a duplicate claim`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      const first = await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+      assert.deepEqual(first, { inserted: true });
+
+      const second = await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+      assert.deepEqual(second, { inserted: false });
+
+      assert.equal((await store.listEvents()).length, 1, "duplicate not persisted twice");
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: attachThreemaMessageId fills the outbound claim`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+      await store.attachThreemaMessageId("@alice:localhost", "alice-login", "$evt-1", "tmid-99");
+
+      const events = await store.listEvents("@alice:localhost");
+      assert.equal(events.length, 1);
+      assert.equal(events[0]?.matrixEventId, "$evt-1");
+      assert.equal(events[0]?.threemaMessageId, "tmid-99");
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: releaseEvent deletes the matching claim`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+      assert.equal(await store.hasEventForMatrixMessage("@alice:localhost", "alice-login", "$evt-1"), true);
+
+      await store.releaseEvent("@alice:localhost", "alice-login", { matrixEventId: "$evt-1" });
+      assert.equal(await store.hasEventForMatrixMessage("@alice:localhost", "alice-login", "$evt-1"), false);
+      assert.equal((await store.listEvents()).length, 0);
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: releaseEvent by threemaMessageId deletes the matching claim`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "threema-to-matrix",
+        threemaMessageId: "tmid-1"
+      });
+      await store.releaseEvent("@alice:localhost", "alice-login", { threemaMessageId: "tmid-1" });
+      assert.equal(await store.hasEventForThreemaMessage("@alice:localhost", "alice-login", "tmid-1"), false);
+    } finally {
+      await close();
+    }
+  });
+
+  test(`${impl.name}: listEvents filters by owner`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "threema-to-matrix",
+        threemaMessageId: "tmid-a"
+      });
+      await store.recordEvent({
+        ownerMatrixUserId: "@bob:localhost",
+        loginId: "bob-login",
+        direction: "threema-to-matrix",
+        threemaMessageId: "tmid-b"
+      });
+
+      assert.equal((await store.listEvents()).length, 2, "no filter returns all");
+      const aliceOnly = await store.listEvents("@alice:localhost");
+      assert.equal(aliceOnly.length, 1);
+      assert.equal(aliceOnly[0]?.threemaMessageId, "tmid-a");
+    } finally {
+      await close();
+    }
+  });
+}

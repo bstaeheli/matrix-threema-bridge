@@ -33,7 +33,10 @@ export interface AppServiceTextMessageRouterOptions {
 
 export interface RoutedMatrixTextMessage {
   readonly portal: Portal;
-  readonly sentMessage: SentThreemaMessage;
+  /** Absent when the event was deduplicated (a prior delivery already claimed this eventId). */
+  readonly sentMessage?: SentThreemaMessage;
+  /** True when this event was a redelivery and was skipped without sending to Threema. */
+  readonly deduplicated?: true;
 }
 
 export class MatrixPortalNotFoundError extends Error {
@@ -96,16 +99,36 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
-    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
-    const sentMessage = await this.#routeMessage(client, portal, event);
-
-    await this.#events.recordEvent({
+    // Atomically claim this Matrix event before sending. If the claim is not inserted, a prior
+    // delivery already owns it (homeserver redelivery): skip to avoid duplicate Threema sends.
+    const { inserted } = await this.#events.recordEvent({
       ownerMatrixUserId: portal.ownerMatrixUserId,
       loginId: portal.loginId,
       direction: "matrix-to-threema",
-      matrixEventId: event.eventId,
-      threemaMessageId: sentMessage.threemaMessageId
+      matrixEventId: event.eventId
     });
+    if (!inserted) {
+      return { portal, deduplicated: true };
+    }
+
+    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+    let sentMessage: SentThreemaMessage;
+    try {
+      sentMessage = await this.#routeMessage(client, portal, event);
+    } catch (error) {
+      // Send failed: release the claim so a retry/redelivery can re-send.
+      await this.#events.releaseEvent(portal.ownerMatrixUserId, portal.loginId, {
+        matrixEventId: event.eventId
+      });
+      throw error;
+    }
+
+    await this.#events.attachThreemaMessageId(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.eventId,
+      sentMessage.threemaMessageId
+    );
 
     return { portal, sentMessage };
   }

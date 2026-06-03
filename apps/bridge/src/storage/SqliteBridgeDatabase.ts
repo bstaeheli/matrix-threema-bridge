@@ -32,8 +32,9 @@ export class SqliteBridgeDatabase implements SqlExecutor {
     await new MigrationRunner({ executor: this, dialect: "sqlite", transaction }).run();
   }
 
-  public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<void> {
-    this.#database.prepare(sql).run(...parameters);
+  public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<{ readonly changes: number }> {
+    const info = this.#database.prepare(sql).run(...parameters);
+    return { changes: Number(info.changes) };
   }
 
   public async get<Row extends SqlRow>(sql: string, parameters: readonly SqlValue[] = []): Promise<Row | undefined> {

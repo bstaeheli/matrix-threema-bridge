@@ -84,12 +84,13 @@
 - **Impact:** Currently **not reachable**: in production `loginId` is generated via `createLoginId` as `sha256/base64url` (22 chars) (`user-logins.ts:42-44`) — the charset `[A-Za-z0-9_-]` contains neither `.` nor `/`. If an attacker-influenced `loginId` ever reached the resolver, `../` would escape `profileRoot`.
 - **Recommendation:** Validate the `loginId` charset and, after `path.resolve`, enforce containment via a `path.relative(profileRoot, resolved)` check (no `..` segments, no absolute re-root).
 
-### [SEC-07] Dedup keyed only by Threema message ID, not scoped per user/login            Severity: Low
+### [SEC-07] Dedup keyed only by Threema message ID, not scoped per user/login            Severity: Low — ✅ resolved
 
 - **File:** `apps/bridge/src/storage/SqlBridgeEventStore.ts:66-72` (`hasEventForThreemaMessage` without an `owner`/`login` filter); `listEvents` `:47-54` (global, unscoped)
 - **Finding:** The dedup check during backfill (`main.ts:487`) queries only by `threema_message_id`. These IDs are client-side random u64 values (see generation in `HeadlessBackendRuntimeLoader.ts:863-865`). `listEvents()` additionally returns all events without an owner filter (currently not exposed externally).
 - **Impact:** A theoretical cross-user collision of a message ID could suppress a legitimate inbound message of **another** user. Low probability, but an isolation/scoping gap; `listEvents` would be a data-leak path if used in the future.
 - **Recommendation:** Scope dedup to `(owner_matrix_user_id, login_id, threema_message_id)`; add an owner filter to any listing API before exposing it.
+- **✅ Resolution:** `hasEventForThreemaMessage(owner, login, threemaMessageId)` is now scoped by owner + login + `direction='threema-to-matrix'` (and the backfill early-out at `main.ts` passes the session's owner/login). A new `hasEventForMatrixMessage(owner, login, matrixEventId)` mirrors it for the outbound path. `listEvents(ownerMatrixUserId?)` takes an optional owner filter. The v2 migration's partial unique indexes are likewise keyed on `(owner, login, …, direction)`, so the scoping is enforced at the storage layer too.
 
 ### [SEC-08] Unauthenticated health endpoint discloses version info            Severity: Low
 
@@ -147,26 +148,29 @@
 - **Recommendation:** Define the policy explicitly: either treat as fatal (log cleanly → `exit`, leave the restart to the orchestrator) or handle it in a typed, targeted way. Document or align the deviation from `uncaughtException`.
 - **✅ Resolution:** Policy decided and documented in code: **non-fatal by design** for a multi-user bridge. The known Threema connection rejections are now handled and deregistered per session in the runtime; the global handler logs genuinely unexpected rejections at `error` level (down from `fatal`) and intentionally does **not** exit — killing the process would tear down every user's session for one stray rejection. The deviation from `uncaughtException` is now explained in a comment.
 
-### [COR-04] First-contact race: concurrent messages create duplicate rooms / a dropped message            Severity: Medium
+### [COR-04] First-contact race: concurrent messages create duplicate rooms / a dropped message            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/matrix/ThreemaIncomingTextRouter.ts:280-318` (`#ensureGhostAndPortal`) and `:320-348` (group variant); `createPortal` check-then-insert in `apps/bridge/src/storage/SqlPortalStore.ts:55-61`
 - **Finding:** `#ensureGhostAndPortal` does `getPortalByConversation` → if empty, `#createDirectPortal`. If two messages of the same **new** conversation arrive concurrently, both see "no portal", both call `ensureDirectRoom` (→ **two** Matrix rooms) and then `createPortal`. The second `createPortal` throws `DuplicatePortalError`, which is **not** caught here (unlike the recovery path `#sendWithPortalRecovery:264-275`) → the exception propagates to `main.ts` and the message is dropped.
 - **Impact:** Orphaned Matrix rooms (one without a portal record) and an error-logged, **undelivered** message. Threema delivers largely serially per connection, hence moderate risk — but backfill (async IIFE) and live dispatch run concurrently.
 - **Recommendation:** Serialize per conversation (in-memory mutex keyed on `threemaConversationId`), **or** catch `DuplicatePortalError` in `#ensureGhostAndPortal` and reload the portal (as already done in the recovery path). Ideally reserve the DB portal record **before** creating the Matrix room to avoid orphaned rooms.
+- **✅ Resolution:** Both recommended guards are in place. A per-conversation in-memory mutex (`#withConversationLock`, keyed `owner|login|conversationId`, self-cleaning tail-promise chain) serializes `#ensureGhostAndPortal` / `#ensureGroupGhostAndPortal`, so concurrent first-contact creates exactly one room and one portal. As belt-and-suspenders (and for multi-process safety), portal creation is wrapped in `DuplicatePortalError` recovery (`#createDirectPortalRecovering` / `#createGroupPortalRecovering`) that re-fetches the persisted portal instead of letting the exception drop the message.
 
-### [COR-05] No dedup guard on the Matrix→Threema path (redelivery → duplicate send)            Severity: Medium
+### [COR-05] No dedup guard on the Matrix→Threema path (redelivery → duplicate send)            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/matrix/AppServiceTextMessageRouter.ts:89-111`; counterpart with dedup on Threema→Matrix: `apps/bridge/src/main.ts:487`
 - **Finding:** `routeMatrixEvent` first sends to Threema and **then** calls `recordEvent`, but **never** checks whether `event.eventId` was already processed. There is no `hasEventForMatrixMessage` query (unlike the inbound path, which uses `hasEventForThreemaMessage`). Dedup against transaction retries rests solely on `matrix-appservice-bridge`.
 - **Impact:** If a Matrix event is redelivered (transaction retry across a restart, or a library edge case), it is sent to Threema **again** (duplicate Threema message). Risk depends on the library's txn store.
 - **Recommendation:** Before sending, check `events` for an existing `matrix_event_id` (e.g. a new `hasEventForMatrixMessage` method) and skip — or explicitly document and safeguard the assumption "the library deduplicates".
+- **✅ Resolution:** `routeMatrixEvent` now does an **atomic claim-before-send**: it `recordEvent`s the `matrix_event_id` (insert-or-ignore, backed by the v2 `events_matrix_dedup_idx` unique index) *before* contacting Threema. If the row was not inserted (a prior delivery already owns it), it returns `{ deduplicated: true }` without sending. On a successful send the Threema message id is attached; on send failure the claim is released so a genuine retry can re-send. `MatrixAppServiceRuntime` maps the dedup outcome to a clean `ignored / duplicate-event` result (no error notice).
 
-### [COR-06] The dedup window between backfill and live dispatch is not atomic            Severity: Low
+### [COR-06] The dedup window between backfill and live dispatch is not atomic            Severity: Low — ✅ resolved
 
 - **File:** `apps/bridge/src/main.ts:474-547` (backfill as a `void` IIFE, runs in parallel with live `onIncomingMessage`); dedup check `:487`; no supporting unique index in `apps/bridge/src/storage/schema.ts:37-45`
 - **Finding:** Backfill and live delivery run concurrently. Dedup is check-then-route-then-record (`hasEventForThreemaMessage` → route → `recordEvent`) and **not** atomic: a live message and its backfilled copy can both pass the check before either writes `recordEvent` → double delivery to Matrix. `recordEvent` also only happens after a successful send; on a send failure there is no marker → the next backfill resends (acceptable retry, but uncapped).
 - **Impact:** Rare duplicate messages in Matrix at startup. Low.
 - **Recommendation:** Enforce idempotency via a unique index on `events(owner_matrix_user_id, login_id, threema_message_id, direction)` and make `recordEvent` the dedup authority (insert-or-ignore) instead of relying on the read check.
+- **✅ Resolution:** The v2 migration adds the partial unique index `events_threema_dedup_idx (owner, login, threema_message_id, direction)`, and `recordEvent` is now insert-or-ignore (`INSERT OR IGNORE` / `ON CONFLICT DO NOTHING`) returning `{ inserted }` — so it is the final dedup authority, not the read check. Both the live and backfill inbound paths now also run the scoped `hasEventForThreemaMessage` pre-check (previously only backfill did), shrinking the race window; the unique index guarantees at most one event row even if two passes race the read. *Residual (acceptable, Low):* a fully atomic claim-before-send on the inbound path was deliberately not added (it would require reserve/finalize plumbing for a Low-severity, startup-only duplicate-delivery window); the index + dual pre-check is the chosen trade-off.
 
 ### [COR-07] Graceful shutdown closes neither the HTTP listener nor disconnects Threema cleanly            Severity: Low — ✅ mostly resolved
 
@@ -320,11 +324,11 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 
    *→ Items 5–8 together end the "Duplicate connection" flap loop.*
 
-### Tier 3 — Correctness hardening (dedup & races)
+### Tier 3 — Correctness hardening (dedup & races) — ✅ done (`feat/dedup-races`)
 
-9. **COR-04** — defuse the first-contact race: catch `DuplicatePortalError` in `#ensureGhostAndPortal` + re-fetch (or per-conversation mutex); reserve the portal before room creation.
-10. **COR-05 / COR-06** — idempotency via a unique index on `events(owner, login, threema_message_id, direction)`; dedup on the Matrix→Threema path too (`matrix_event_id`). *Builds on ARC-04/ARC-05 (migrations + transactions).*
-11. **SEC-07** — scope dedup/listing queries by owner (`hasEventForThreemaMessage`, `listEvents`).
+9. ~~**COR-04** — defuse the first-contact race: catch `DuplicatePortalError` in `#ensureGhostAndPortal` + re-fetch (or per-conversation mutex); reserve the portal before room creation.~~ ✅ per-conversation mutex + `DuplicatePortalError` recovery.
+10. ~~**COR-05 / COR-06** — idempotency via a unique index on `events(owner, login, threema_message_id, direction)`; dedup on the Matrix→Threema path too (`matrix_event_id`).~~ ✅ v2 migration (two partial unique indexes), insert-or-ignore `recordEvent`, atomic claim-before-send on the outbound path. *Built on ARC-04 (migration runner).*
+11. ~~**SEC-07** — scope dedup/listing queries by owner (`hasEventForThreemaMessage`, `listEvents`).~~ ✅ owner/login-scoped dedup + owner-filtered `listEvents`.
 
 ### Tier 4 — Tooling, schema & structure (mid-term)
 

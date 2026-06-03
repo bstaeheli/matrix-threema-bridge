@@ -530,6 +530,64 @@ test("recreates stale portal and retries send when M_FORBIDDEN is thrown", async
   assert.equal(portalInDb?.matrixRoomId, "!room-1:localhost", "portal store updated to new room");
 });
 
+test("duplicate threemaMessageId returns undefined and sends to Matrix only once", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  const event = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "dup-msg",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "hello"
+  };
+
+  const first = await router.routeIncomingText(event);
+  assert.notEqual(first, undefined);
+
+  const second = await router.routeIncomingText(event);
+  assert.equal(second, undefined, "duplicate is dropped");
+
+  assert.equal(matrixRooms.sentTexts.length, 1, "Matrix send happens exactly once");
+});
+
+test("concurrent first-contact messages create exactly one Matrix room and neither drops", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  // Room service that yields a couple of microtasks before returning, to expose any race
+  // between two concurrent provisioning paths for the same brand-new conversation.
+  const matrixRooms = new class extends FakeMatrixRoomService {
+    public override async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return super.ensureDirectRoom(options);
+    }
+  }();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO"
+  };
+
+  const [a, b] = await Promise.all([
+    router.routeIncomingText({ ...base, threemaMessageId: "msg-a", text: "a" }),
+    router.routeIncomingText({ ...base, threemaMessageId: "msg-b", text: "b" })
+  ]);
+
+  assert.notEqual(a, undefined, "first concurrent call delivered");
+  assert.notEqual(b, undefined, "second concurrent call delivered");
+  assert.equal(matrixRooms.ensuredRooms.length, 1, "exactly one Matrix room created");
+  assert.equal(a?.portal.matrixRoomId, b?.portal.matrixRoomId, "both routed to the same portal");
+  assert.equal(matrixRooms.sentTexts.length, 2, "both messages delivered");
+});
+
 test("does not suppress non-M_FORBIDDEN errors during send", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });

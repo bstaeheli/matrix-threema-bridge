@@ -2,7 +2,7 @@ export type SqlValue = string | number | bigint | Uint8Array | null;
 export type SqlRow = Readonly<Record<string, SqlValue>>;
 
 export interface SqlExecutor {
-  run(sql: string, parameters?: readonly SqlValue[]): Promise<void>;
+  run(sql: string, parameters?: readonly SqlValue[]): Promise<{ readonly changes: number }>;
   get<Row extends SqlRow>(sql: string, parameters?: readonly SqlValue[]): Promise<Row | undefined>;
   all<Row extends SqlRow>(sql: string, parameters?: readonly SqlValue[]): Promise<readonly Row[]>;
 }

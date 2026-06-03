@@ -17,11 +17,36 @@ export interface RecordBridgeEventInput {
   readonly threemaMessageId?: string;
 }
 
+/** Key for releasing a previously recorded claim (outbound rollback on send failure). */
+export type ReleaseEventKey = { readonly matrixEventId: string } | { readonly threemaMessageId: string };
+
 export interface BridgeEventStore {
-  recordEvent(input: RecordBridgeEventInput): Promise<BridgeEvent>;
-  listEvents(): Promise<readonly BridgeEvent[]>;
+  /**
+   * Insert-or-ignore a bridge event. Returns `{ inserted: true }` when a new row was written,
+   * `{ inserted: false }` when an existing row already claimed the same logical key (dedup).
+   */
+  recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }>;
+  listEvents(ownerMatrixUserId?: string): Promise<readonly BridgeEvent[]>;
   getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined>;
-  hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean>;
+  hasEventForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<boolean>;
+  hasEventForMatrixMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<boolean>;
+  /** Attach the Threema message id to a previously recorded outbound claim. */
+  attachThreemaMessageId(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string,
+    threemaMessageId: string
+  ): Promise<void>;
+  /** Delete the claim identified by the given key (rollback on send failure). */
+  releaseEvent(ownerMatrixUserId: string, loginId: string, key: ReleaseEventKey): Promise<void>;
 }
 
 export class InMemoryBridgeEventStore implements BridgeEventStore {
@@ -32,17 +57,24 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     this.#now = options.now ?? (() => new Date());
   }
 
-  public async recordEvent(input: RecordBridgeEventInput): Promise<BridgeEvent> {
+  public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
+    const duplicate = this.#events.some(e => isSameClaim(e, input));
+    if (duplicate) {
+      return { inserted: false };
+    }
     const event: BridgeEvent = {
       ...input,
       timestamp: this.#now()
     };
     this.#events.push(event);
-    return event;
+    return { inserted: true };
   }
 
-  public async listEvents(): Promise<readonly BridgeEvent[]> {
-    return [...this.#events];
+  public async listEvents(ownerMatrixUserId?: string): Promise<readonly BridgeEvent[]> {
+    if (ownerMatrixUserId === undefined) {
+      return [...this.#events];
+    }
+    return this.#events.filter(e => e.ownerMatrixUserId === ownerMatrixUserId);
   }
 
   public async getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined> {
@@ -53,7 +85,83 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     return relevant.reduce((a, b) => (a.timestamp > b.timestamp ? a : b)).timestamp;
   }
 
-  public async hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean> {
-    return this.#events.some(e => e.threemaMessageId === threemaMessageId);
+  public async hasEventForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<boolean> {
+    return this.#events.some(
+      e =>
+        e.ownerMatrixUserId === ownerMatrixUserId &&
+        e.loginId === loginId &&
+        e.threemaMessageId === threemaMessageId &&
+        e.direction === "threema-to-matrix"
+    );
   }
+
+  public async hasEventForMatrixMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<boolean> {
+    return this.#events.some(
+      e =>
+        e.ownerMatrixUserId === ownerMatrixUserId &&
+        e.loginId === loginId &&
+        e.matrixEventId === matrixEventId &&
+        e.direction === "matrix-to-threema"
+    );
+  }
+
+  public async attachThreemaMessageId(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string,
+    threemaMessageId: string
+  ): Promise<void> {
+    for (let i = 0; i < this.#events.length; i++) {
+      const e = this.#events[i]!;
+      if (
+        e.ownerMatrixUserId === ownerMatrixUserId &&
+        e.loginId === loginId &&
+        e.matrixEventId === matrixEventId &&
+        e.direction === "matrix-to-threema"
+      ) {
+        this.#events[i] = { ...e, threemaMessageId };
+      }
+    }
+  }
+
+  public async releaseEvent(ownerMatrixUserId: string, loginId: string, key: ReleaseEventKey): Promise<void> {
+    for (let i = this.#events.length - 1; i >= 0; i--) {
+      const e = this.#events[i]!;
+      if (e.ownerMatrixUserId !== ownerMatrixUserId || e.loginId !== loginId) continue;
+      if ("matrixEventId" in key && e.matrixEventId === key.matrixEventId) {
+        this.#events.splice(i, 1);
+      } else if ("threemaMessageId" in key && e.threemaMessageId === key.threemaMessageId) {
+        this.#events.splice(i, 1);
+      }
+    }
+  }
+}
+
+/**
+ * Two events collide on the same logical key when they share owner/login/direction and the
+ * non-null id that the corresponding partial unique index covers.
+ */
+function isSameClaim(a: BridgeEvent | RecordBridgeEventInput, b: RecordBridgeEventInput): boolean {
+  if (a.ownerMatrixUserId !== b.ownerMatrixUserId || a.loginId !== b.loginId || a.direction !== b.direction) {
+    return false;
+  }
+  if (
+    b.threemaMessageId !== undefined &&
+    a.threemaMessageId !== undefined &&
+    a.threemaMessageId === b.threemaMessageId
+  ) {
+    return true;
+  }
+  if (b.matrixEventId !== undefined && a.matrixEventId !== undefined && a.matrixEventId === b.matrixEventId) {
+    return true;
+  }
+  return false;
 }

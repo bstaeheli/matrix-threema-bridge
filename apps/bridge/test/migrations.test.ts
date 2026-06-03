@@ -11,6 +11,10 @@ import type { SqlExecutor, SqlRow } from "../src/storage/sql.js";
 
 const BASELINE_TABLES = ["user_logins", "remote_users", "portals", "events", "bridge_state"] as const;
 const BASELINE_INDEXES = ["user_logins_owner_idx", "portals_matrix_room_id_idx"] as const;
+/** Indexes introduced by the v2 `events-idempotency-indexes` migration. */
+const V2_INDEXES = ["events_threema_dedup_idx", "events_matrix_dedup_idx"] as const;
+/** The full set of production migration versions currently expected after migrate(). */
+const ALL_VERSIONS = [1, 2] as const;
 
 async function tableNames(database: SqlExecutor): Promise<Set<string>> {
   const rows = await database.all<{ readonly name: string }>(
@@ -45,11 +49,11 @@ test("fresh install applies the baseline schema and records version 1", async ()
     assert.ok(tables.has("schema_migrations"), "expected schema_migrations bookkeeping table");
 
     const indexes = await indexNames(database);
-    for (const indexName of BASELINE_INDEXES) {
+    for (const indexName of [...BASELINE_INDEXES, ...V2_INDEXES]) {
       assert.ok(indexes.has(indexName), `expected index ${indexName} to exist`);
     }
 
-    assert.deepEqual(await appliedVersions(database), [1]);
+    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS]);
   } finally {
     database.close();
   }
@@ -66,7 +70,7 @@ test("re-running migrate() is an idempotent no-op", async () => {
     await database.migrate();
     await database.migrate();
 
-    assert.deepEqual(await appliedVersions(database), [1], "version must not change on re-run");
+    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS], "versions must not change on re-run");
     const secondRow = await database.get<{ readonly applied_at: string }>(
       "SELECT applied_at FROM schema_migrations WHERE version = 1"
     );
@@ -99,7 +103,7 @@ test("adopts a pre-existing database created by the old IF NOT EXISTS path", asy
 
     await database.migrate();
 
-    assert.deepEqual(await appliedVersions(database), [1], "adopts existing DB to version 1");
+    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS], "adopts existing DB and applies outstanding steps");
     const surviving = await database.get<{ readonly status: string }>(
       "SELECT status FROM user_logins WHERE login_id = ?",
       ["login-1"]
@@ -115,14 +119,15 @@ test("applies an outstanding step in order on an already-baselined database", as
   try {
     // Baseline first via the production runner.
     await database.migrate();
-    assert.deepEqual(await appliedVersions(database), [1]);
+    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS]);
 
     // A throwaway test-only migration injected via the runner's API — the production
-    // MIGRATIONS list is untouched.
+    // MIGRATIONS list is untouched. Use a version above all production versions.
+    const throwawayVersion = ALL_VERSIONS[ALL_VERSIONS.length - 1] + 1;
     const testMigrations: readonly Migration[] = [
-      { version: 1, name: "baseline-schema", up: async () => undefined },
+      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: async () => undefined })),
       {
-        version: 2,
+        version: throwawayVersion,
         name: "add-throwaway-table",
         async up(executor) {
           await executor.run("CREATE TABLE throwaway (id INTEGER PRIMARY KEY)");
@@ -139,7 +144,11 @@ test("applies an outstanding step in order on an already-baselined database", as
     });
     await runner.run();
 
-    assert.deepEqual(await appliedVersions(database), [1, 2], "applies only the outstanding step");
+    assert.deepEqual(
+      await appliedVersions(database),
+      [...ALL_VERSIONS, throwawayVersion],
+      "applies only the outstanding step"
+    );
     const tables = await tableNames(database);
     assert.ok(tables.has("throwaway"), "expected the v2 table to exist");
   } finally {
@@ -152,10 +161,11 @@ test("rolls back and reports a failing step without recording its version", asyn
   try {
     await database.migrate();
 
+    const brokenVersion = ALL_VERSIONS[ALL_VERSIONS.length - 1] + 1;
     const failing: readonly Migration[] = [
-      { version: 1, name: "baseline-schema", up: async () => undefined },
+      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: async () => undefined })),
       {
-        version: 2,
+        version: brokenVersion,
         name: "broken-step",
         async up(executor) {
           await executor.run("CREATE TABLE half_applied (id INTEGER PRIMARY KEY)");
@@ -176,7 +186,7 @@ test("rolls back and reports a failing step without recording its version", asyn
       return true;
     });
 
-    assert.deepEqual(await appliedVersions(database), [1], "failed step must not be recorded");
+    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS], "failed step must not be recorded");
     const tables = await tableNames(database);
     assert.ok(!tables.has("half_applied"), "failed step must be rolled back");
   } finally {
@@ -186,7 +196,7 @@ test("rolls back and reports a failing step without recording its version", asyn
 
 test("rejects migration lists whose versions are not strictly increasing", () => {
   const stub: SqlExecutor = {
-    run: async () => undefined,
+    run: async () => ({ changes: 0 }),
     get: async <Row extends SqlRow>() => undefined as Row | undefined,
     all: async () => []
   };
@@ -209,6 +219,7 @@ test("executorTransaction issues plain BEGIN/COMMIT/ROLLBACK through the executo
   const recording: SqlExecutor = {
     run: async (sql) => {
       issued.push(sql);
+      return { changes: 0 };
     },
     get: async <Row extends SqlRow>() => undefined as Row | undefined,
     all: async () => []
@@ -220,4 +231,130 @@ test("executorTransaction issues plain BEGIN/COMMIT/ROLLBACK through the executo
   await transaction.rollback();
 
   assert.deepEqual(issued, ["BEGIN", "COMMIT", "ROLLBACK"]);
+});
+
+async function insertEventRow(
+  database: SqlExecutor,
+  row: {
+    eventId: string;
+    owner: string;
+    login: string;
+    threemaMessageId?: string;
+    matrixEventId?: string;
+    direction: string;
+    timestamp: string;
+  }
+): Promise<void> {
+  await database.run(
+    "INSERT INTO events (event_id, owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [
+      row.eventId,
+      row.owner,
+      row.login,
+      row.threemaMessageId ?? null,
+      row.matrixEventId ?? null,
+      row.direction,
+      row.timestamp
+    ]
+  );
+}
+
+test("v2 creates both partial dedup indexes", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    await database.migrate();
+    const indexes = await indexNames(database);
+    for (const indexName of V2_INDEXES) {
+      assert.ok(indexes.has(indexName), `expected index ${indexName} to exist after v2`);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("v2 removes pre-existing duplicate rows, keeping the MIN(event_id) survivor", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    // Pre-migration shape: baseline tables only, no dedup indexes yet.
+    for (const statement of schemaStatementsFor("sqlite")) {
+      await database.run(statement);
+    }
+    // Two rows that collide on the threema dedup key (same owner/login/threema_message_id/direction).
+    await insertEventRow(database, {
+      eventId: "evt-b",
+      owner: "@alice:localhost",
+      login: "login-1",
+      threemaMessageId: "tmid-1",
+      direction: "threema-to-matrix",
+      timestamp: "2026-01-01T00:00:01.000Z"
+    });
+    await insertEventRow(database, {
+      eventId: "evt-a",
+      owner: "@alice:localhost",
+      login: "login-1",
+      threemaMessageId: "tmid-1",
+      direction: "threema-to-matrix",
+      timestamp: "2026-01-01T00:00:02.000Z"
+    });
+    // A non-colliding row that must survive untouched.
+    await insertEventRow(database, {
+      eventId: "evt-keep",
+      owner: "@bob:localhost",
+      login: "login-2",
+      threemaMessageId: "tmid-1",
+      direction: "threema-to-matrix",
+      timestamp: "2026-01-01T00:00:03.000Z"
+    });
+
+    await database.migrate();
+
+    const remaining = await database.all<{ readonly event_id: string }>(
+      "SELECT event_id FROM events ORDER BY event_id"
+    );
+    assert.deepEqual(
+      remaining.map((r) => r.event_id),
+      ["evt-a", "evt-keep"],
+      "only the MIN(event_id) survivor and the non-colliding row remain"
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("after v2 a duplicate INSERT OR IGNORE is ignored without throwing", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    await database.migrate();
+    await insertEventRow(database, {
+      eventId: "evt-1",
+      owner: "@alice:localhost",
+      login: "login-1",
+      threemaMessageId: "tmid-1",
+      direction: "threema-to-matrix",
+      timestamp: "2026-01-01T00:00:01.000Z"
+    });
+
+    // Same logical key, different event_id: the partial unique index must reject it, and
+    // INSERT OR IGNORE must swallow the conflict (0 changes, no throw).
+    const result = await database.run(
+      "INSERT OR IGNORE INTO events (event_id, owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        "evt-2",
+        "@alice:localhost",
+        "login-1",
+        "tmid-1",
+        null,
+        "threema-to-matrix",
+        "2026-01-01T00:00:02.000Z"
+      ]
+    );
+    assert.equal(result.changes, 0, "duplicate insert is ignored");
+
+    const count = await database.get<{ readonly cnt: number }>("SELECT COUNT(*) AS cnt FROM events");
+    assert.equal(Number(count?.cnt), 1, "only the original row remains");
+  } finally {
+    database.close();
+  }
 });

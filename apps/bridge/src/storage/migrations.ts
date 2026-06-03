@@ -42,9 +42,15 @@ export interface MigrationTransaction {
  */
 export function executorTransaction(executor: SqlExecutor): MigrationTransaction {
   return {
-    begin: () => executor.run("BEGIN"),
-    commit: () => executor.run("COMMIT"),
-    rollback: () => executor.run("ROLLBACK")
+    begin: async () => {
+      await executor.run("BEGIN");
+    },
+    commit: async () => {
+      await executor.run("COMMIT");
+    },
+    rollback: async () => {
+      await executor.run("ROLLBACK");
+    }
   };
 }
 
@@ -73,6 +79,43 @@ export const MIGRATIONS: readonly Migration[] = [
       for (const statement of schemaStatementsFor(dialect)) {
         await executor.run(statement);
       }
+    }
+  },
+  {
+    version: 2,
+    name: "events-idempotency-indexes",
+    async up(executor) {
+      // Dedup already-populated databases first so the partial unique indexes below can be
+      // created without violating uniqueness. The surviving row per logical key is the one
+      // with the smallest event_id.
+      await executor.run(
+        `DELETE FROM events
+         WHERE threema_message_id IS NOT NULL
+           AND event_id NOT IN (
+             SELECT MIN(event_id) FROM events
+             WHERE threema_message_id IS NOT NULL
+             GROUP BY owner_matrix_user_id, login_id, threema_message_id, direction
+           )`
+      );
+      await executor.run(
+        `DELETE FROM events
+         WHERE matrix_event_id IS NOT NULL
+           AND event_id NOT IN (
+             SELECT MIN(event_id) FROM events
+             WHERE matrix_event_id IS NOT NULL
+             GROUP BY owner_matrix_user_id, login_id, matrix_event_id, direction
+           )`
+      );
+      await executor.run(
+        `CREATE UNIQUE INDEX IF NOT EXISTS events_threema_dedup_idx
+         ON events (owner_matrix_user_id, login_id, threema_message_id, direction)
+         WHERE threema_message_id IS NOT NULL`
+      );
+      await executor.run(
+        `CREATE UNIQUE INDEX IF NOT EXISTS events_matrix_dedup_idx
+         ON events (owner_matrix_user_id, login_id, matrix_event_id, direction)
+         WHERE matrix_event_id IS NOT NULL`
+      );
     }
   }
 ];

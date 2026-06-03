@@ -161,7 +161,7 @@ async function main(): Promise<void> {
       executor: database,
       homeserverDomain: config.homeserver.domain
     });
-    const eventStore = new SqlBridgeEventStore({ executor: database });
+    const eventStore = new SqlBridgeEventStore({ executor: database, dialect: config.database.type });
 
     // --- Session Manager ---
     const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment });
@@ -498,7 +498,7 @@ async function main(): Promise<void> {
           let bridged = 0;
           for (const msg of messages) {
             if (msg.senderIdentity === undefined) continue;
-            if (await eventStore.hasEventForThreemaMessage(msg.messageId)) continue;
+            if (await eventStore.hasEventForThreemaMessage(session.ownerMatrixUserId, session.loginId, msg.messageId)) continue;
             const isGroup = msg.conversationTag.startsWith("group-");
             try {
               if (msg.media !== undefined) {

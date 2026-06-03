@@ -498,3 +498,93 @@ test("routes text message to a group portal via conversationId", async () => {
   assert.equal(fakeClient.sentTexts[0]!.conversationId, "group-OWNER001-ab12cd34ef567890");
   assert.equal(fakeClient.sentTexts[0]!.text, "Hello group!");
 });
+
+test("redelivery with the same eventId is deduplicated and sends to Threema exactly once", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  const matrixEvent = {
+    eventId: "$dup-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "hello once" }
+  };
+
+  const first = await router.routeMatrixEvent(matrixEvent);
+  assert.equal(first.deduplicated, undefined);
+  assert.equal(first.sentMessage?.threemaMessageId, "threema-1");
+
+  const second = await router.routeMatrixEvent(matrixEvent);
+  assert.equal(second.deduplicated, true);
+  assert.equal(second.sentMessage, undefined);
+
+  assert.equal(client.sentTexts.length, 1, "Threema send happens exactly once across redeliveries");
+});
+
+test("a send failure releases the claim so a subsequent delivery re-sends", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+
+  let failNext = true;
+  const flakyClient: ThreemaBridgeClient = {
+    async hasIdentity() {
+      return true;
+    },
+    async loadExistingIdentity() {
+      return { profileDir: "profiles/fake" } as LoadedThreemaIdentity;
+    },
+    async startPairing() {
+      return { profileDir: "profiles/fake", states: [] };
+    },
+    sentTexts: [] as SendTextMessageOptions[],
+    async sendTextMessage(options: SendTextMessageOptions) {
+      if (failNext) {
+        failNext = false;
+        throw new Error("threema offline");
+      }
+      (this.sentTexts as SendTextMessageOptions[]).push(options);
+      return { threemaMessageId: "threema-retry" };
+    },
+    async sendMediaMessage() {
+      throw new Error("unused");
+    }
+  } as unknown as ThreemaBridgeClient & { sentTexts: SendTextMessageOptions[] };
+  clients.addClient("@alice:localhost", "alice-login", flakyClient);
+
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  const matrixEvent = {
+    eventId: "$retry-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "retry me" }
+  };
+
+  await assert.rejects(router.routeMatrixEvent(matrixEvent), /threema offline/);
+  // The failed claim must have been released, so no row persists yet.
+  assert.equal((await events.listEvents()).length, 0, "claim released after send failure");
+
+  const retried = await router.routeMatrixEvent(matrixEvent);
+  assert.equal(retried.deduplicated, undefined);
+  assert.equal(retried.sentMessage?.threemaMessageId, "threema-retry");
+  assert.equal((await events.listEvents()).length, 1, "successful retry recorded once");
+});

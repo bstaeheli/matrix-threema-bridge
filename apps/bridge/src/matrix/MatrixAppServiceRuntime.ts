@@ -37,7 +37,12 @@ export interface MatrixAppServiceMessageEvent {
 export type MatrixAppServiceRuntimeResult =
   | {
       readonly kind: "ignored";
-      readonly reason: "unsupported-event" | "bridge-sender" | "ghost-sender" | "unauthorized-user";
+      readonly reason:
+        | "unsupported-event"
+        | "bridge-sender"
+        | "ghost-sender"
+        | "unauthorized-user"
+        | "duplicate-event";
     }
   | { readonly kind: "management-command" }
   | { readonly kind: "matrix-to-threema" };
@@ -109,8 +114,9 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
+    let routed;
     try {
-      await this.#outgoingText.routeMatrixEvent({
+      routed = await this.#outgoingText.routeMatrixEvent({
         eventId: event.eventId,
         roomId: event.roomId,
         sender: event.sender,
@@ -125,6 +131,9 @@ export class MatrixAppServiceRuntime {
     } catch (error) {
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema delivery failed: ${errorMessage(error)}`);
       throw error;
+    }
+    if (routed.deduplicated === true) {
+      return { kind: "ignored", reason: "duplicate-event" };
     }
     return { kind: "matrix-to-threema" };
   }

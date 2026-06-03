@@ -3,8 +3,10 @@ import {
   type BridgeEvent,
   type BridgeEventDirection,
   type BridgeEventStore,
-  type RecordBridgeEventInput
+  type RecordBridgeEventInput,
+  type ReleaseEventKey
 } from "./events.js";
+import type { DatabaseDialect } from "./schema.js";
 import { optionalString, requireDate, requireString, toIsoTimestamp, type SqlExecutor, type SqlRow } from "./sql.js";
 
 interface BridgeEventRow extends SqlRow {
@@ -18,37 +20,55 @@ interface BridgeEventRow extends SqlRow {
 
 export class SqlBridgeEventStore implements BridgeEventStore {
   readonly #executor: SqlExecutor;
+  readonly #dialect: DatabaseDialect;
   readonly #now: () => Date;
 
-  public constructor(options: { readonly executor: SqlExecutor; readonly now?: () => Date }) {
+  public constructor(options: {
+    readonly executor: SqlExecutor;
+    readonly dialect?: DatabaseDialect;
+    readonly now?: () => Date;
+  }) {
     this.#executor = options.executor;
+    this.#dialect = options.dialect ?? "sqlite";
     this.#now = options.now ?? (() => new Date());
   }
 
-  public async recordEvent(input: RecordBridgeEventInput): Promise<BridgeEvent> {
-    const event: BridgeEvent = { ...input, timestamp: this.#now() };
-    await this.#executor.run(
-      `INSERT INTO events
+  public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
+    const insertVerb =
+      this.#dialect === "postgres" ? "INSERT INTO events" : "INSERT OR IGNORE INTO events";
+    const onConflict = this.#dialect === "postgres" ? " ON CONFLICT DO NOTHING" : "";
+    const { changes } = await this.#executor.run(
+      `${insertVerb}
        (event_id, owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?)${onConflict}`,
       [
         randomUUID(),
-        event.ownerMatrixUserId,
-        event.loginId,
-        event.threemaMessageId ?? null,
-        event.matrixEventId ?? null,
-        event.direction,
-        toIsoTimestamp(event.timestamp)
+        input.ownerMatrixUserId,
+        input.loginId,
+        input.threemaMessageId ?? null,
+        input.matrixEventId ?? null,
+        input.direction,
+        toIsoTimestamp(this.#now())
       ]
     );
-    return event;
+    return { inserted: changes === 1 };
   }
 
-  public async listEvents(): Promise<readonly BridgeEvent[]> {
+  public async listEvents(ownerMatrixUserId?: string): Promise<readonly BridgeEvent[]> {
+    if (ownerMatrixUserId === undefined) {
+      const rows = await this.#executor.all<BridgeEventRow>(
+        `SELECT owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp
+         FROM events
+         ORDER BY timestamp ASC`
+      );
+      return rows.map(eventFromRow);
+    }
     const rows = await this.#executor.all<BridgeEventRow>(
       `SELECT owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp
        FROM events
-       ORDER BY timestamp ASC`
+       WHERE owner_matrix_user_id = ?
+       ORDER BY timestamp ASC`,
+      [ownerMatrixUserId]
     );
     return rows.map(eventFromRow);
   }
@@ -63,12 +83,62 @@ export class SqlBridgeEventStore implements BridgeEventStore {
     return new Date(row.max_ts);
   }
 
-  public async hasEventForThreemaMessage(threemaMessageId: string): Promise<boolean> {
+  public async hasEventForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<boolean> {
     const row = await this.#executor.get<{ readonly cnt: number }>(
-      `SELECT COUNT(*) AS cnt FROM events WHERE threema_message_id = ?`,
-      [threemaMessageId]
+      `SELECT COUNT(*) AS cnt FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND threema_message_id = ?
+         AND direction = 'threema-to-matrix'`,
+      [ownerMatrixUserId, loginId, threemaMessageId]
     );
     return (row?.cnt ?? 0) > 0;
+  }
+
+  public async hasEventForMatrixMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<boolean> {
+    const row = await this.#executor.get<{ readonly cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?
+         AND direction = 'matrix-to-threema'`,
+      [ownerMatrixUserId, loginId, matrixEventId]
+    );
+    return (row?.cnt ?? 0) > 0;
+  }
+
+  public async attachThreemaMessageId(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string,
+    threemaMessageId: string
+  ): Promise<void> {
+    await this.#executor.run(
+      `UPDATE events SET threema_message_id = ?
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?
+         AND direction = 'matrix-to-threema'`,
+      [threemaMessageId, ownerMatrixUserId, loginId, matrixEventId]
+    );
+  }
+
+  public async releaseEvent(ownerMatrixUserId: string, loginId: string, key: ReleaseEventKey): Promise<void> {
+    if ("matrixEventId" in key) {
+      await this.#executor.run(
+        `DELETE FROM events
+         WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?`,
+        [ownerMatrixUserId, loginId, key.matrixEventId]
+      );
+    } else {
+      await this.#executor.run(
+        `DELETE FROM events
+         WHERE owner_matrix_user_id = ? AND login_id = ? AND threema_message_id = ?`,
+        [ownerMatrixUserId, loginId, key.threemaMessageId]
+      );
+    }
   }
 }
 
