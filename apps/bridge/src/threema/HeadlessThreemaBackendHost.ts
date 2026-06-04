@@ -90,6 +90,8 @@ export interface HeadlessThreemaBackendHostOptions {
   readonly upstreamRoot?: string;
   readonly environment?: "sandbox" | "live";
   readonly logger?: Logger;
+  /** Optional prebuilt runtime artifact to import instead of re-bundling per load (see WI-9). */
+  readonly prebuiltArtifactPath?: string;
 }
 
 export interface IncomingThreemaMediaContent {
@@ -263,11 +265,13 @@ export class HeadlessThreemaBackendHost {
   readonly #upstreamRoot: string;
   readonly #environment: "sandbox" | "live";
   readonly #logger: Logger | undefined;
+  readonly #prebuiltArtifactPath: string | undefined;
 
   public constructor(options: HeadlessThreemaBackendHostOptions = {}) {
     this.#upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
     this.#environment = options.environment ?? "sandbox";
     this.#logger = options.logger;
+    this.#prebuiltArtifactPath = options.prebuiltArtifactPath;
   }
 
   public async preflight(options: HeadlessBackendPreflightOptions = {}): Promise<HeadlessBackendPreflightReport> {
@@ -393,7 +397,8 @@ export class HeadlessThreemaBackendHost {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot,
-        logger: this.#logger
+        logger: this.#logger,
+        prebuiltArtifactPath: this.#prebuiltArtifactPath
       }).loadExistingIdentity(input);
     }
 
@@ -406,12 +411,35 @@ export class HeadlessThreemaBackendHost {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot,
-        logger: this.#logger
+        logger: this.#logger,
+        prebuiltArtifactPath: this.#prebuiltArtifactPath
       }).startPairing(input);
     }
 
     throw new ThreemaBackendIntegrationBlockedError(formatBlockedPairingMessage(report));
   }
+}
+
+/**
+ * Build the headless runtime bundle once to a stable artifact path. The parent calls this at
+ * startup so each forked worker can import the prebuilt `.mjs` instead of re-bundling the vendor
+ * source (WI-9). Returns the artifact path. This runs esbuild only — it does NOT initialize the
+ * WASM backend — so it is safe to call in the parent process (which owns no backend).
+ */
+export async function prebuildHeadlessRuntimeArtifact(
+  options: {
+    readonly upstreamRoot?: string;
+    readonly environment?: "sandbox" | "live";
+    readonly logger?: Logger;
+  } = {}
+): Promise<string> {
+  const upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
+  const loader = new HeadlessBackendRuntimeLoader({
+    buildWiring: createDesktopBackendBuildWiring(upstreamRoot, { environment: options.environment ?? "sandbox" }),
+    upstreamRoot,
+    logger: options.logger
+  });
+  return await loader.buildRuntimeArtifact();
 }
 
 function formatBlockedLoadMessage(report: HeadlessBackendPreflightReport): string {

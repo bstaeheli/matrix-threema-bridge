@@ -217,7 +217,14 @@ async function bootstrap(): Promise<void> {
     fatalExit(err.message);
   });
 
-  const backendHost = new HeadlessThreemaBackendHost({ environment, logger });
+  // Import a prebuilt runtime artifact (built once by the parent) when available, instead of
+  // re-bundling the vendor source in every child (WI-9). Falls back to in-place build if unset.
+  const prebuiltArtifactPath = process.env.BRIDGE_RUNTIME_ARTIFACT;
+  const backendHost = new HeadlessThreemaBackendHost({
+    environment,
+    logger,
+    ...(prebuiltArtifactPath !== undefined && prebuiltArtifactPath !== "" ? { prebuiltArtifactPath } : {})
+  });
 
   const client = new ThreemaDesktopAdapter({
     profileDir,

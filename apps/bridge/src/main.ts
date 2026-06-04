@@ -1,4 +1,4 @@
-import { access, writeFile } from "node:fs/promises";
+import { access, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,7 @@ import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
 import { createGhostMatrixUserId } from "./storage/remote-users.js";
 import type { SqlExecutor } from "./storage/sql.js";
 import type { ThreemaBridgeClient } from "./threema/ThreemaBridgeClient.js";
+import { prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { ChildWorkerClient } from "./worker/ChildWorkerClient.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
 
@@ -539,6 +540,23 @@ async function main(): Promise<void> {
       }
     });
 
+    // --- Prebuild the headless runtime artifact once (WI-9) ---
+    // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
+    // source. Best-effort: on failure, workers fall back to building per-process. Children
+    // inherit BRIDGE_RUNTIME_ARTIFACT via the forked env (ChildWorkerClient spreads process.env).
+    let runtimeArtifactDir: string | undefined;
+    try {
+      const artifactPath = await prebuildHeadlessRuntimeArtifact({
+        environment: config.threema.environment,
+        logger
+      });
+      process.env.BRIDGE_RUNTIME_ARTIFACT = artifactPath;
+      runtimeArtifactDir = path.dirname(artifactPath);
+      logger.info({ artifactPath }, "Prebuilt headless runtime artifact for workers");
+    } catch (error) {
+      logger.warn({ err: error }, "Failed to prebuild runtime artifact; workers will build per-process");
+    }
+
     // --- Restore stored sessions ---
     const restoredSessions = await sessionManager.startStoredSessions();
     const running = restoredSessions.filter((s) => s.sessionStatus === "running");
@@ -632,6 +650,14 @@ async function main(): Promise<void> {
     // Matrix HTTP listener closes first (stop accepting new events), then the Threema sessions
     // disconnect cleanly, then the database closes.
     const shutdown = new GracefulShutdown();
+    shutdown.addTask({
+      name: "cleanup-runtime-artifact",
+      run: async () => {
+        if (runtimeArtifactDir !== undefined) {
+          await rm(runtimeArtifactDir, { recursive: true, force: true });
+        }
+      }
+    });
     shutdown.addTask({
       name: "close-database",
       run: async () => {

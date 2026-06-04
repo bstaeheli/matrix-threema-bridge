@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile, stat } from "node:fs/promises";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,7 +24,17 @@ export interface HeadlessBackendRuntimeLoaderOptions {
   readonly upstreamRoot: string;
   readonly buildWiring?: DesktopBackendBuildWiring;
   readonly logger?: Logger;
+  /**
+   * Path to a prebuilt runtime `.mjs` (see `buildRuntimeArtifact`). When set and the file
+   * exists, the loader imports it directly instead of re-bundling the vendor source per call.
+   * Falls back to an in-place build when unset or missing, so it is purely an optimization.
+   */
+  readonly prebuiltArtifactPath?: string;
 }
+
+/** Stable subdirectory (under the Desktop app root) for the prebuilt runtime artifact. */
+const prebuiltRuntimeDirName = ".matrix-threema-bridge-runtime-prebuilt";
+const prebuiltRuntimeFileName = "headless-backend-runtime.mjs";
 
 type RuntimeLogLevel = "trace" | "debug" | "info" | "warn" | "error";
 
@@ -39,11 +49,13 @@ export class HeadlessBackendRuntimeLoader {
   readonly #upstreamRoot: string;
   readonly #buildWiring: DesktopBackendBuildWiring;
   readonly #logger: Logger | undefined;
+  readonly #prebuiltArtifactPath: string | undefined;
 
   public constructor(options: HeadlessBackendRuntimeLoaderOptions) {
     this.#upstreamRoot = options.upstreamRoot;
     this.#buildWiring = options.buildWiring ?? createDesktopBackendBuildWiring(options.upstreamRoot);
     this.#logger = options.logger;
+    this.#prebuiltArtifactPath = options.prebuiltArtifactPath;
   }
 
   /**
@@ -147,7 +159,43 @@ export class HeadlessBackendRuntimeLoader {
     return { profileDir: input.profileDir, states };
   }
 
+  /**
+   * Build the runtime bundle once to a stable artifact path (under the Desktop app root, where
+   * the runtime must live for Node module resolution). Children then import this prebuilt file
+   * instead of each re-bundling the vendor source. Returns the artifact path. Writes atomically.
+   */
+  public async buildRuntimeArtifact(targetPath?: string): Promise<string> {
+    const artifactPath = targetPath ?? defaultPrebuiltArtifactPath(this.#upstreamRoot);
+    const outputText = await this.#buildRuntimeText();
+    await mkdir(path.dirname(artifactPath), { recursive: true });
+    const tempPath = `${artifactPath}.tmp-${process.pid}`;
+    await writeFile(tempPath, outputText, "utf8");
+    await rename(tempPath, artifactPath);
+    return artifactPath;
+  }
+
   async #importRuntime(): Promise<Record<string, unknown>> {
+    // Fast path: import a prebuilt artifact if one was provided and exists.
+    if (this.#prebuiltArtifactPath !== undefined && (await pathExists(this.#prebuiltArtifactPath))) {
+      return (await import(pathToFileURL(this.#prebuiltArtifactPath).href)) as Record<string, unknown>;
+    }
+
+    const outputText = await this.#buildRuntimeText();
+    let probeDir: string | undefined;
+    try {
+      probeDir = await mkdtemp(path.join(getDesktopAppRoot(this.#upstreamRoot), ".matrix-threema-bridge-runtime-"));
+      const runtimeFile = path.join(probeDir, "headless-backend-runtime.mjs");
+      await writeFile(runtimeFile, outputText, "utf8");
+      return (await import(pathToFileURL(runtimeFile).href)) as Record<string, unknown>;
+    } finally {
+      if (probeDir !== undefined) {
+        await rm(probeDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** Bundle the headless runtime to ESM text via esbuild (no IO beyond reading the vendor source). */
+  async #buildRuntimeText(): Promise<string> {
     const resolvedAliasSpecifiers = new Set<string>();
     const unresolvedAliasSpecifiers = new Set<string>();
     const externalDependencySpecifiers = new Set<string>();
@@ -182,17 +230,21 @@ export class HeadlessBackendRuntimeLoader {
       throw new Error(`Unresolved import.meta.env keys: ${remainingImportMetaEnvKeys.join(", ")}`);
     }
 
-    let probeDir: string | undefined;
-    try {
-      probeDir = await mkdtemp(path.join(getDesktopAppRoot(this.#upstreamRoot), ".matrix-threema-bridge-runtime-"));
-      const runtimeFile = path.join(probeDir, "headless-backend-runtime.mjs");
-      await writeFile(runtimeFile, outputText, "utf8");
-      return (await import(pathToFileURL(runtimeFile).href)) as Record<string, unknown>;
-    } finally {
-      if (probeDir !== undefined) {
-        await rm(probeDir, { recursive: true, force: true });
-      }
-    }
+    return outputText;
+  }
+}
+
+/** Stable path for the prebuilt runtime artifact (under the Desktop app root). */
+export function defaultPrebuiltArtifactPath(upstreamRoot: string): string {
+  return path.join(getDesktopAppRoot(upstreamRoot), prebuiltRuntimeDirName, prebuiltRuntimeFileName);
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await stat(filePath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
