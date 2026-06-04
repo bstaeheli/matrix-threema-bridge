@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
 import { access } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import type pino from "pino";
 import type {
@@ -57,13 +58,30 @@ export function resolveWorkerForkTarget(currentModuleUrl: string): { modulePath:
   if (currentModuleUrl.endsWith(".ts")) {
     return {
       modulePath: fileURLToPath(new URL("./worker.ts", currentModuleUrl)),
-      execArgv: ["--import", "tsx"]
+      execArgv: ["--import", resolveTsxLoader(currentModuleUrl)]
     };
   }
   return {
     modulePath: fileURLToPath(new URL("./worker.js", currentModuleUrl)),
     execArgv: []
   };
+}
+
+/**
+ * Resolve the tsx ESM loader to an absolute `file://` URL so a forked child can
+ * load TypeScript. The bare `--import tsx` specifier is resolved against the
+ * child's cwd, which in a pnpm workspace does NOT contain a top-level
+ * `node_modules/tsx` link — so it fails with ERR_MODULE_NOT_FOUND. Resolving
+ * from this module's own location finds tsx in the pnpm store. Falls back to the
+ * bare specifier if resolution fails (e.g. a synthetic URL in tests).
+ */
+function resolveTsxLoader(fromModuleUrl: string): string {
+  try {
+    const require = createRequire(fromModuleUrl);
+    return pathToFileURL(require.resolve("tsx")).href;
+  } catch {
+    return "tsx";
+  }
 }
 
 // ---------------------------------------------------------------------------

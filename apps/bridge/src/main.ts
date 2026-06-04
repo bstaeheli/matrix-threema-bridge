@@ -26,9 +26,8 @@ import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
 import { createGhostMatrixUserId } from "./storage/remote-users.js";
 import type { SqlExecutor } from "./storage/sql.js";
-import { HeadlessThreemaBackendHost } from "./threema/HeadlessThreemaBackendHost.js";
-import { ThreemaDesktopAdapter } from "./threema/ThreemaDesktopAdapter.js";
 import type { ThreemaBridgeClient } from "./threema/ThreemaBridgeClient.js";
+import { ChildWorkerClient } from "./worker/ChildWorkerClient.js";
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
@@ -162,7 +161,10 @@ async function main(): Promise<void> {
     const eventStore = new SqlBridgeEventStore({ executor: database, dialect: config.database.type });
 
     // --- Session Manager ---
-    const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment, logger });
+    // The Threema backend runs in a forked child process per login (one backend
+    // per OS process is a hard vendor constraint — see ARC-08). The parent owns
+    // no backend; clientFactory builds a ChildWorkerClient that forks the worker
+    // and proxies over IPC.
 
     // The incoming text router is created after the deferred intent provider,
     // but the clientFactory closure only uses it at runtime (after bridge start).
@@ -176,9 +178,11 @@ async function main(): Promise<void> {
       ownerMatrixUserId: string;
       loginId: string;
     }): ThreemaBridgeClient =>
-      new ThreemaDesktopAdapter({
+      new ChildWorkerClient({
+        loginId: login.loginId,
         profileDir: login.profileDir,
-        backendHost,
+        environment: config.threema.environment,
+        logger,
         onIncomingMessage: (message) => {
           if (message.senderIdentity === undefined) {
             return;

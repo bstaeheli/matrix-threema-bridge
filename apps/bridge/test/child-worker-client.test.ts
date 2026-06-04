@@ -310,10 +310,26 @@ void test("disconnect: safe to call when no session was ever loaded (no-op)", as
   await client.disconnect();
 });
 
-void test("resolveWorkerForkTarget: .ts URL returns worker.ts + tsx execArgv", () => {
+void test("resolveWorkerForkTarget: synthetic .ts URL falls back to the bare tsx specifier", () => {
+  // tsx is not resolvable from a synthetic path, so the loader resolution falls
+  // back to the bare "tsx" specifier.
   const result = resolveWorkerForkTarget("file:///some/project/src/worker/ChildWorkerClient.ts");
   assert.ok(result.modulePath.endsWith("worker.ts"), `expected worker.ts, got ${result.modulePath}`);
   assert.deepEqual(result.execArgv, ["--import", "tsx"]);
+});
+
+void test("resolveWorkerForkTarget: real .ts module URL resolves tsx to an absolute loader path", () => {
+  // From the real source location, tsx resolves in the pnpm store; the child must
+  // get an absolute file:// loader URL (a bare `--import tsx` fails from the child cwd).
+  const realModuleUrl = new URL("../src/worker/ChildWorkerClient.ts", import.meta.url).href;
+  const result = resolveWorkerForkTarget(realModuleUrl);
+  assert.ok(result.modulePath.endsWith("worker.ts"), `expected worker.ts, got ${result.modulePath}`);
+  assert.equal(result.execArgv[0], "--import");
+  assert.match(
+    result.execArgv[1] ?? "",
+    /^file:\/\/.*tsx.*\.mjs$/,
+    `expected absolute tsx loader, got ${result.execArgv[1]}`
+  );
 });
 
 void test("resolveWorkerForkTarget: .js URL returns worker.js + empty execArgv", () => {
