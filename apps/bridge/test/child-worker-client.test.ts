@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { test } from "node:test";
+import type { IncomingThreemaMessageEvent, SentThreemaMessage } from "../src/threema/ThreemaBridgeClient.js";
+import type { ChildHandle, SpawnChildParams } from "../src/worker/ChildWorkerClient.js";
+import { ChildWorkerClient, resolveWorkerForkTarget } from "../src/worker/ChildWorkerClient.js";
+import type { ChildToParentMessage, ParentToChildMessage } from "../src/worker/ipc-protocol.js";
+
+// ---------------------------------------------------------------------------
+// FakeChild — an EventEmitter-based ChildHandle for unit tests.
+// No real fork, no real backend.
+// ---------------------------------------------------------------------------
+
+class FakeChild extends EventEmitter implements ChildHandle {
+  public readonly sentMessages: ParentToChildMessage[] = [];
+  public killed = false;
+  public killSignal: string | undefined;
+
+  public send(msg: ParentToChildMessage): void {
+    this.sentMessages.push(msg);
+  }
+
+  // Override on() to keep TypeScript happy with the ChildHandle overloads.
+  // EventEmitter.on already satisfies the shape; the cast is just for TS.
+  public on(event: "message", listener: (msg: ChildToParentMessage) => void): this;
+  public on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  public on(event: "error", listener: (err: Error) => void): this;
+  public on(event: string, listener: (...args: unknown[]) => void): this {
+    return super.on(event, listener);
+  }
+
+  public kill(signal?: string): void {
+    this.killed = true;
+    this.killSignal = signal;
+  }
+
+  // Helpers for test driving.
+
+  /** Simulate the child becoming ready. */
+  public emitReady(): void {
+    const msg: ChildToParentMessage = { kind: "event", type: "ready" };
+    this.emit("message", msg);
+  }
+
+  /** Simulate a fatal boot error. */
+  public emitFatal(message: string): void {
+    const msg: ChildToParentMessage = { kind: "event", type: "fatal", error: { message } };
+    this.emit("message", msg);
+  }
+
+  /** Simulate an incoming Threema message event. */
+  public emitIncomingMessage(event: IncomingThreemaMessageEvent): void {
+    const msg: ChildToParentMessage = { kind: "event", type: "incomingMessage", event };
+    this.emit("message", msg);
+  }
+
+  /** Simulate a connection error event. */
+  public emitConnectionError(message: string, name?: string): void {
+    const msg: ChildToParentMessage = {
+      kind: "event",
+      type: "connectionError",
+      error: name !== undefined ? { message, name } : { message }
+    };
+    this.emit("message", msg);
+  }
+
+  /** Simulate the child sending a response to an RPC request. */
+  public replyOk(id: string, result: unknown): void {
+    const msg: ChildToParentMessage = { kind: "response", id, ok: true, result } as ChildToParentMessage;
+    this.emit("message", msg);
+  }
+
+  public replyError(id: string, message: string, name?: string): void {
+    const msg: ChildToParentMessage = {
+      kind: "response",
+      id,
+      ok: false,
+      error: name !== undefined ? { message, name } : { message }
+    };
+    this.emit("message", msg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Factory helper: builds a client with a FakeChild injected.
+// Returns the client and a reference to the FakeChild for test driving.
+// ---------------------------------------------------------------------------
+
+interface FakeSetup {
+  client: ChildWorkerClient;
+  fakeChild: FakeChild;
+  spawnedParams: SpawnChildParams[];
+}
+
+function makeClient(
+  overrides: Partial<
+    ConstructorParameters<typeof ChildWorkerClient>[0] & {
+      onIncomingMessage?: (msg: IncomingThreemaMessageEvent) => void;
+      onConnectionError?: (err: Error) => void;
+    }
+  > = {}
+): FakeSetup {
+  const fakeChild = new FakeChild();
+  const spawnedParams: SpawnChildParams[] = [];
+
+  const client = new ChildWorkerClient({
+    loginId: "test-login",
+    profileDir: "/fake/profile",
+    environment: "sandbox",
+    startupTimeoutMs: 2_000, // fast timeout for tests
+    spawnChild: (params) => {
+      spawnedParams.push(params);
+      return fakeChild;
+    },
+    ...overrides
+  });
+
+  return { client, fakeChild, spawnedParams };
+}
+
+// ---------------------------------------------------------------------------
+// Utility: capture the id of the most-recently sent RPC command.
+// ---------------------------------------------------------------------------
+
+function lastSentId(fakeChild: FakeChild): string {
+  const last = fakeChild.sentMessages.at(-1) as (ParentToChildMessage & { id: string }) | undefined;
+  assert.ok(last !== undefined, "expected at least one sent message");
+  assert.ok("id" in last && typeof last.id === "string", "expected sent message to have a string id");
+  return last.id;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+void test("loadExistingIdentity: forks with password in env and resolves on ready event", async () => {
+  const { client, fakeChild, spawnedParams } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "super-secret" });
+
+  // The child should have been spawned synchronously before the first tick.
+  assert.equal(spawnedParams.length, 1, "exactly one child should be spawned");
+  const spawnedEnv = spawnedParams[0]!.env;
+
+  // Password is in env.
+  assert.equal(spawnedEnv["THREEMA_KEY_STORAGE_PASSWORD"], "super-secret");
+  assert.equal(spawnedEnv["BRIDGE_LOGIN_ID"], "test-login");
+  assert.equal(spawnedEnv["BRIDGE_PROFILE_DIR"], "/fake/profile");
+  assert.equal(spawnedEnv["BRIDGE_THREEMA_ENV"], "sandbox");
+
+  // Password must NOT be in any sent IPC message.
+  for (const msg of fakeChild.sentMessages) {
+    const serialized = JSON.stringify(msg);
+    assert.ok(!serialized.includes("super-secret"), "password must not appear in any IPC message");
+  }
+
+  // Emit the ready event — this should resolve the load promise.
+  fakeChild.emitReady();
+  const identity = await loadPromise;
+
+  assert.equal(identity.profileDir, "/fake/profile");
+});
+
+void test("loadExistingIdentity: password never appears in IPC messages after ready", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "another-secret" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  // Send a text message and check its serialization.
+  const sendTextPromise = client.sendTextMessage({ conversationId: "contact-TESTID01", text: "hello" });
+  const id = lastSentId(fakeChild);
+  fakeChild.replyOk(id, { threemaMessageId: "msg-001" });
+  await sendTextPromise;
+
+  for (const msg of fakeChild.sentMessages) {
+    const serialized = JSON.stringify(msg);
+    assert.ok(!serialized.includes("another-secret"), "password must not appear in any IPC message");
+  }
+});
+
+void test("sendTextMessage: sends sendText command and resolves with SentThreemaMessage on ok response", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const sendPromise = client.sendTextMessage({ conversationId: "contact-TESTID01", text: "Hello there" });
+
+  // Inspect the sent IPC command.
+  const sentCmd = fakeChild.sentMessages.at(-1) as ParentToChildMessage | undefined;
+  assert.ok(sentCmd !== undefined);
+  assert.equal(sentCmd.kind, "command");
+  assert.equal(sentCmd.type, "sendText");
+  if (sentCmd.kind === "command" && sentCmd.type === "sendText") {
+    assert.deepEqual(sentCmd.options, { conversationId: "contact-TESTID01", text: "Hello there" });
+  }
+
+  const id = lastSentId(fakeChild);
+  const expected: SentThreemaMessage = { threemaMessageId: "abc-123" };
+  fakeChild.replyOk(id, expected);
+
+  const result = await sendPromise;
+  assert.deepEqual(result, expected);
+});
+
+void test("incomingMessage event invokes onIncomingMessage callback with the event payload", async () => {
+  const received: IncomingThreemaMessageEvent[] = [];
+  const { client, fakeChild } = makeClient({
+    onIncomingMessage: (msg) => {
+      received.push(msg);
+    }
+  });
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const incoming: IncomingThreemaMessageEvent = {
+    senderIdentity: "SENDER01",
+    conversationTag: "contact-SENDER01",
+    messageId: "msg-xyz",
+    body: "Hi from Threema"
+  };
+  fakeChild.emitIncomingMessage(incoming);
+
+  // Allow the microtask queue to flush (the callback may be async).
+  await Promise.resolve();
+
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0], incoming);
+});
+
+void test("connectionError event invokes onConnectionError with a reconstructed Error", async () => {
+  const errors: Error[] = [];
+  const { client, fakeChild } = makeClient({
+    onConnectionError: (err) => {
+      errors.push(err);
+    }
+  });
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  fakeChild.emitConnectionError("Connection lost", "NetworkError");
+
+  assert.equal(errors.length, 1);
+  const err = errors[0]!;
+  assert.equal(err.message, "Connection lost");
+  assert.equal(err.name, "NetworkError");
+});
+
+void test("loadExistingIdentity rejects when the fake child exits before ready", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+
+  // Simulate the child dying immediately with code 1.
+  fakeChild.emit("exit", 1, null);
+
+  await assert.rejects(loadPromise, (err: Error) => {
+    assert.match(err.message, /exited before becoming ready/);
+    return true;
+  });
+});
+
+void test("loadExistingIdentity rejects when the fake child emits a fatal event", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitFatal("THREEMA_KEY_STORAGE_PASSWORD is not set");
+
+  await assert.rejects(loadPromise, (err: Error) => {
+    assert.match(err.message, /worker fatal error/);
+    assert.match(err.message, /THREEMA_KEY_STORAGE_PASSWORD/);
+    return true;
+  });
+});
+
+void test("disconnect: sends disconnect command, kills the child, and is safe to call again", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  // client.disconnect() calls endpoint.request({ type: "disconnect" }), which
+  // synchronously calls child.send(msg). We start disconnect, immediately grab
+  // the id from sentMessages, reply ok, then await.
+  const disconnectPromise = client.disconnect();
+
+  // The disconnect command was sent synchronously — capture its id and reply.
+  const id = lastSentId(fakeChild);
+  fakeChild.replyOk(id, undefined);
+
+  await disconnectPromise;
+
+  assert.ok(fakeChild.killed, "child should have been killed");
+
+  // Second call should be a no-op (no throw).
+  await client.disconnect();
+});
+
+void test("disconnect: safe to call when no session was ever loaded (no-op)", async () => {
+  const { client } = makeClient();
+  // Should not throw.
+  await client.disconnect();
+});
+
+void test("resolveWorkerForkTarget: .ts URL returns worker.ts + tsx execArgv", () => {
+  const result = resolveWorkerForkTarget("file:///some/project/src/worker/ChildWorkerClient.ts");
+  assert.ok(result.modulePath.endsWith("worker.ts"), `expected worker.ts, got ${result.modulePath}`);
+  assert.deepEqual(result.execArgv, ["--import", "tsx"]);
+});
+
+void test("resolveWorkerForkTarget: .js URL returns worker.js + empty execArgv", () => {
+  const result = resolveWorkerForkTarget("file:///some/project/dist/worker/ChildWorkerClient.js");
+  assert.ok(result.modulePath.endsWith("worker.js"), `expected worker.js, got ${result.modulePath}`);
+  assert.deepEqual(result.execArgv, []);
+});
+
+void test("loadExistingIdentity: rejects if a session child is already running", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const first = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await first;
+
+  await assert.rejects(client.loadExistingIdentity({ keyStoragePassword: "pw2" }), /already running/);
+});

@@ -1,0 +1,395 @@
+import { fork } from "node:child_process";
+import { access } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import type pino from "pino";
+import type {
+  BackfillMessage,
+  IncomingThreemaMessageEvent,
+  LoadedThreemaIdentity,
+  LoadExistingIdentityOptions,
+  PairingResult,
+  SendMediaMessageOptions,
+  SendTextMessageOptions,
+  SentThreemaMessage,
+  StartPairingOptions,
+  ThreemaBridgeClient
+} from "../threema/ThreemaBridgeClient.js";
+import type {
+  BackfillCommand,
+  ChildEvent,
+  ChildToParentMessage,
+  DisconnectCommand,
+  ParentToChildMessage,
+  SendMediaCommand,
+  SendTextCommand
+} from "./ipc-protocol.js";
+import { RpcEndpoint } from "./ipc-protocol.js";
+
+// ---------------------------------------------------------------------------
+// ChildHandle — minimal surface the class uses from a forked child process.
+// The real child_process.ChildProcess structurally satisfies this interface.
+// ---------------------------------------------------------------------------
+
+export interface ChildHandle {
+  send(msg: ParentToChildMessage): void;
+  on(event: "message", listener: (msg: ChildToParentMessage) => void): void;
+  on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+  kill(signal?: string): void;
+}
+
+// ---------------------------------------------------------------------------
+// SpawnChildParams — parameters passed to the child factory.
+// ---------------------------------------------------------------------------
+
+export interface SpawnChildParams {
+  readonly modulePath: string;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+// ---------------------------------------------------------------------------
+// resolveWorkerForkTarget — pure helper to find the sibling worker module.
+// Pass the current module's import.meta.url.
+// ---------------------------------------------------------------------------
+
+export function resolveWorkerForkTarget(currentModuleUrl: string): { modulePath: string; execArgv: string[] } {
+  if (currentModuleUrl.endsWith(".ts")) {
+    return {
+      modulePath: fileURLToPath(new URL("./worker.ts", currentModuleUrl)),
+      execArgv: ["--import", "tsx"]
+    };
+  }
+  return {
+    modulePath: fileURLToPath(new URL("./worker.js", currentModuleUrl)),
+    execArgv: []
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Default spawnChild implementation — real child_process.fork.
+// Isolated in a closure so child_process is only imported at call-time,
+// keeping the class logic testable without any real processes.
+// ---------------------------------------------------------------------------
+
+function defaultSpawnChild(params: SpawnChildParams): ChildHandle {
+  const { execArgv } = resolveWorkerForkTarget(import.meta.url);
+  // `fork` is imported at the top of this module but only CALLED here,
+  // inside the default spawnChild function, so the class logic is fully
+  // testable by injecting a fake via ChildWorkerClientOptions.spawnChild.
+  return fork(params.modulePath, [], {
+    serialization: "advanced",
+    execArgv,
+    env: params.env
+  }) as unknown as ChildHandle;
+}
+
+// ---------------------------------------------------------------------------
+// ChildWorkerClientOptions
+// ---------------------------------------------------------------------------
+
+const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
+
+export interface ChildWorkerClientOptions {
+  readonly loginId: string;
+  readonly profileDir: string;
+  readonly environment?: "sandbox" | "live";
+  readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
+  readonly onConnectionError?: (error: Error) => void;
+  readonly logger?: pino.Logger;
+  readonly startupTimeoutMs?: number;
+  /** Injectable for testing — defaults to a real child_process.fork. */
+  readonly spawnChild?: (params: SpawnChildParams) => ChildHandle;
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helper (mirrors ThreemaDesktopAdapter.hasIdentity)
+// ---------------------------------------------------------------------------
+
+const KEY_STORAGE_PATHS = [
+  ["data", "keystorage.bin"],
+  ["data", "keystorage.pb3"]
+] as const;
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ChildWorkerClient
+// ---------------------------------------------------------------------------
+
+export class ChildWorkerClient implements ThreemaBridgeClient {
+  readonly #loginId: string;
+  readonly #profileDir: string;
+  readonly #environment: "sandbox" | "live";
+  readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
+  readonly #onConnectionError: ((error: Error) => void) | undefined;
+  readonly #logger: pino.Logger | undefined;
+  readonly #startupTimeoutMs: number;
+  readonly #spawnChild: (params: SpawnChildParams) => ChildHandle;
+
+  // Set when a child is running.
+  #child: ChildHandle | undefined = undefined;
+  #endpoint: RpcEndpoint | undefined = undefined;
+
+  public constructor(options: ChildWorkerClientOptions) {
+    this.#loginId = options.loginId;
+    this.#profileDir = options.profileDir;
+    this.#environment = options.environment ?? "sandbox";
+    this.#onIncomingMessage = options.onIncomingMessage;
+    this.#onConnectionError = options.onConnectionError;
+    this.#logger = options.logger;
+    this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.#spawnChild = options.spawnChild ?? defaultSpawnChild;
+  }
+
+  // ---------------------------------------------------------------------------
+  // hasIdentity — filesystem check in the parent; no child needed.
+  // ---------------------------------------------------------------------------
+
+  public async hasIdentity(): Promise<boolean> {
+    for (const segments of KEY_STORAGE_PATHS) {
+      if (await fileExists(path.join(this.#profileDir, ...segments))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // loadExistingIdentity — fork the child and wait for `ready` / `fatal` event.
+  // The password travels ONLY via env; it is NEVER logged or put in an IPC message.
+  // ---------------------------------------------------------------------------
+
+  public loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
+    if (this.#child !== undefined) {
+      return Promise.reject(
+        new Error(
+          `ChildWorkerClient: a session child is already running for loginId=${this.#loginId}. ` +
+            "Create a new ChildWorkerClient to start a fresh session."
+        )
+      );
+    }
+
+    // The password travels ONLY via the child's environment variable.
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      THREEMA_KEY_STORAGE_PASSWORD: options.keyStoragePassword,
+      BRIDGE_LOGIN_ID: this.#loginId,
+      BRIDGE_PROFILE_DIR: this.#profileDir,
+      BRIDGE_THREEMA_ENV: this.#environment
+    };
+
+    const { modulePath } = resolveWorkerForkTarget(import.meta.url);
+    const child = this.#spawnChild({ modulePath, env: childEnv });
+    this.#child = child;
+
+    return new Promise<LoadedThreemaIdentity>((resolve, reject) => {
+      let settled = false;
+
+      const settleResolve = (identity: LoadedThreemaIdentity): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(startupTimeout);
+        resolve(identity);
+      };
+
+      const settleReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(startupTimeout);
+        reject(err);
+      };
+
+      const startupTimeout = setTimeout(() => {
+        this.#teardownChild();
+        settleReject(
+          new Error(
+            `ChildWorkerClient: worker for loginId=${this.#loginId} did not become ready within ${this.#startupTimeoutMs}ms`
+          )
+        );
+      }, this.#startupTimeoutMs);
+
+      // Build the RPC endpoint. Its send calls child.send; events are routed here.
+      const endpoint = new RpcEndpoint({
+        send: (msg) => child.send(msg as ParentToChildMessage),
+        onEvent: (event: ChildEvent) => {
+          switch (event.type) {
+            case "ready": {
+              // The child is up. Resolve with a minimal LoadedThreemaIdentity proxy.
+              // Top-level send* methods are called on this ChildWorkerClient; the
+              // identity object is only used by callers who need profileDir / disconnect.
+              const identity: LoadedThreemaIdentity = {
+                profileDir: this.#profileDir,
+                disconnect: () => this.disconnect()
+              };
+              settleResolve(identity);
+              break;
+            }
+
+            case "fatal":
+              this.#teardownChild();
+              settleReject(new Error(`ChildWorkerClient: worker fatal error: ${event.error.message}`));
+              break;
+
+            case "incomingMessage":
+              void this.#onIncomingMessage?.(event.event);
+              break;
+
+            case "connectionError": {
+              const err = new Error(event.error.message);
+              if (event.error.name !== undefined) {
+                err.name = event.error.name;
+              }
+              this.#onConnectionError?.(err);
+              break;
+            }
+
+            case "pairingState":
+              // Not expected in a load-mode worker; ignore.
+              break;
+          }
+        }
+      });
+      this.#endpoint = endpoint;
+
+      // Feed every incoming message from the child into the endpoint.
+      child.on("message", (msg) => endpoint.handleMessage(msg));
+
+      // Child process-level error (e.g., spawn failure).
+      child.on("error", (err) => {
+        this.#logger?.error({ err }, "ChildWorkerClient: child process error");
+        this.#teardownChild();
+        settleReject(err);
+      });
+
+      // Child process exit.
+      child.on("exit", (code, signal) => {
+        this.#logger?.warn({ code, signal, loginId: this.#loginId }, "ChildWorkerClient: child process exited");
+
+        if (!settled) {
+          // Exited before ready — reject the load promise.
+          this.#teardownChild();
+          settleReject(
+            new Error(
+              `ChildWorkerClient: worker for loginId=${this.#loginId} exited before becoming ready ` +
+                `(code=${code ?? "null"}, signal=${signal ?? "null"})`
+            )
+          );
+        } else {
+          // Exited after ready — surface as a connection error so the parent
+          // (WI-5) can decide to re-fork. Dispose the endpoint to reject any
+          // in-flight RPCs, then clear local state.
+          endpoint.dispose();
+          this.#clearChildState();
+          this.#onConnectionError?.(
+            new Error(
+              `ChildWorkerClient: worker for loginId=${this.#loginId} exited unexpectedly ` +
+                `(code=${code ?? "null"}, signal=${signal ?? "null"})`
+            )
+          );
+        }
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // sendTextMessage
+  // ---------------------------------------------------------------------------
+
+  public sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<SendTextCommand>({ type: "sendText", options });
+  }
+
+  // ---------------------------------------------------------------------------
+  // sendMediaMessage
+  // ---------------------------------------------------------------------------
+
+  public sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<SendMediaCommand>({ type: "sendMedia", options });
+  }
+
+  // ---------------------------------------------------------------------------
+  // backfillMessagesSince
+  // ---------------------------------------------------------------------------
+
+  public backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<BackfillCommand>({ type: "backfill", sinceMs, maxMessages });
+  }
+
+  // ---------------------------------------------------------------------------
+  // disconnect — best-effort graceful shutdown, then SIGTERM.
+  // Idempotent: safe to call when no child is running.
+  // ---------------------------------------------------------------------------
+
+  public async disconnect(): Promise<void> {
+    if (this.#child === undefined || this.#endpoint === undefined) {
+      return;
+    }
+
+    const endpoint = this.#endpoint;
+    const child = this.#child;
+
+    // Clear state first so a re-entrant call is a no-op.
+    this.#clearChildState();
+
+    try {
+      await endpoint.request<DisconnectCommand>({ type: "disconnect" });
+    } catch (err) {
+      this.#logger?.warn({ err }, "ChildWorkerClient: disconnect command failed (continuing with kill)");
+    }
+
+    endpoint.dispose();
+    child.kill("SIGTERM");
+  }
+
+  // ---------------------------------------------------------------------------
+  // startPairing — stub; full implementation is WI-6.
+  // ---------------------------------------------------------------------------
+
+  public startPairing(_options: StartPairingOptions): Promise<PairingResult> {
+    return Promise.reject(new Error("startPairing is not implemented in ChildWorkerClient yet (WI-6)"));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Private helpers
+  // ---------------------------------------------------------------------------
+
+  #notLoadedError(): Error {
+    return new Error(
+      `ChildWorkerClient: no active session for loginId=${this.#loginId}. Call loadExistingIdentity first.`
+    );
+  }
+
+  #clearChildState(): void {
+    this.#child = undefined;
+    this.#endpoint = undefined;
+  }
+
+  #teardownChild(): void {
+    this.#endpoint?.dispose();
+    this.#child?.kill("SIGTERM");
+    this.#clearChildState();
+  }
+}
