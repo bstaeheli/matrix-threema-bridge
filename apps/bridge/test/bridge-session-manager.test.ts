@@ -79,6 +79,48 @@ void test("manages one runtime session per Matrix-owned login", async () => {
   await assert.rejects(manager.getClient("@alice:localhost", "bob-login"), BridgeSessionOwnershipError);
 });
 
+void test("concurrent logins stay isolated: reconnecting one does not disturb the other", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@bob:localhost", loginId: "bob-login" });
+
+  // Track the full history of clients built per login (reconnect builds a new one).
+  const built = new Map<string, FakeSessionClient[]>();
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: (login) => {
+      const client = new FakeSessionClient(true);
+      const history = built.get(login.loginId) ?? [];
+      history.push(client);
+      built.set(login.loginId, history);
+      return client;
+    }
+  });
+
+  await manager.startSession("@alice:localhost", "alice-login");
+  await manager.startSession("@bob:localhost", "bob-login");
+
+  const aliceClients = built.get("alice-login")!;
+  const bobClients = built.get("bob-login")!;
+
+  // Outbound routing is isolated: sending as alice touches only alice's client.
+  const aliceClient = await manager.getClient("@alice:localhost", "alice-login");
+  await aliceClient.sendTextMessage({ conversationId: "contact-X", text: "hi from alice" });
+  assert.equal(aliceClients[0]!.sentTexts.length, 1);
+  assert.equal(bobClients[0]!.sentTexts.length, 0, "bob's client must not see alice's send");
+
+  // Reconnecting alice rebuilds only alice's child and leaves bob untouched.
+  await manager.reconnectSession("@alice:localhost", "alice-login");
+  assert.equal(aliceClients.length, 2, "alice got a fresh client");
+  assert.equal(aliceClients[0]!.disconnectCalls, 1, "old alice client was disconnected");
+  assert.equal(bobClients.length, 1, "bob's client was not rebuilt");
+  assert.equal(bobClients[0]!.disconnectCalls, 0, "bob's client was not disconnected");
+
+  // Bob's session is still running and still resolves to its original client.
+  assert.equal(await manager.getClient("@bob:localhost", "bob-login"), bobClients[0]);
+  assert.equal((await manager.getStatus("@bob:localhost"))?.sessionStatus, "running");
+});
+
 void test("reports created, stopped, and error session states", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });

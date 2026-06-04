@@ -164,6 +164,11 @@ Touched: `management/ManagementCommandHandler.ts`, `main.ts` (wiring),
 
 ## Known limitations
 
+- **All Threema logins share one key-storage password** — the operator's `THREEMA_KEY_STORAGE_PASSWORD`
+  (`main.ts` `keyStoragePasswordForLogin`). Each user's profile/key storage lives in its own directory
+  (`profiles_dir/<loginId>`) and is separately encrypted, but with the same secret. Acceptable for the
+  first multi-user cut (it is an operator secret, not an end-user one); per-user passwords are future
+  hardening.
 - Ghost IDs are not namespaced per owner, so two Matrix owners sharing a Threema contact share one
   ghost (portals still isolate conversations). Per-owner ghost namespacing is possible future
   hardening.
