@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
-import type { IncomingThreemaMessageEvent, SentThreemaMessage } from "../src/threema/ThreemaBridgeClient.js";
+import type {
+  IncomingThreemaMessageEvent,
+  PairingState,
+  SentThreemaMessage
+} from "../src/threema/ThreemaBridgeClient.js";
 import type { ChildHandle, SpawnChildParams } from "../src/worker/ChildWorkerClient.js";
 import { ChildWorkerClient, resolveWorkerForkTarget } from "../src/worker/ChildWorkerClient.js";
 import type { ChildToParentMessage, ParentToChildMessage } from "../src/worker/ipc-protocol.js";
@@ -61,6 +65,12 @@ class FakeChild extends EventEmitter implements ChildHandle {
       type: "connectionError",
       error: name !== undefined ? { message, name } : { message }
     };
+    this.emit("message", msg);
+  }
+
+  /** Simulate a pairing-state event. */
+  public emitPairingState(state: PairingState): void {
+    const msg: ChildToParentMessage = { kind: "event", type: "pairingState", state };
     this.emit("message", msg);
   }
 
@@ -352,6 +362,90 @@ void test("disconnect: safe to call when no session was ever loaded (no-op)", as
   const { client } = makeClient();
   // Should not throw.
   await client.disconnect();
+});
+
+void test("startPairing: forks a pair-mode child, streams state, resolves after the child exits", async () => {
+  const states: PairingState[] = [];
+  const { client, fakeChild, spawnedParams } = makeClient();
+
+  const pairPromise = client.startPairing({
+    keyStoragePassword: "pair-secret",
+    onPairingState: (state) => {
+      states.push(state);
+    }
+  });
+
+  // Forked in pair mode with the password in env (and not in any IPC message).
+  assert.equal(spawnedParams.length, 1);
+  assert.equal(spawnedParams[0]!.env["BRIDGE_WORKER_MODE"], "pair");
+  assert.equal(spawnedParams[0]!.env["THREEMA_KEY_STORAGE_PASSWORD"], "pair-secret");
+  for (const msg of fakeChild.sentMessages) {
+    assert.ok(!JSON.stringify(msg).includes("pair-secret"), "password must not appear in any IPC message");
+  }
+
+  // Stream pairing states (QR, then registered).
+  fakeChild.emitPairingState({
+    state: "waiting-for-handshake",
+    joinUri: "threema://device-join#abc",
+    qrCode: { payload: "threema://device-join#abc", svg: "<svg/>", terminal: "▓▓" }
+  });
+  fakeChild.emitPairingState({ state: "registered" });
+
+  // The child replies ok to the startPairing command, then exits.
+  const id = lastSentId(fakeChild);
+  fakeChild.replyOk(id, undefined);
+  fakeChild.emit("exit", 0, null);
+
+  const result = await pairPromise;
+
+  assert.equal(result.profileDir, "/fake/profile");
+  assert.equal(states.length, 2, "onPairingState was called for each streamed state");
+  assert.equal(result.states.length, 2);
+  assert.equal(states[0]!.state, "waiting-for-handshake");
+  assert.ok(fakeChild.sentMessages.some((m) => "type" in m && m.type === "startPairing"));
+});
+
+void test("startPairing: rejects when the pairing child reports an error", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+
+  const id = lastSentId(fakeChild);
+  fakeChild.replyError(id, "Device limit reached", "PairingError");
+  fakeChild.emit("exit", 1, null);
+
+  await assert.rejects(pairPromise, (err: Error) => {
+    assert.match(err.message, /Device limit reached/);
+    return true;
+  });
+});
+
+void test("startPairing: rejects on a fatal event from the pairing child", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+
+  fakeChild.emitFatal("WASM panic during device join");
+  fakeChild.emit("exit", 1, null);
+
+  await assert.rejects(pairPromise, (err: Error) => {
+    assert.match(err.message, /Pairing worker fatal error/);
+    assert.match(err.message, /WASM panic/);
+    return true;
+  });
+});
+
+void test("startPairing: rejected while a session child is already running", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), (err: Error) => {
+    assert.match(err.message, /cannot pair while a session child is running/);
+    return true;
+  });
 });
 
 void test("resolveWorkerForkTarget: synthetic .ts URL falls back to the bare tsx specifier", () => {

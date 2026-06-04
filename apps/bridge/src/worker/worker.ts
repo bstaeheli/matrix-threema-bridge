@@ -231,6 +231,29 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  const mode = process.env.BRIDGE_WORKER_MODE === "pair" ? "pair" : "load";
+
+  if (mode === "pair") {
+    // Pairing worker: transient. Wait for the startPairing command, stream
+    // pairing state to the parent, then write key storage and exit — so the
+    // pairing connection is closed before a session child loads (COR-08).
+    // Pair and load never share a process (one backend per process, ARC-08).
+    process.on("message", (raw) => {
+      const msg = raw as ParentToChildMessage;
+      if (msg.kind !== "command") {
+        return;
+      }
+      if (msg.type === "startPairing") {
+        void runPairing(msg.id, client, keyStoragePassword, send, logger);
+      } else if (msg.type === "disconnect") {
+        // Cancel / shutdown: nothing to tear down beyond exiting.
+        sendResponseAndExit({ kind: "response", id: msg.id, ok: true, result: undefined }, 0);
+      }
+    });
+    logger.info({ loginId }, "Pairing worker ready");
+    return;
+  }
+
   const dispatcher = createWorkerDispatcher({ client, send, keyStoragePassword, logger });
 
   process.on("message", (msg) => {
@@ -246,6 +269,45 @@ async function bootstrap(): Promise<void> {
     const message = err instanceof Error ? err.message : String(err);
     logger.fatal({ err }, "Worker failed to load existing identity");
     fatalExit(message);
+  }
+}
+
+/**
+ * Run a single pairing in a pair-mode worker: stream pairing state to the
+ * parent, then respond and exit. The response is flushed over IPC before exit
+ * (process.send ack) so the parent reliably sees success/failure; exiting then
+ * closes the pairing connection before any session child loads (COR-08).
+ */
+async function runPairing(
+  id: string,
+  client: ThreemaBridgeClient,
+  keyStoragePassword: string,
+  send: (msg: ChildToParentMessage) => void,
+  logger: Logger
+): Promise<void> {
+  try {
+    await client.startPairing({
+      keyStoragePassword,
+      onPairingState: (state) => {
+        send({ kind: "event", type: "pairingState", state });
+      }
+    });
+    sendResponseAndExit({ kind: "response", id, ok: true, result: undefined }, 0);
+  } catch (err) {
+    logger.error({ err }, "Threema pairing failed in pairing worker");
+    sendResponseAndExit({ kind: "response", id, ok: false, error: serializeError(err) }, 1);
+  }
+}
+
+function sendResponseAndExit(response: ChildToParentMessage, code: number): void {
+  if (process.send) {
+    // Flush the response over the IPC channel, then exit so the pairing
+    // connection is torn down by the process dying.
+    process.send(response, () => process.exit(code));
+    // Safety net if the flush ack never fires.
+    setTimeout(() => process.exit(code), 3_000).unref();
+  } else {
+    process.exit(code);
   }
 }
 

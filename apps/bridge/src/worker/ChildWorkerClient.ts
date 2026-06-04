@@ -10,6 +10,7 @@ import type {
   LoadedThreemaIdentity,
   LoadExistingIdentityOptions,
   PairingResult,
+  PairingState,
   SendMediaMessageOptions,
   SendTextMessageOptions,
   SentThreemaMessage,
@@ -23,7 +24,8 @@ import type {
   DisconnectCommand,
   ParentToChildMessage,
   SendMediaCommand,
-  SendTextCommand
+  SendTextCommand,
+  StartPairingCommand
 } from "./ipc-protocol.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
@@ -107,6 +109,8 @@ function defaultSpawnChild(params: SpawnChildParams): ChildHandle {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
+// Pairing is interactive (scan a QR, confirm an emoji), so it gets a generous bound.
+const DEFAULT_PAIRING_TIMEOUT_MS = 300_000;
 
 export interface ChildWorkerClientOptions {
   readonly loginId: string;
@@ -116,6 +120,7 @@ export interface ChildWorkerClientOptions {
   readonly onConnectionError?: (error: Error) => void;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
+  readonly pairingTimeoutMs?: number;
   /** Injectable for testing — defaults to a real child_process.fork. */
   readonly spawnChild?: (params: SpawnChildParams) => ChildHandle;
 }
@@ -153,6 +158,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
+  readonly #pairingTimeoutMs: number;
   readonly #spawnChild: (params: SpawnChildParams) => ChildHandle;
 
   // Set when a child is running.
@@ -171,6 +177,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onConnectionError = options.onConnectionError;
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
     this.#spawnChild = options.spawnChild ?? defaultSpawnChild;
   }
 
@@ -394,11 +401,86 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   // ---------------------------------------------------------------------------
-  // startPairing — stub; full implementation is WI-6.
+  // startPairing — fork a transient pairing child (mode=pair), stream pairing
+  // state to the caller, and resolve only after that child has EXITED so its
+  // pairing connection is closed before a session child loads (COR-08). The
+  // password travels only via env; the command carries no secret.
   // ---------------------------------------------------------------------------
 
-  public startPairing(_options: StartPairingOptions): Promise<PairingResult> {
-    return Promise.reject(new Error("startPairing is not implemented in ChildWorkerClient yet (WI-6)"));
+  public startPairing(options: StartPairingOptions): Promise<PairingResult> {
+    if (this.#child !== undefined) {
+      return Promise.reject(
+        new Error(`ChildWorkerClient: cannot pair while a session child is running for loginId=${this.#loginId}.`)
+      );
+    }
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      THREEMA_KEY_STORAGE_PASSWORD: options.keyStoragePassword,
+      BRIDGE_LOGIN_ID: this.#loginId,
+      BRIDGE_PROFILE_DIR: this.#profileDir,
+      BRIDGE_THREEMA_ENV: this.#environment,
+      BRIDGE_WORKER_MODE: "pair"
+    };
+
+    const { modulePath } = resolveWorkerForkTarget(import.meta.url);
+    const child = this.#spawnChild({ modulePath, env: childEnv });
+
+    const states: PairingState[] = [];
+    let fatalError: Error | undefined;
+
+    const endpoint = new RpcEndpoint({
+      send: (msg) => child.send(msg as ParentToChildMessage),
+      onEvent: (event: ChildEvent) => {
+        if (event.type === "pairingState") {
+          states.push(event.state);
+          void options.onPairingState?.(event.state);
+        } else if (event.type === "fatal") {
+          fatalError = new Error(`Pairing worker fatal error: ${event.error.message}`);
+        }
+      }
+    });
+    child.on("message", (msg) => endpoint.handleMessage(msg));
+
+    // Resolves once the pairing child has fully exited (connection closed).
+    const exited = new Promise<void>((resolveExit) => {
+      child.on("exit", () => {
+        endpoint.dispose();
+        resolveExit();
+      });
+      child.on("error", (err) => {
+        fatalError = err;
+        endpoint.dispose();
+        resolveExit();
+      });
+    });
+
+    return (async (): Promise<PairingResult> => {
+      const timeout = setTimeout(() => {
+        fatalError = new Error(
+          `ChildWorkerClient: pairing for loginId=${this.#loginId} timed out after ${this.#pairingTimeoutMs}ms`
+        );
+        child.kill("SIGTERM");
+      }, this.#pairingTimeoutMs);
+
+      try {
+        try {
+          // The command carries no password (the child uses its env value).
+          await endpoint.request<StartPairingCommand>({ type: "startPairing", keyStoragePassword: "" });
+        } catch (err) {
+          // Pairing failed or the child died mid-pairing — make sure it is gone.
+          await exited;
+          throw fatalError ?? (err instanceof Error ? err : new Error(String(err)));
+        }
+
+        // Pairing succeeded; wait for the child to exit so its connection is
+        // closed before the caller forks a session child (COR-08).
+        await exited;
+        return { profileDir: this.#profileDir, states };
+      } finally {
+        clearTimeout(timeout);
+      }
+    })();
   }
 
   // ---------------------------------------------------------------------------
