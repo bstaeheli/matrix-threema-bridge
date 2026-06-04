@@ -25,12 +25,12 @@
 | Area | Critical | High | Medium | Low | Info | Σ |
 |---|---|---|---|---|---|---|
 | Security (SEC) | 0 | 2 | 3 | 3 | 1 | 9 |
-| Correctness & Stability (COR) | 0 | 1 | 4 | 2 | 0 | 7 |
+| Correctness & Stability (COR) | 0 | 3 | 4 | 2 | 0 | 9 |
 | Maintainability & Quality (QUA) | 0 | 0 | 2 | 3 | 0 | 5 |
 | Architecture & Design (ARC) | 0 | 1 | 3 | 3 | 0 | 7 |
-| **Σ** | **0** | **4** | **12** | **11** | **1** | **28** |
+| **Σ** | **0** | **6** | **12** | **11** | **1** | **30** |
 
-> No critical findings. The 4 high-severity items are 3 configuration/fail-open weaknesses (SEC) and one lifecycle design defect (COR-01/ARC-01, the same root cause). The core isolation model at the content layer is solid.
+> No critical findings. The 6 high-severity items: 3 configuration/fail-open weaknesses (SEC), one lifecycle design defect (COR-01/ARC-01, same root cause, ✅ fixed for the restart path), and two defects found by the 2026-06-04 live-pairing probe (**COR-08** duplicate connection right after pairing, **COR-09** libthreema WASM single-init breaks in-process reload). The core isolation model at the content layer is solid.
 
 ---
 
@@ -180,6 +180,21 @@
 - **Impact:** Because the device connection is not cleanly unregistered, the Threema server still holds it for a while → the next start collides with "Duplicate connection" until the server-side timeout (the direct cause of the chain in COR-01).
 - **Recommendation:** Real `disconnect()` in shutdown (see COR-01); close the HTTP listener; track in-flight routing/backfill and settle them with a bounded timeout before `exit`.
 - **✅ Resolution:** Shutdown now (in order) closes the Matrix HTTP listener (`bridge.close()`), then disconnects all Threema sessions via the real `stopAllSessions()` → `disconnect()` (so the device connection is unregistered server-side, removing the duplicate-connection-on-restart cause), then closes the database. *Remaining (minor):* in-flight backfill IIFEs are still not explicitly awaited/cancelled with a bounded timeout — left as a small follow-up.
+- **Live-probe note (2026-06-04):** The shutdown teardown was verified end-to-end against a real paired identity — SIGTERM disconnects cleanly (`close-matrix-listener → stop-threema-sessions → close-database → exit 0`) and a fresh process then reconnects with **no "Duplicate connection"**. However, the same probe surfaced two new defects that block the *in-process* paths (**COR-08**, **COR-09** below): COR-01's `stop()`→`disconnect()` fix is correct and necessary, but in-process reconnect/re-pair does not yield a working session — only a fresh-process single load does.
+
+### [COR-08] Pairing leaves its connection open; the post-pairing session start collides ("Duplicate connection")            Severity: High
+
+- **File:** `apps/bridge/src/session/BridgeSessionManager.ts` `completePairing` → `session.start()` → `loadExistingIdentity`; pairing path `ThreemaDesktopAdapter.startPairing` / runtime `startPairing`
+- **Finding (live, 2026-06-04):** After a successful `!threema pair`, the device-join flow leaves a live CSP connection open. `completePairing` then calls `session.start()` → a **fresh** `loadExistingIdentity` that creates a **second** backend/connection for the same identity → the Threema server rejects it with **code 4112 "Duplicate connection"** (reproduced: probe log line 207). The session ends up in the error/reconnect path and is unusable ("Cannot send: Threema identity not loaded") until the process is restarted.
+- **Impact:** The primary onboarding flow is broken in-process: immediately after pairing, the user cannot send/receive until a full process restart. High.
+- **Recommendation:** Tear down the pairing/join connection before `completePairing` loads the identity (or reuse the pairing backend instead of opening a second one). Pairing needs the same real `disconnect()` hook that `stop()` got in COR-01, applied at the pairing→start handoff.
+
+### [COR-09] libthreema WASM can only be initialized once per process → in-process re-load panics            Severity: High
+
+- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (`#importRuntime` bundles a *fresh* runtime per call; the runtime's `initializeWasmPackages` re-inits libthreema); vendor `packages/libthreema-wasm/.../logging.rs:227`
+- **Finding (live, 2026-06-04):** Every `loadExistingIdentity`/`startPairing` re-imports a freshly esbuild-bundled runtime that re-initializes the libthreema WASM module. libthreema's global logging/panic-hook can only be set **once per process**, so the 2nd+ init in a process **PANICs** ("Cannot initialize logging multiple times" / "cannot modify the panic hook from a panicking thread" — probe lines 165, 221) and the integration is blocked (`ThreemaBackendIntegrationBlockedError`, line 225). This is why `reconnectSession` (stop→start→re-load after a connection error) and `completePairing`'s post-pair load do not produce a working session.
+- **Impact:** In-process recovery is non-functional: the auto-reconnect-after-connection-error path (and any second load) panics and blocks. The bridge can only obtain a healthy session via a **fresh process with exactly one load**. High — it undermines COR-01's in-process `reconnectSession` remedy.
+- **Recommendation:** Initialize the libthreema WASM **once per process** and reuse it across loads (don't re-bundle/re-import a fresh runtime per `loadExistingIdentity`), **or** make reconnect a process-level restart (supervised restart) rather than an in-process reload until the vendor WASM supports re-init/teardown. `vendor/` is out of scope to change, so the bridge side must either cache the initialized runtime or delegate reconnect to a process restart.
 
 ### Positives / strengths (Correctness & Stability)
 
@@ -312,6 +327,11 @@
 ## Prioritized fix backlog
 
 Recommended ordering (review-only — implementation is a separate step). Grouped by effort/impact, not strictly by severity.
+
+### Tier 0 — Blocks real use (found by the 2026-06-04 live-pairing probe) — ⬜ open
+
+0a. **COR-08** — tear down the pairing/join connection before `completePairing` loads the identity (or reuse the pairing backend) so pairing doesn't immediately hit "Duplicate connection". *Without this, a freshly paired session is unusable until a process restart.*
+0b. **COR-09** — libthreema WASM can only init once per process; either initialize/cache the runtime once and reuse it across loads, or make reconnect a supervised **process restart** instead of an in-process reload. *Without this, auto-reconnect-after-connection-error panics and blocks; only a fresh process yields a healthy session.*
 
 ### Tier 1 — Before production / multi-tenant operation (quick wins, high impact) — ✅ done (`fix/tier1-hardening`)
 
