@@ -171,13 +171,16 @@ Touched: `management/ManagementCommandHandler.ts`, `main.ts` (wiring),
   Phase 1 lands full membership sync.
 - `stop-pairing` provides management UX; real cancellation depends on the underlying Threema pairing
   operation exposing a cancellable handle.
-- **`UserBridgeSession.stop()` is a no-op** (`session/BridgeSessionManager.ts:248`): it only flips the
-  status flag and does not tear down the headless backend / Threema connection. The connection-error
-  reconnect path (`main.ts` `onConnectionError` → `reconnectSession`) therefore creates a *new* backend
-  without disposing the old one, stacking mediator connections with the same device ID →
-  `code=4112 Duplicate connection` flap. Needs a real `dispose()`/disconnect plumbed from the headless
-  runtime through `LoadedThreemaIdentity`/`ThreemaDesktopAdapter` into `stop()`, plus overlap-safe
-  reconnect. (Qualifies the "reconnect / graceful shutdown" item under Completed.)
+- **Inbound images/files arrive with noticeable latency**: the headless blob download waits for the
+  message's blob state to become downloadable before doing the direct blob-mirror fetch
+  (`HeadlessBackendRuntimeLoader.ts`, `blob state after wait: <state> - attempting direct download`).
+  Pre-existing and independent of the process-per-login split. Worth profiling the wait/poll and
+  whether the direct download can start sooner (text and outbound media are not affected).
+- ~~`UserBridgeSession.stop()` is a no-op → `4112 Duplicate connection` flap~~ — **resolved.** First by
+  the real `disconnect()` teardown (COR-01, commit `2d34ea0`), then structurally by the process-per-login
+  architecture (ARC-08): `stop()` SIGTERMs the login's worker child and every reconnect is a brand-new
+  process (`ReconnectSupervisor`, WI-5), so two backends never share an OS process and the device-ID
+  collision cannot recur.
 - **`status` observability gaps** (`management/ManagementCommandHandler.#sendStatus`): the bridge
   version is only printed when a login exists (not in the "no login yet" reply); and `Session status:
   running` reflects only that `loadExistingIdentity()` resolved (backend created) — it is never updated
