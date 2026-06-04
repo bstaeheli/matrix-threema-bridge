@@ -33,9 +33,17 @@ class FakeChild extends EventEmitter implements ChildHandle {
     return super.on(event, listener);
   }
 
+  public readonly killSignals: string[] = [];
+  /** When true, a SIGTERM makes the child exit on the next tick (like a real child). */
+  public exitOnSigterm = false;
+
   public kill(signal?: string): void {
     this.killed = true;
     this.killSignal = signal;
+    this.killSignals.push(signal ?? "SIGTERM");
+    if (signal === "SIGTERM" && this.exitOnSigterm) {
+      setImmediate(() => this.emit("exit", 0, "SIGTERM"));
+    }
   }
 
   // Helpers for test driving.
@@ -118,6 +126,8 @@ function makeClient(
     profileDir: "/fake/profile",
     environment: "sandbox",
     startupTimeoutMs: 2_000, // fast timeout for tests
+    disconnectTimeoutMs: 50,
+    killGraceMs: 50,
     spawnChild: (params) => {
       spawnedParams.push(params);
       return fakeChild;
@@ -294,15 +304,14 @@ void test("disconnect() suppresses onConnectionError for the child exit it cause
   fakeChild.emitReady();
   await loadPromise;
 
+  // The child exits in response to the SIGTERM from disconnect(). That exit is
+  // expected and must NOT be surfaced as a connection error (which would
+  // trigger a spurious reconnect of a deliberately-stopped session).
+  fakeChild.exitOnSigterm = true;
   const disconnectPromise = client.disconnect();
   const id = lastSentId(fakeChild);
   fakeChild.replyOk(id, undefined);
   await disconnectPromise;
-
-  // The real child emits "exit" after the SIGTERM from disconnect(). That exit
-  // is expected and must NOT be surfaced as a connection error (which would
-  // trigger a spurious reconnect of a deliberately-stopped session).
-  fakeChild.emit("exit", 143, "SIGTERM");
 
   assert.equal(errors.length, 0, "deliberate disconnect must not fire onConnectionError");
 });
@@ -341,21 +350,55 @@ void test("disconnect: sends disconnect command, kills the child, and is safe to
   fakeChild.emitReady();
   await loadPromise;
 
+  // The child exits promptly in response to SIGTERM.
+  fakeChild.exitOnSigterm = true;
+
   // client.disconnect() calls endpoint.request({ type: "disconnect" }), which
   // synchronously calls child.send(msg). We start disconnect, immediately grab
-  // the id from sentMessages, reply ok, then await.
+  // the id from sentMessages, and reply ok.
   const disconnectPromise = client.disconnect();
-
-  // The disconnect command was sent synchronously — capture its id and reply.
   const id = lastSentId(fakeChild);
   fakeChild.replyOk(id, undefined);
 
   await disconnectPromise;
 
-  assert.ok(fakeChild.killed, "child should have been killed");
+  assert.deepEqual(fakeChild.killSignals, ["SIGTERM"], "a prompt exit should not escalate to SIGKILL");
 
   // Second call should be a no-op (no throw).
   await client.disconnect();
+});
+
+void test("disconnect: escalates to SIGKILL when the child does not exit after SIGTERM", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const disconnectPromise = client.disconnect();
+  const id = lastSentId(fakeChild);
+  fakeChild.replyOk(id, undefined);
+  // The child never emits "exit" — disconnect must still resolve (bounded) and
+  // escalate from SIGTERM to SIGKILL.
+  await disconnectPromise;
+
+  assert.ok(fakeChild.killSignals.includes("SIGTERM"), "should send SIGTERM first");
+  assert.ok(fakeChild.killSignals.includes("SIGKILL"), "should escalate to SIGKILL when the child hangs");
+});
+
+void test("disconnect: bounded when the child never answers the disconnect command", async () => {
+  const { client, fakeChild } = makeClient();
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  // Never reply to the disconnect command and never exit: disconnect() must
+  // still resolve (the RPC times out, then the child is killed) rather than
+  // hang shutdown.
+  await client.disconnect();
+
+  assert.ok(fakeChild.killSignals.includes("SIGTERM"), "a hung child is still terminated");
 });
 
 void test("disconnect: safe to call when no session was ever loaded (no-op)", async () => {

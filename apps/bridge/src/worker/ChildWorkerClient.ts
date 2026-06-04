@@ -111,6 +111,10 @@ function defaultSpawnChild(params: SpawnChildParams): ChildHandle {
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 // Pairing is interactive (scan a QR, confirm an emoji), so it gets a generous bound.
 const DEFAULT_PAIRING_TIMEOUT_MS = 300_000;
+// How long to wait for the graceful `disconnect` round-trip before killing.
+const DEFAULT_DISCONNECT_TIMEOUT_MS = 3_000;
+// How long to wait after SIGTERM before escalating to SIGKILL.
+const DEFAULT_KILL_GRACE_MS = 3_000;
 
 export interface ChildWorkerClientOptions {
   readonly loginId: string;
@@ -121,6 +125,10 @@ export interface ChildWorkerClientOptions {
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
   readonly pairingTimeoutMs?: number;
+  /** Bound on the graceful disconnect round-trip before the child is killed. */
+  readonly disconnectTimeoutMs?: number;
+  /** Grace period after SIGTERM before escalating to SIGKILL. */
+  readonly killGraceMs?: number;
   /** Injectable for testing — defaults to a real child_process.fork. */
   readonly spawnChild?: (params: SpawnChildParams) => ChildHandle;
 }
@@ -146,6 +154,23 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+/** Reject with `message` if `promise` does not settle within `ms`. */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    );
+  });
+}
+
 // ---------------------------------------------------------------------------
 // ChildWorkerClient
 // ---------------------------------------------------------------------------
@@ -159,6 +184,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
   readonly #pairingTimeoutMs: number;
+  readonly #disconnectTimeoutMs: number;
+  readonly #killGraceMs: number;
   readonly #spawnChild: (params: SpawnChildParams) => ChildHandle;
 
   // Set when a child is running.
@@ -178,6 +205,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
+    this.#disconnectTimeoutMs = options.disconnectTimeoutMs ?? DEFAULT_DISCONNECT_TIMEOUT_MS;
+    this.#killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.#spawnChild = options.spawnChild ?? defaultSpawnChild;
   }
 
@@ -390,14 +419,55 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#stopping = true;
     this.#clearChildState();
 
+    // Best-effort graceful disconnect, bounded so a hung child can't stall
+    // shutdown (the disconnect RPC would otherwise wait forever).
     try {
-      await endpoint.request<DisconnectCommand>({ type: "disconnect" });
+      await withTimeout(
+        endpoint.request<DisconnectCommand>({ type: "disconnect" }),
+        this.#disconnectTimeoutMs,
+        `disconnect command did not complete within ${this.#disconnectTimeoutMs}ms`
+      );
     } catch (err) {
-      this.#logger?.warn({ err }, "ChildWorkerClient: disconnect command failed (continuing with kill)");
+      this.#logger?.warn({ err, loginId: this.#loginId }, "ChildWorkerClient: disconnect command failed/timed out");
     }
 
     endpoint.dispose();
-    child.kill("SIGTERM");
+    await this.#terminateChild(child);
+  }
+
+  // ---------------------------------------------------------------------------
+  // terminateChild — SIGTERM, escalating to SIGKILL if the child does not exit
+  // within the grace period. Always resolves within a bound so it cannot hang.
+  // ---------------------------------------------------------------------------
+
+  #terminateChild(child: ChildHandle): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const killTimer = setTimeout(() => {
+        this.#logger?.warn(
+          { loginId: this.#loginId },
+          "ChildWorkerClient: child did not exit after SIGTERM; escalating to SIGKILL"
+        );
+        child.kill("SIGKILL");
+      }, this.#killGraceMs);
+      // Absolute bound: resolve even if no `exit` ever arrives. (Not unref'd —
+      // this timer is what guarantees disconnect() resolves; both timers are
+      // cleared in finish() so they never leak.)
+      const hardTimer = setTimeout(() => finish(), this.#killGraceMs * 2);
+
+      function finish(): void {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(killTimer);
+        clearTimeout(hardTimer);
+        resolve();
+      }
+
+      child.on("exit", () => finish());
+      child.kill("SIGTERM");
+    });
   }
 
   // ---------------------------------------------------------------------------
