@@ -69,35 +69,40 @@ Threema blob mirror and decrypted (NaCl) inside this host. All direct Desktop in
 
 ## High-Level Component Diagram
 
+The bridge runs as a **parent supervisor process plus one child worker process per active login**
+(see [Process Model](#process-model-one-backend-process-per-login-arc-08) below). The parent owns the
+Matrix side; each child owns exactly one Threema backend.
+
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │ Matrix Homeserver                                           │
 └───────────────────────┬─────────────────────────────────────┘
                         │ Matrix Application Service API
 ┌───────────────────────▼─────────────────────────────────────┐
-│ Matrix Threema Bridge                                       │
+│ Parent supervisor process (exactly one)                     │
 │                                                             │
 │  ┌───────────────────────┐    ┌───────────────────────────┐ │
 │  │ Matrix AppService     │    │ Admin Command Layer       │ │
 │  │ matrix-appservice-    │    │ Pairing/status commands   │ │
 │  │ bridge                │    └───────────────────────────┘ │
 │  └───────────┬───────────┘                                  │
-│              │                                              │
 │  ┌───────────▼───────────┐    ┌───────────────────────────┐ │
-│  │ Session Manager       │    │ Mapping Store             │ │
-│  │ one session per       │    │ users/rooms/events/state  │ │
-│  │ Matrix account        │    └───────────────────────────┘ │
-│  └───────────┬───────────┘                                  │
-│              │                                              │
-│  ┌───────────▼───────────┐                                  │
-│  │ ThreemaBridgeClient   │                                  │
-│  │ thin adapter layer    │                                  │
+│  │ Session Manager +     │    │ Mapping Store             │ │
+│  │ ReconnectSupervisor   │    │ users/rooms/events/state  │ │
+│  └───────────┬───────────┘    └───────────────────────────┘ │
+│  ┌───────────▼───────────┐  (one ChildWorkerClient per login)│
+│  │ ChildWorkerClient     │  implements ThreemaBridgeClient   │
 │  └───────────┬───────────┘                                  │
 └──────────────┼──────────────────────────────────────────────┘
-               │ Existing Threema Desktop backend APIs
-┌──────────────▼──────────────────────────────────────────────┐
-│ Threema Desktop Backend / libthreema / Storage              │
-└─────────────────────────────────────────────────────────────┘
+               │ child_process.fork IPC (serialization: advanced)
+   ┌───────────┴────────────┬───────────────────────┐
+   ▼                        ▼                        ▼
+┌───────────────────┐  ┌───────────────────┐   (one worker process per
+│ Worker: @alice    │  │ Worker: @bob      │    active login)
+│ ThreemaDesktop-   │  │ ThreemaDesktop-   │
+│ Adapter + headless│  │ Adapter + headless│   Each holds exactly one
+│ backend + WASM    │  │ backend + WASM    │   libthreema init.
+└───────────────────┘  └───────────────────┘
 ```
 
 ## Multi-User Architecture
@@ -126,12 +131,86 @@ Matrix AppService Process
     └── Event mappings
 ```
 
-The bridge process is shared. Threema identity, credentials, storage, mappings, and runtime state are
-per Matrix user.
+The Matrix-side parent process is shared. Each login's **Threema backend runs in its own child
+process** (the runtime is one-backend-per-OS-process — see Process Model). Threema identity,
+credentials, storage, mappings, and backend runtime state are per Matrix user/login.
 
 The per-user filesystem paths shown above are only for Threema Desktop's opaque profile/key-storage
-state. Bridge metadata such as users, logins, portals, rooms, and events must live behind a database
-abstraction and must not depend on scanning user folders.
+state (`profiles_dir/<loginId>`, where `loginId = sha256(matrixUserId)`). Bridge metadata such as
+users, logins, portals, rooms, and events lives behind a database abstraction and does not depend on
+scanning user folders.
+
+## Process Model: One Backend Process Per Login (ARC-08)
+
+**Vendor constraint.** The headless Threema runtime can host **exactly one backend per OS process**:
+libthreema's global logging/panic hook initializes once per process, and `createEndpointService`
+asserts it is created once. A single process therefore cannot serve more than one Threema identity,
+and cannot reconnect or re-pair in-process (an in-process second load panics or collides with
+`4112 "Duplicate connection"`). This was proven by a live double-load probe (2026-06-04).
+
+**Outcome.** A **parent supervisor** forks **one child worker process per active login**. The parent
+owns the Matrix Application Service listener, the database, the routers, ghost/room management, and the
+admin commands — it owns **no** Threema backend. Each child runs exactly one `ThreemaDesktopAdapter` +
+headless backend.
+
+### The seam
+
+`ThreemaBridgeClient` (`apps/bridge/src/threema/ThreemaBridgeClient.ts`) is the boundary between the
+Matrix side and the Threema side. In the parent, `clientFactory(login)` builds a
+**`ChildWorkerClient implements ThreemaBridgeClient`** (`apps/bridge/src/worker/ChildWorkerClient.ts`)
+that forks a child and proxies every method over IPC. The **child** (`apps/bridge/src/worker/worker.ts`)
+runs the real adapter and turns its callbacks into child→parent events. No router or storage code
+changes across the seam — they keep talking to a `ThreemaBridgeClient`.
+
+### IPC
+
+- **Transport:** `child_process.fork(workerEntry, { serialization: "advanced", env: { … } })`.
+  `serialization: "advanced"` (structured clone) carries `Buffer`/`TypedArray` for media bytes.
+  `THREEMA_KEY_STORAGE_PASSWORD` is passed via **env only** — never over an IPC message, never logged.
+- **Protocol** (`apps/bridge/src/worker/ipc-protocol.ts`): a discriminated union keyed by
+  `kind: "command" | "response" | "event"`, plus a transport-agnostic `RpcEndpoint` that correlates
+  each `command` to its `response` by id.
+  - Commands (parent→child): `load`, `hasIdentity`, `sendText`, `sendMedia`, `backfill`,
+    `disconnect`, `startPairing`.
+  - Events (child→parent): `ready`, `incomingMessage`, `connectionError`, `pairingState`, `fatal`.
+- The non-serializable `onPairingState` callback is reconstructed in the parent from `pairingState`
+  events.
+
+### Dev vs prod fork target
+
+`resolveWorkerForkTarget` resolves the child entry: in dev it forks `worker.ts` with
+`execArgv: ["--import", <absolute tsx loader URL>]` (a bare `--import tsx` fails because it resolves
+against the child cwd, which has no top-level `node_modules/tsx` link in this pnpm workspace); in prod
+it forks the compiled `dist/worker/worker.js`.
+
+### Lifecycle (exactly one backend load per child)
+
+- **Boot** (`startStoredSessions`): for each `paired` login the parent forks a session child; the child
+  loads the identity once, connects, and emits `ready`.
+- **Outbound** (Matrix→Threema): `getClient(owner, login)` → that login's `ChildWorkerClient` →
+  `sendText`/… → IPC → the child adapter.
+- **Inbound** (Threema→Matrix): child `incomingMessage` event → the parent's per-login
+  `onIncomingMessage` closure → `ThreemaIncomingTextRouter` (unchanged).
+- **Reconnect** (resolves COR-09): on a child `connectionError` or unexpected exit, the
+  `ReconnectSupervisor` (`apps/bridge/src/session/ReconnectSupervisor.ts`) re-forks that login's child
+  with exponential backoff and a retry cap — a fresh single load, never an in-process reload, isolated
+  to that login. A deliberate `disconnect()` is suppressed from this path so it does not self-trigger.
+- **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
+  **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
+  key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
+  is closed before `completePairing` forks a fresh **session child**. Pair and load never share a
+  process → no endpoint-once trip and no `4112`.
+- **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
+  graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
+  (preserving the COR-07 ordering at the parent level).
+
+### Prebuilt runtime artifact (optimization)
+
+Each child would otherwise re-bundle the vendor runtime with esbuild on boot (~5–8s). Instead the
+parent builds the runtime once at startup (`prebuildHeadlessRuntimeArtifact`, esbuild only — no WASM
+init) to a stable path and publishes it via `BRIDGE_RUNTIME_ARTIFACT`; each child `import()`s the
+prebuilt `.mjs` (still a fresh process-local WASM init per child). Best-effort: if the prebuild fails
+or the artifact is missing, a child falls back to building its own. The artifact is removed on shutdown.
 
 ## Mautrix-Inspired Data Model
 
@@ -204,10 +283,12 @@ export interface UserBridgeSession {
 ## Threema Adapter
 
 The Threema adapter is the only bridge-owned layer that may directly interact with Threema Desktop
-backend internals.
+backend internals. It runs **inside each login's child worker process** (not the parent); the parent
+reaches it only over the IPC seam via `ChildWorkerClient` (see
+[Process Model](#process-model-one-backend-process-per-login-arc-08)).
 
 ```text
-apps/bridge/src/threema/ThreemaDesktopAdapter.ts
+apps/bridge/src/threema/ThreemaDesktopAdapter.ts   (runs in the child worker)
 ```
 
 Rules:
@@ -444,18 +525,23 @@ Command model (implemented):
 
 In a management room the `!threema` prefix is optional; the bare command word is accepted.
 
-Pairing flow:
+Pairing flow (process-per-login; resolves COR-08):
 
 ```text
 1. Matrix user sends !threema pair in their management room.
-2. Bridge creates or loads that user's bridge session.
-3. Bridge starts Threema Desktop's existing secondary-device join flow.
-4. Bridge sends the pairing QR code, pairing URL, or equivalent pairing data to the management room.
-5. User scans it with their Threema mobile app.
-6. Bridge stores the resulting profile/key storage in that user's profile directory.
-7. Bridge starts the user's Threema session.
+2. ChildWorkerClient.startPairing forks a transient PAIRING child (BRIDGE_WORKER_MODE=pair).
+3. The pairing child runs Threema Desktop's secondary-device join flow.
+4. The child streams pairingState events (QR/emoji); the parent renders them to the management room.
+5. User scans the QR and confirms the emoji with their Threema mobile app.
+6. The pairing child writes the profile/key storage, replies success, and EXITS (connection closed).
+7. startPairing resolves only after that exit; completePairing then forks a fresh SESSION child that
+   loads the new identity once and connects — no second connection in one process, so no 4112.
 8. Bridge confirms success in Matrix.
 ```
+
+Because the pairing child and the session child are separate processes, the device-join connection is
+torn down (the pairing process exits) before the session connects. See
+[Process Model](#process-model-one-backend-process-per-login-arc-08).
 
 ## Message Flow: Threema to Matrix
 
