@@ -27,8 +27,8 @@
 | Security (SEC) | 0 | 2 | 3 | 3 | 1 | 9 |
 | Correctness & Stability (COR) | 0 | 3 | 4 | 2 | 0 | 9 |
 | Maintainability & Quality (QUA) | 0 | 0 | 2 | 3 | 0 | 5 |
-| Architecture & Design (ARC) | 0 | 1 | 3 | 3 | 0 | 7 |
-| **Σ** | **0** | **6** | **12** | **11** | **1** | **30** |
+| Architecture & Design (ARC) | 0 | 2 | 3 | 3 | 0 | 8 |
+| **Σ** | **0** | **7** | **12** | **11** | **1** | **31** |
 
 > No critical findings. The 6 high-severity items: 3 configuration/fail-open weaknesses (SEC), one lifecycle design defect (COR-01/ARC-01, same root cause, ✅ fixed for the restart path), and two defects found by the 2026-06-04 live-pairing probe (**COR-08** duplicate connection right after pairing, **COR-09** libthreema WASM single-init breaks in-process reload). The core isolation model at the content layer is solid.
 
@@ -188,6 +188,7 @@
 - **Finding (live, 2026-06-04):** After a successful `!threema pair`, the device-join flow leaves a live CSP connection open. `completePairing` then calls `session.start()` → a **fresh** `loadExistingIdentity` that creates a **second** backend/connection for the same identity → the Threema server rejects it with **code 4112 "Duplicate connection"** (reproduced: probe log line 207). The session ends up in the error/reconnect path and is unusable ("Cannot send: Threema identity not loaded") until the process is restarted.
 - **Impact:** The primary onboarding flow is broken in-process: immediately after pairing, the user cannot send/receive until a full process restart. High.
 - **Recommendation:** Tear down the pairing/join connection before `completePairing` loads the identity (or reuse the pairing backend instead of opening a second one). Pairing needs the same real `disconnect()` hook that `stop()` got in COR-01, applied at the pairing→start handoff.
+- **→ Resolved by ARC-08:** under process-per-login the pairing child and the session child are separate processes, so there is no second connection in one process — pairing child writes key storage and exits, then a fresh session child loads once.
 
 ### [COR-09] libthreema WASM can only be initialized once per process → in-process re-load panics            Severity: High
 
@@ -195,6 +196,7 @@
 - **Finding (live, 2026-06-04):** Every `loadExistingIdentity`/`startPairing` re-imports a freshly esbuild-bundled runtime that re-initializes the libthreema WASM module. libthreema's global logging/panic-hook can only be set **once per process**, so the 2nd+ init in a process **PANICs** ("Cannot initialize logging multiple times" / "cannot modify the panic hook from a panicking thread" — probe lines 165, 221) and the integration is blocked (`ThreemaBackendIntegrationBlockedError`, line 225). This is why `reconnectSession` (stop→start→re-load after a connection error) and `completePairing`'s post-pair load do not produce a working session.
 - **Impact:** In-process recovery is non-functional: the auto-reconnect-after-connection-error path (and any second load) panics and blocks. The bridge can only obtain a healthy session via a **fresh process with exactly one load**. High — it undermines COR-01's in-process `reconnectSession` remedy.
 - **Recommendation:** Initialize the libthreema WASM **once per process** and reuse it across loads (don't re-bundle/re-import a fresh runtime per `loadExistingIdentity`), **or** make reconnect a process-level restart (supervised restart) rather than an in-process reload until the vendor WASM supports re-init/teardown. `vendor/` is out of scope to change, so the bridge side must either cache the initialized runtime or delegate reconnect to a process restart.
+- **→ Resolved by ARC-08:** under process-per-login, reconnect = the parent restarts that login's child process (a fresh single load), isolated from other users — no in-process reload, so the once-per-process WASM/endpoint limits are never hit.
 
 ### Positives / strengths (Correctness & Stability)
 
@@ -313,6 +315,13 @@
 - **Finding:** Group portals contain only owner + bot + ghosts of already-seen senders; joins/leaves, name and avatar sync are missing.
 - **Impact:** Group rooms look incomplete in Matrix until each member has spoken once. Cosmetic/functional gap.
 - **Recommendation:** Reconcile membership from the group model on portal creation (invite the ghosts of all members). Noted in `PROJECTPLAN.md:161` as a known limitation and planned on the roadmap.
+
+### [ARC-08] Vendor headless runtime is one-backend-per-process → single-process multi-session is unviable            Severity: High — ⬜ open (architecture decided)
+
+- **File:** `apps/bridge/src/session/BridgeSessionManager.ts` (holds N in-process `UserBridgeSession`s); `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (`#importRuntime`, the inline runtime's `initializeWasmPackages` + `createEndpointService`)
+- **Finding (live probe, 2026-06-04):** The vendored Threema headless runtime can host **exactly one backend per OS process**. Two hard, process-global vendor singletons enforce this: (1) libthreema WASM global logging/panic-hook may be initialized only once per process (PANIC "Cannot initialize logging multiple times"); (2) `createEndpointService` asserts **"Expect endpoint service to be created once"** — proven by an in-process double-load test (load #1 succeeds; load #2 throws). Caching the runtime module removes the WASM panic but then trips the endpoint-once assertion. The current design runs a single process whose `BridgeSessionManager` is meant to hold many sessions.
+- **Impact:** The single process cannot serve more than one Threema identity, and cannot reconnect or pair in-process — this is the shared root cause of **COR-08** (duplicate connection right after pairing) and **COR-09** (panic on the 2nd load). It directly blocks the stated multi-user goal. High.
+- **Recommendation / decision:** Adopt a **process-per-login** architecture: a parent supervisor (Matrix Application Service gateway + DB + routing) forks **one child worker process per active login**, each running exactly one Threema backend, communicating over IPC via the existing `ThreemaBridgeClient` seam. Per-child restart gives isolated reconnect and clean pairing; multiple children give multi-user. Planned in `~/.claude/plans/ich-m-chte-ein-komplettes-wise-taco.md` (WI-0…WI-10). The single-process COR-08/COR-09 patches (branch `fix/pairing-wasm-reconnect`) were **discarded** as band-aids superseded by this architecture.
 
 ### Positives / strengths (Architecture & Design)
 
