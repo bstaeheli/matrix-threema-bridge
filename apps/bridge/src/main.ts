@@ -28,6 +28,7 @@ import { createGhostMatrixUserId } from "./storage/remote-users.js";
 import type { SqlExecutor } from "./storage/sql.js";
 import type { ThreemaBridgeClient } from "./threema/ThreemaBridgeClient.js";
 import { ChildWorkerClient } from "./worker/ChildWorkerClient.js";
+import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
@@ -170,8 +171,10 @@ async function main(): Promise<void> {
     // but the clientFactory closure only uses it at runtime (after bridge start).
     let incomingText: ThreemaIncomingTextRouter;
 
-    // sessionManager is assigned right after — forward reference for reconnect callback.
-    let sessionManager: BridgeSessionManager;
+    // reconnectSupervisor re-forks a login's session child with exponential
+    // backoff on connection loss. Forward-referenced by the clientFactory
+    // closure (used only at runtime); assigned right after sessionManager.
+    let reconnectSupervisor: ReconnectSupervisor;
 
     const clientFactory = (login: {
       profileDir: string;
@@ -300,27 +303,25 @@ async function main(): Promise<void> {
           }
         },
         onConnectionError: (error) => {
-          logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — reconnecting in 5s");
-          setTimeout(() => {
-            void sessionManager
-              .reconnectSession(login.ownerMatrixUserId, login.loginId)
-              .then(() => {
-                logger.info({ loginId: login.loginId }, "Reconnected Threema session after connection error");
-              })
-              .catch((err: unknown) => {
-                logger.error(
-                  { err, loginId: login.loginId },
-                  "Failed to reconnect Threema session after connection error"
-                );
-              });
-          }, 5000);
+          logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — scheduling reconnect");
+          reconnectSupervisor.notifyConnectionLost({
+            ownerMatrixUserId: login.ownerMatrixUserId,
+            loginId: login.loginId
+          });
         }
       });
 
-    sessionManager = new BridgeSessionManager({
+    const sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
       keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword)
+    });
+
+    reconnectSupervisor = new ReconnectSupervisor({
+      reconnect: async ({ ownerMatrixUserId, loginId }) => {
+        await sessionManager.reconnectSession(ownerMatrixUserId, loginId);
+      },
+      logger
     });
 
     // --- Matrix Bot identity ---
@@ -640,6 +641,8 @@ async function main(): Promise<void> {
     shutdown.addTask({
       name: "stop-threema-sessions",
       run: async () => {
+        // Cancel pending reconnects first so none fires mid-teardown.
+        reconnectSupervisor.cancelAll();
         await sessionManager.stopAllSessions();
       }
     });

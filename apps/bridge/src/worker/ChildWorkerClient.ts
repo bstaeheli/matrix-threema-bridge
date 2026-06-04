@@ -158,6 +158,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // Set when a child is running.
   #child: ChildHandle | undefined = undefined;
   #endpoint: RpcEndpoint | undefined = undefined;
+  // True once we have initiated a deliberate disconnect, so the child `exit`
+  // it causes is not surfaced as a connection error (which would wrongly
+  // trigger a reconnect of an intentionally-stopped session).
+  #stopping = false;
 
   public constructor(options: ChildWorkerClientOptions) {
     this.#loginId = options.loginId;
@@ -304,17 +308,21 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
             )
           );
         } else {
-          // Exited after ready — surface as a connection error so the parent
-          // (WI-5) can decide to re-fork. Dispose the endpoint to reject any
-          // in-flight RPCs, then clear local state.
+          // Exited after ready. Dispose the endpoint to reject any in-flight
+          // RPCs, then clear local state.
           endpoint.dispose();
           this.#clearChildState();
-          this.#onConnectionError?.(
-            new Error(
-              `ChildWorkerClient: worker for loginId=${this.#loginId} exited unexpectedly ` +
-                `(code=${code ?? "null"}, signal=${signal ?? "null"})`
-            )
-          );
+          // Surface an unexpected exit as a connection error so the parent can
+          // re-fork (WI-5). Suppress it when WE initiated the disconnect — that
+          // exit is expected and must not trigger a reconnect.
+          if (!this.#stopping) {
+            this.#onConnectionError?.(
+              new Error(
+                `ChildWorkerClient: worker for loginId=${this.#loginId} exited unexpectedly ` +
+                  `(code=${code ?? "null"}, signal=${signal ?? "null"})`
+              )
+            );
+          }
         }
       });
     });
@@ -369,7 +377,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     const endpoint = this.#endpoint;
     const child = this.#child;
 
-    // Clear state first so a re-entrant call is a no-op.
+    // Mark this as a deliberate stop so the resulting child `exit` is not
+    // surfaced as a connection error, and clear state first so a re-entrant
+    // call is a no-op.
+    this.#stopping = true;
     this.#clearChildState();
 
     try {

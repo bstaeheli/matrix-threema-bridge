@@ -253,6 +253,50 @@ void test("connectionError event invokes onConnectionError with a reconstructed 
   assert.equal(err.name, "NetworkError");
 });
 
+void test("unexpected child exit after ready surfaces onConnectionError", async () => {
+  const errors: Error[] = [];
+  const { client, fakeChild } = makeClient({
+    onConnectionError: (err) => {
+      errors.push(err);
+    }
+  });
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  // Simulate a crash: the child exits without us asking it to.
+  fakeChild.emit("exit", 1, null);
+
+  assert.equal(errors.length, 1, "a crash after ready should surface a connection error");
+  assert.match(errors[0]!.message, /exited unexpectedly/);
+});
+
+void test("disconnect() suppresses onConnectionError for the child exit it causes", async () => {
+  const errors: Error[] = [];
+  const { client, fakeChild } = makeClient({
+    onConnectionError: (err) => {
+      errors.push(err);
+    }
+  });
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const disconnectPromise = client.disconnect();
+  const id = lastSentId(fakeChild);
+  fakeChild.replyOk(id, undefined);
+  await disconnectPromise;
+
+  // The real child emits "exit" after the SIGTERM from disconnect(). That exit
+  // is expected and must NOT be surfaced as a connection error (which would
+  // trigger a spurious reconnect of a deliberately-stopped session).
+  fakeChild.emit("exit", 143, "SIGTERM");
+
+  assert.equal(errors.length, 0, "deliberate disconnect must not fire onConnectionError");
+});
+
 void test("loadExistingIdentity rejects when the fake child exits before ready", async () => {
   const { client, fakeChild } = makeClient();
 

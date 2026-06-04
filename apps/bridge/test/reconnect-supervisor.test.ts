@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
+
+// ---------------------------------------------------------------------------
+// FakeClock — a controllable timer source. setTimeout records the callback and
+// its delay; fireNext() runs the single pending callback. No real time passes.
+// ---------------------------------------------------------------------------
+
+interface PendingTimer {
+  id: number;
+  callback: () => void;
+  delay: number;
+}
+
+class FakeClock {
+  #seq = 0;
+  public pending: PendingTimer[] = [];
+
+  public readonly setTimeoutFn = (callback: () => void, delay: number): ReturnType<typeof setTimeout> => {
+    const id = ++this.#seq;
+    this.pending.push({ id, callback, delay });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  public readonly clearTimeoutFn = (handle: ReturnType<typeof setTimeout>): void => {
+    const id = handle as unknown as number;
+    this.pending = this.pending.filter((t) => t.id !== id);
+  };
+
+  /** Run the single pending timer and let async work settle. */
+  public async fireNext(): Promise<void> {
+    assert.equal(this.pending.length, 1, `expected exactly one pending timer, got ${this.pending.length}`);
+    const timer = this.pending.shift()!;
+    timer.callback();
+    await flushMicrotasks();
+  }
+}
+
+/** Yield enough microtask turns for an async #run to settle and reschedule. */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    await Promise.resolve();
+  }
+}
+
+const TARGET: ReconnectTarget = { ownerMatrixUserId: "@user:localhost", loginId: "login-1" };
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+void test("notifyConnectionLost schedules one reconnect at the base delay and clears on success", async () => {
+  const clock = new FakeClock();
+  const calls: ReconnectTarget[] = [];
+  const supervisor = new ReconnectSupervisor({
+    reconnect: (target) => {
+      calls.push(target);
+      return Promise.resolve();
+    },
+    baseDelayMs: 10,
+    maxDelayMs: 100,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending.length, 1);
+  assert.equal(clock.pending[0]!.delay, 10, "first retry uses the base delay");
+
+  await clock.fireNext();
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], TARGET);
+  assert.equal(clock.pending.length, 0, "successful reconnect schedules nothing further");
+});
+
+void test("repeated failures back off exponentially (capped) then give up at maxAttempts", async () => {
+  const clock = new FakeClock();
+  let attempts = 0;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => {
+      attempts++;
+      return Promise.reject(new Error("still down"));
+    },
+    baseDelayMs: 10,
+    maxDelayMs: 50,
+    maxAttempts: 4,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  const observedDelays: number[] = [];
+  supervisor.notifyConnectionLost(TARGET);
+
+  // Fire each scheduled retry; record its delay before firing.
+  for (let i = 0; i < 4; i++) {
+    assert.equal(clock.pending.length, 1, `attempt ${i + 1} should have one pending timer`);
+    observedDelays.push(clock.pending[0]!.delay);
+    await clock.fireNext();
+  }
+
+  // 10, 20, 40, then capped at 50.
+  assert.deepEqual(observedDelays, [10, 20, 40, 50]);
+  assert.equal(attempts, 4, "reconnect attempted exactly maxAttempts times");
+  assert.equal(clock.pending.length, 0, "after giving up nothing remains scheduled");
+});
+
+void test("coalesces multiple loss notifications while a reconnect is pending", async () => {
+  const clock = new FakeClock();
+  let attempts = 0;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => {
+      attempts++;
+      return Promise.resolve();
+    },
+    baseDelayMs: 10,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  // A single drop can surface as both a connectionError event and a child exit.
+  supervisor.notifyConnectionLost(TARGET);
+  supervisor.notifyConnectionLost(TARGET);
+  supervisor.notifyConnectionLost(TARGET);
+
+  assert.equal(clock.pending.length, 1, "only one reconnect should be scheduled");
+
+  await clock.fireNext();
+  assert.equal(attempts, 1);
+});
+
+void test("a successful reconnect resets the backoff for a later loss", async () => {
+  const clock = new FakeClock();
+  let shouldFail = true;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => (shouldFail ? Promise.reject(new Error("down")) : Promise.resolve()),
+    baseDelayMs: 10,
+    maxDelayMs: 1000,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  // First loss: one failure (delay 10) then a success (delay 20).
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending[0]!.delay, 10);
+  await clock.fireNext(); // fails -> attempts=1
+  assert.equal(clock.pending[0]!.delay, 20);
+  shouldFail = false;
+  await clock.fireNext(); // succeeds -> entry cleared
+  assert.equal(clock.pending.length, 0);
+
+  // A later loss must start from the base delay again, not the escalated one.
+  shouldFail = true;
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending[0]!.delay, 10, "backoff resets after a successful reconnect");
+});
+
+void test("cancel removes a pending reconnect", () => {
+  const clock = new FakeClock();
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(),
+    baseDelayMs: 10,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending.length, 1);
+
+  supervisor.cancel(TARGET.loginId);
+  assert.equal(clock.pending.length, 0, "cancel clears the pending timer");
+});
+
+void test("cancelAll removes pending reconnects for all logins", () => {
+  const clock = new FakeClock();
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(),
+    baseDelayMs: 10,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+
+  supervisor.notifyConnectionLost({ ownerMatrixUserId: "@a:localhost", loginId: "a" });
+  supervisor.notifyConnectionLost({ ownerMatrixUserId: "@b:localhost", loginId: "b" });
+  assert.equal(clock.pending.length, 2);
+
+  supervisor.cancelAll();
+  assert.equal(clock.pending.length, 0);
+});
