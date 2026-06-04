@@ -1,0 +1,260 @@
+import pino, { type Logger } from "pino";
+import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import type {
+  BackfillCommand,
+  ChildToParentMessage,
+  DisconnectCommand,
+  HasIdentityCommand,
+  LoadCommand,
+  ParentToChildMessage,
+  SendMediaCommand,
+  SendTextCommand,
+  StartPairingCommand
+} from "./ipc-protocol.js";
+import { HeadlessThreemaBackendHost } from "../threema/HeadlessThreemaBackendHost.js";
+import { ThreemaDesktopAdapter } from "../threema/ThreemaDesktopAdapter.js";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function serializeError(err: unknown): { message: string; name: string } {
+  if (err instanceof Error) {
+    return { message: err.message, name: err.name };
+  }
+  return { message: String(err), name: "Error" };
+}
+
+// ---------------------------------------------------------------------------
+// Testable core
+// ---------------------------------------------------------------------------
+
+export interface WorkerDispatcherOptions {
+  readonly client: ThreemaBridgeClient;
+  readonly send: (msg: ChildToParentMessage) => void;
+  /**
+   * The key-storage password, sourced from the environment by the bootstrap.
+   * A `load` command uses THIS, never the password field on the command — the
+   * secret must never travel over the IPC channel. Undefined in load-mode
+   * workers that auto-load on boot (the `load` command is then unsupported).
+   */
+  readonly keyStoragePassword?: string;
+  readonly logger?: Logger;
+}
+
+export interface WorkerDispatcher {
+  handleCommand(command: ParentToChildMessage): Promise<void>;
+}
+
+export function createWorkerDispatcher(options: WorkerDispatcherOptions): WorkerDispatcher {
+  const { client, send, keyStoragePassword, logger } = options;
+
+  async function handleLoad(command: LoadCommand): Promise<void> {
+    // Security: ignore command.options.keyStoragePassword entirely and use the
+    // env-sourced password injected into the dispatcher. The secret must never
+    // travel over the IPC channel in a command payload.
+    if (keyStoragePassword === undefined) {
+      send({
+        kind: "response",
+        id: command.id,
+        ok: false,
+        error: {
+          message: "load command is not supported: this worker has no injected key-storage password",
+          name: "UnsupportedOperationError"
+        }
+      });
+      return;
+    }
+    await client.loadExistingIdentity({ keyStoragePassword });
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  async function handleHasIdentity(command: HasIdentityCommand): Promise<void> {
+    const result = await client.hasIdentity();
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
+  async function handleSendText(command: SendTextCommand): Promise<void> {
+    const result = await client.sendTextMessage(command.options);
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
+  async function handleSendMedia(command: SendMediaCommand): Promise<void> {
+    const result = await client.sendMediaMessage(command.options);
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
+  async function handleBackfill(command: BackfillCommand): Promise<void> {
+    const result = await client.backfillMessagesSince(command.sinceMs, command.maxMessages);
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
+  async function handleDisconnect(command: DisconnectCommand): Promise<void> {
+    await client.disconnect();
+    // Do NOT exit here — the parent kills the child. Just respond.
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  function handleStartPairing(command: StartPairingCommand): void {
+    // pairing is not supported in load-mode workers; it is handled by WI-6.
+    send({
+      kind: "response",
+      id: command.id,
+      ok: false,
+      error: { message: "pairing not supported in load-mode worker", name: "UnsupportedOperationError" }
+    });
+  }
+
+  return {
+    async handleCommand(command: ParentToChildMessage): Promise<void> {
+      try {
+        switch (command.type) {
+          case "load":
+            await handleLoad(command);
+            break;
+          case "hasIdentity":
+            await handleHasIdentity(command);
+            break;
+          case "sendText":
+            await handleSendText(command);
+            break;
+          case "sendMedia":
+            await handleSendMedia(command);
+            break;
+          case "backfill":
+            await handleBackfill(command);
+            break;
+          case "disconnect":
+            await handleDisconnect(command);
+            break;
+          case "startPairing":
+            handleStartPairing(command);
+            break;
+        }
+      } catch (err) {
+        logger?.error({ err }, `Worker command '${command.type}' failed`);
+        send({
+          kind: "response",
+          id: command.id,
+          ok: false,
+          error: serializeError(err)
+        });
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Thin bootstrap (runs only when this module is the direct entrypoint)
+// ---------------------------------------------------------------------------
+
+function createLogger(loginId?: string): Logger {
+  const base = pino({
+    level: "info",
+    serializers: {
+      err: pino.stdSerializers.err
+    },
+    redact: {
+      paths: ["keyStoragePassword", "options.keyStoragePassword"],
+      remove: true
+    }
+  });
+  return loginId !== undefined ? base.child({ loginId }) : base;
+}
+
+async function bootstrap(): Promise<void> {
+  const loginId = process.env.BRIDGE_LOGIN_ID;
+  const profileDir = process.env.BRIDGE_PROFILE_DIR;
+  const rawEnv = process.env.BRIDGE_THREEMA_ENV ?? "sandbox";
+  const environment: "sandbox" | "live" = rawEnv === "live" ? "live" : "sandbox";
+
+  const logger = createLogger(loginId);
+
+  if (!process.send) {
+    logger.fatal("Worker must be forked with an IPC channel (process.send is not available). Exiting.");
+    process.exitCode = 1;
+    return;
+  }
+
+  const send = process.send.bind(process) as (msg: ChildToParentMessage) => void;
+
+  function fatalExit(message: string): void {
+    send({ kind: "event", type: "fatal", error: { message } });
+    process.exitCode = 1;
+    // Allow the fatal event to flush before exiting.
+    setImmediate(() => process.exit(1));
+  }
+
+  if (profileDir === undefined || profileDir === "") {
+    fatalExit("BRIDGE_PROFILE_DIR is not set");
+    return;
+  }
+
+  if (loginId === undefined || loginId === "") {
+    fatalExit("BRIDGE_LOGIN_ID is not set");
+    return;
+  }
+
+  // Security-critical: read the password from env only. Never log it, never
+  // read it from a LoadCommand payload. An empty or missing password would
+  // leave Threema identities unencrypted at rest; refuse to start.
+  const keyStoragePassword = process.env.THREEMA_KEY_STORAGE_PASSWORD;
+  if (keyStoragePassword === undefined || keyStoragePassword === "") {
+    fatalExit(
+      "THREEMA_KEY_STORAGE_PASSWORD is not set. Refusing to start: an empty key-storage password leaves Threema identities unencrypted at rest."
+    );
+    return;
+  }
+
+  process.on("uncaughtException", (err: Error) => {
+    logger.fatal({ err }, "Uncaught exception in worker process");
+    fatalExit(err.message);
+  });
+
+  process.on("unhandledRejection", (reason: unknown) => {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    logger.fatal({ err }, "Unhandled rejection in worker process");
+    fatalExit(err.message);
+  });
+
+  const backendHost = new HeadlessThreemaBackendHost({ environment, logger });
+
+  const client = new ThreemaDesktopAdapter({
+    profileDir,
+    loginId,
+    backendHost,
+    onIncomingMessage: (msg) => {
+      send({ kind: "event", type: "incomingMessage", event: msg });
+    },
+    onConnectionError: (err) => {
+      send({ kind: "event", type: "connectionError", error: { message: err.message, name: err.name } });
+    }
+  });
+
+  const dispatcher = createWorkerDispatcher({ client, send, keyStoragePassword, logger });
+
+  process.on("message", (msg) => {
+    void dispatcher.handleCommand(msg as ParentToChildMessage);
+  });
+
+  // Perform the single load for load-mode. One child = one login.
+  try {
+    await client.loadExistingIdentity({ keyStoragePassword });
+    send({ kind: "event", type: "ready" });
+    logger.info({ loginId }, "Worker ready");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.fatal({ err }, "Worker failed to load existing identity");
+    fatalExit(message);
+  }
+}
+
+// Guard: only run bootstrap when this module is the direct entrypoint.
+// When imported by tests, `import.meta.url` will NOT match the process argv[1].
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  new URL(import.meta.url).pathname === new URL(process.argv[1], import.meta.url).pathname;
+
+if (isEntrypoint) {
+  void bootstrap();
+}
