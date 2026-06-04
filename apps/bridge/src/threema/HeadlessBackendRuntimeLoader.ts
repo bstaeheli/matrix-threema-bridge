@@ -254,6 +254,20 @@ function createVirtualRuntimeSource(): string {
     // console.* so standalone/test usage is unchanged.
     let __onLog = undefined;
     function hlog(level, ...args) {
+      // Capture the Device Group ID from the "Backend created ... DGID = <hex>"
+      // line for direct blob downloads. This must scan here (not via a console.info
+      // override) because the runtime's logger routes through hlog -> onLog (Pino),
+      // so the message never reaches the global console.
+      if (!globalThis.__bridgeDgidHex) {
+        for (const arg of args) {
+          if (typeof arg === "string" && arg.includes("DGID = ")) {
+            const dgidMatch = arg.match(/DGID = ([0-9a-f]{64})/);
+            if (dgidMatch) {
+              globalThis.__bridgeDgidHex = dgidMatch[1];
+            }
+          }
+        }
+      }
       if (__onLog) {
         try {
           __onLog(level, args);
@@ -854,19 +868,8 @@ function createVirtualRuntimeSource(): string {
         return origExposeProxy(obj, port, log);
       };
 
-      // Intercept console.info to capture DGID from "Backend created" log
-      const origConsoleInfo = console.info.bind(console);
-      console.info = (...args) => {
-        for (const arg of args) {
-          if (typeof arg === "string" && arg.includes("DGID = ")) {
-            const match = arg.match(/DGID = ([0-9a-f]{64})/);
-            if (match) {
-              globalThis.__bridgeDgidHex = match[1];
-            }
-          }
-        }
-        return origConsoleInfo(...args);
-      };
+      // DGID is captured in hlog() above (the runtime logs it via the Pino-routed
+      // logger, not the global console).
 
       const backendEndpoint = await Backend.createFromKeyStorage(
         createBackendInit(endpoint, logging, options, () => capturedHandle),
@@ -879,7 +882,6 @@ function createVirtualRuntimeSource(): string {
 
       // Restore original
       endpoint.exposeProxy = origExposeProxy;
-      console.info = origConsoleInfo;
 
       // Catch connection errors (e.g. DESK-487 / code=4112 Duplicate connection) to prevent
       // unhandled rejection from crashing the process via WASM abort. Hoisted to the function
