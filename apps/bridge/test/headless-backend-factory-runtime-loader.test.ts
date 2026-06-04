@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { HeadlessBackendFactoryRuntimeLoader } from "../src/threema/HeadlessBackendFactoryRuntimeLoader.js";
 
-test("transforms and imports a bridge-owned virtual factory module against upstream-compatible sources", async () => {
+void test("transforms and imports a bridge-owned virtual factory module against upstream-compatible sources", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-"));
 
   try {
@@ -26,7 +26,7 @@ test("transforms and imports a bridge-owned virtual factory module against upstr
   }
 });
 
-test("reports missing executable runtime dependencies explicitly", async () => {
+void test("reports missing executable runtime dependencies explicitly", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-missing-dep-"));
 
   try {
@@ -66,7 +66,7 @@ test("reports missing executable runtime dependencies explicitly", async () => {
   }
 });
 
-test("reports upstream dependency manifest context for native and workspace dependencies", async () => {
+void test("reports upstream dependency manifest context for native and workspace dependencies", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-deps-"));
 
   try {
@@ -81,7 +81,9 @@ test("reports upstream dependency manifest context for native and workspace depe
     await writeDependencyContextFixture(upstreamRoot);
 
     const report = await new HeadlessBackendFactoryRuntimeLoader({ upstreamRoot }).probe();
-    const byPackageName = new Map(report.externalDependencyStatuses.map((dependency) => [dependency.packageName, dependency]));
+    const byPackageName = new Map(
+      report.externalDependencyStatuses.map((dependency) => [dependency.packageName, dependency])
+    );
 
     assert.equal(report.canTransformFactoryModule, true);
     assert.equal(byPackageName.get("better-sqlcipher")?.runtimeKind, "node-native");
@@ -99,7 +101,7 @@ test("reports upstream dependency manifest context for native and workspace depe
   }
 });
 
-test("imports factory module from the upstream dependency resolution context", async () => {
+void test("imports factory module from the upstream dependency resolution context", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-upstream-context-"));
 
   try {
@@ -138,7 +140,7 @@ test("imports factory module from the upstream dependency resolution context", a
   }
 });
 
-test("treats upstream import-only ESM exports as resolvable", async () => {
+void test("treats upstream import-only ESM exports as resolvable", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-import-only-"));
 
   try {
@@ -297,12 +299,7 @@ async function writeDependencyContextFixture(
     writeFixture(
       root,
       "pnpm-workspace.yaml",
-      [
-        "catalog:",
-        "  ts-sql-query: 1.67.0",
-        "onlyBuiltDependencies:",
-        "  - better-sqlcipher"
-      ].join("\n")
+      ["catalog:", "  ts-sql-query: 1.67.0", "onlyBuiltDependencies:", "  - better-sqlcipher"].join("\n")
     ),
     writeFixture(
       root,

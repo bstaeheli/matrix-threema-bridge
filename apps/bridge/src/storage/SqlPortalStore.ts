@@ -53,7 +53,10 @@ export class SqlPortalStore implements PortalStore {
   }
 
   public async createPortal(input: CreatePortalInput): Promise<Portal> {
-    if ((await this.getPortalByConversation(input.ownerMatrixUserId, input.loginId, input.threemaConversationId)) !== undefined) {
+    if (
+      (await this.getPortalByConversation(input.ownerMatrixUserId, input.loginId, input.threemaConversationId)) !==
+      undefined
+    ) {
       throw new DuplicatePortalError(input.threemaConversationId);
     }
     if ((await this.getPortalByMatrixRoomId(input.matrixRoomId)) !== undefined) {

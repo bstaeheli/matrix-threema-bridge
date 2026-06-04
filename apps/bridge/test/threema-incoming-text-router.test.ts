@@ -21,36 +21,38 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
   public readonly renamedRooms: Array<{ roomId: string; ghostMatrixUserId: string; name: string }> = [];
 
-  public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
+  public ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
-    return `!room-${this.ensuredRooms.length}:localhost`;
+    return Promise.resolve(`!room-${this.ensuredRooms.length}:localhost`);
   }
 
-  public async ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string> {
+  public ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string> {
     this.ensuredGroupRooms.push(options);
-    return `!group-${this.ensuredGroupRooms.length}:localhost`;
+    return Promise.resolve(`!group-${this.ensuredGroupRooms.length}:localhost`);
   }
 
-  public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+  public sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
     this.sentTexts.push(options);
-    return { matrixEventId: `$matrix-${this.sentTexts.length}` };
+    return Promise.resolve({ matrixEventId: `$matrix-${this.sentTexts.length}` });
   }
 
-  public async uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+  public uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
     this.sentMedia.push(options);
-    return { matrixEventId: `$media-${this.sentMedia.length}` };
+    return Promise.resolve({ matrixEventId: `$media-${this.sentMedia.length}` });
   }
 
-  public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
+  public ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     this.ensuredProfiles.push({ ghostUserId, displayName });
+    return Promise.resolve();
   }
 
-  public async setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
+  public setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
     this.renamedRooms.push({ roomId, ghostMatrixUserId, name });
+    return Promise.resolve();
   }
 }
 
-test("creates ghost user and portal, sends incoming Threema text to the correct Matrix room", async () => {
+void test("creates ghost user and portal, sends incoming Threema text to the correct Matrix room", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -102,7 +104,7 @@ test("creates ghost user and portal, sends incoming Threema text to the correct 
   );
 });
 
-test("reuses an existing portal for subsequent incoming messages", async () => {
+void test("reuses an existing portal for subsequent incoming messages", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -140,7 +142,7 @@ test("reuses an existing portal for subsequent incoming messages", async () => {
   );
 });
 
-test("keeps incoming routes isolated by owning Matrix user and login", async () => {
+void test("keeps incoming routes isolated by owning Matrix user and login", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -189,7 +191,7 @@ test("keeps incoming routes isolated by owning Matrix user and login", async () 
   );
 });
 
-test("sets ghost display name from senderName and uses it as room name", async () => {
+void test("sets ghost display name from senderName and uses it as room name", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -223,7 +225,7 @@ test("sets ghost display name from senderName and uses it as room name", async (
   ]);
 });
 
-test("updates ghost display name on subsequent messages without re-creating the room", async () => {
+void test("updates ghost display name on subsequent messages without re-creating the room", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -257,12 +259,20 @@ test("updates ghost display name on subsequent messages without re-creating the 
   assert.equal(matrixRooms.ensuredRooms.length, 1, "portal room created only once");
   assert.equal(matrixRooms.ensuredProfiles.length, 2, "profile updated on each message");
   assert.equal(matrixRooms.ensuredProfiles[1]?.displayName, "Echo Echo Renamed (Threema)");
-  assert.deepEqual(matrixRooms.renamedRooms, [
-    { roomId: "!room-1:localhost", ghostMatrixUserId: "@threema_echoecho:localhost", name: "Echo Echo Renamed (Threema)" }
-  ], "room renamed when display name changes");
+  assert.deepEqual(
+    matrixRooms.renamedRooms,
+    [
+      {
+        roomId: "!room-1:localhost",
+        ghostMatrixUserId: "@threema_echoecho:localhost",
+        name: "Echo Echo Renamed (Threema)"
+      }
+    ],
+    "room renamed when display name changes"
+  );
 });
 
-test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaAsGhost", async () => {
+void test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaAsGhost", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -308,7 +318,7 @@ test("routes incoming Threema image to Matrix as m.image via uploadAndSendMediaA
   });
 });
 
-test("reuses portal for media messages after text messages", async () => {
+void test("reuses portal for media messages after text messages", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -345,29 +355,29 @@ test("reuses portal for media messages after text messages", async () => {
 
 // --- formatGhostDisplayName unit tests ---
 
-test("formatGhostDisplayName: uses name when available", () => {
+void test("formatGhostDisplayName: uses name when available", () => {
   assert.equal(formatGhostDisplayName("{{.Name}} (Threema)", "Alice", "AAAAAAAA"), "Alice (Threema)");
 });
 
-test("formatGhostDisplayName: falls back to identity when name is undefined", () => {
+void test("formatGhostDisplayName: falls back to identity when name is undefined", () => {
   assert.equal(formatGhostDisplayName("{{.Name}} (Threema)", undefined, "AAAAAAAA"), "AAAAAAAA (Threema)");
 });
 
-test("formatGhostDisplayName: supports {{.Identity}} placeholder", () => {
+void test("formatGhostDisplayName: supports {{.Identity}} placeholder", () => {
   assert.equal(formatGhostDisplayName("{{.Name}} [{{.Identity}}]", "Alice", "AAAAAAAA"), "Alice [AAAAAAAA]");
 });
 
-test("formatGhostDisplayName: default template {{.Name}} returns name as-is", () => {
+void test("formatGhostDisplayName: default template {{.Name}} returns name as-is", () => {
   assert.equal(formatGhostDisplayName("{{.Name}}", "Alice", "AAAAAAAA"), "Alice");
 });
 
-test("formatGhostDisplayName: identity-only template ignores name", () => {
+void test("formatGhostDisplayName: identity-only template ignores name", () => {
   assert.equal(formatGhostDisplayName("{{.Identity}}", "Alice", "AAAAAAAA"), "AAAAAAAA");
 });
 
 // --- Group message routing tests ---
 
-test("routes incoming Threema group text to a Matrix group room", async () => {
+void test("routes incoming Threema group text to a Matrix group room", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -403,7 +413,7 @@ test("routes incoming Threema group text to a Matrix group room", async () => {
   assert.equal(matrixRooms.sentTexts[0]?.text, "Hey everyone!");
 });
 
-test("reuses group portal room for subsequent group messages", async () => {
+void test("reuses group portal room for subsequent group messages", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -442,7 +452,7 @@ test("reuses group portal room for subsequent group messages", async () => {
   assert.equal(matrixRooms.sentTexts[1]?.ghostMatrixUserId, "@threema_sender02:localhost");
 });
 
-test("routes incoming Threema group media to Matrix group room", async () => {
+void test("routes incoming Threema group media to Matrix group room", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -473,9 +483,7 @@ test("routes incoming Threema group media to Matrix group room", async () => {
 class ForbiddenOnFirstSendRoomService extends FakeMatrixRoomService {
   public failNextSend = false;
 
-  public override async sendTextAsGhost(
-    options: SendTextAsGhostOptions
-  ): Promise<{ readonly matrixEventId: string }> {
+  public override async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
     if (this.failNextSend) {
       this.failNextSend = false;
       const err = Object.assign(new Error("You are not invited to this room."), {
@@ -487,7 +495,7 @@ class ForbiddenOnFirstSendRoomService extends FakeMatrixRoomService {
   }
 }
 
-test("recreates stale portal and retries send when M_FORBIDDEN is thrown", async () => {
+void test("recreates stale portal and retries send when M_FORBIDDEN is thrown", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new ForbiddenOnFirstSendRoomService();
@@ -530,7 +538,7 @@ test("recreates stale portal and retries send when M_FORBIDDEN is thrown", async
   assert.equal(portalInDb?.matrixRoomId, "!room-1:localhost", "portal store updated to new room");
 });
 
-test("duplicate threemaMessageId returns undefined and sends to Matrix only once", async () => {
+void test("duplicate threemaMessageId returns undefined and sends to Matrix only once", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   const matrixRooms = new FakeMatrixRoomService();
@@ -555,17 +563,17 @@ test("duplicate threemaMessageId returns undefined and sends to Matrix only once
   assert.equal(matrixRooms.sentTexts.length, 1, "Matrix send happens exactly once");
 });
 
-test("concurrent first-contact messages create exactly one Matrix room and neither drops", async () => {
+void test("concurrent first-contact messages create exactly one Matrix room and neither drops", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
   // Room service that yields a couple of microtasks before returning, to expose any race
   // between two concurrent provisioning paths for the same brand-new conversation.
-  const matrixRooms = new class extends FakeMatrixRoomService {
+  const matrixRooms = new (class extends FakeMatrixRoomService {
     public override async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
       await new Promise((resolve) => setTimeout(resolve, 5));
       return super.ensureDirectRoom(options);
     }
-  }();
+  })();
   const events = new InMemoryBridgeEventStore();
   const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
 
@@ -588,14 +596,14 @@ test("concurrent first-contact messages create exactly one Matrix room and neith
   assert.equal(matrixRooms.sentTexts.length, 2, "both messages delivered");
 });
 
-test("does not suppress non-M_FORBIDDEN errors during send", async () => {
+void test("does not suppress non-M_FORBIDDEN errors during send", async () => {
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
-  const matrixRooms = new class extends FakeMatrixRoomService {
-    public override async sendTextAsGhost(): Promise<never> {
-      throw Object.assign(new Error("Internal Server Error"), { httpStatus: 500 });
+  const matrixRooms = new (class extends FakeMatrixRoomService {
+    public override sendTextAsGhost(): Promise<never> {
+      return Promise.reject(Object.assign(new Error("Internal Server Error"), { httpStatus: 500 }));
     }
-  }();
+  })();
   const router = new ThreemaIncomingTextRouter({
     events: new InMemoryBridgeEventStore(),
     matrixRooms,
@@ -604,14 +612,15 @@ test("does not suppress non-M_FORBIDDEN errors during send", async () => {
   });
 
   await assert.rejects(
-    () => router.routeIncomingText({
-      ownerMatrixUserId: "@alice:localhost",
-      loginId: "alice-login",
-      threemaMessageId: "msg-1",
-      threemaConversationId: "contact-ECHOECHO",
-      senderThreemaIdentity: "ECHOECHO",
-      text: "hello"
-    }),
+    () =>
+      router.routeIncomingText({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        threemaMessageId: "msg-1",
+        threemaConversationId: "contact-ECHOECHO",
+        senderThreemaIdentity: "ECHOECHO",
+        text: "hello"
+      }),
     /Internal Server Error/
   );
 });

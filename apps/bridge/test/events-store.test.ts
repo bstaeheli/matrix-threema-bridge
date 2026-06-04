@@ -6,7 +6,7 @@ import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
 
 interface StoreFixture {
   readonly store: BridgeEventStore;
-  close(): Promise<void> | void;
+  readonly close: () => Promise<void> | void;
 }
 
 async function withSqlStore(): Promise<StoreFixture> {
@@ -28,7 +28,7 @@ const implementations: Array<{ readonly name: string; readonly make: () => Promi
 ];
 
 for (const impl of implementations) {
-  test(`${impl.name}: hasEventForThreemaMessage is scoped by owner/login/direction`, async () => {
+  void test(`${impl.name}: hasEventForThreemaMessage is scoped by owner/login/direction`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({
@@ -38,26 +38,17 @@ for (const impl of implementations) {
         threemaMessageId: "tmid-1"
       });
 
-      assert.equal(
-        await store.hasEventForThreemaMessage("@alice:localhost", "alice-login", "tmid-1"),
-        true
-      );
+      assert.equal(await store.hasEventForThreemaMessage("@alice:localhost", "alice-login", "tmid-1"), true);
       // Different owner does NOT match.
-      assert.equal(
-        await store.hasEventForThreemaMessage("@bob:localhost", "alice-login", "tmid-1"),
-        false
-      );
+      assert.equal(await store.hasEventForThreemaMessage("@bob:localhost", "alice-login", "tmid-1"), false);
       // Different login does NOT match.
-      assert.equal(
-        await store.hasEventForThreemaMessage("@alice:localhost", "bob-login", "tmid-1"),
-        false
-      );
+      assert.equal(await store.hasEventForThreemaMessage("@alice:localhost", "bob-login", "tmid-1"), false);
     } finally {
       await close();
     }
   });
 
-  test(`${impl.name}: hasEventForMatrixMessage is scoped to matrix-to-threema`, async () => {
+  void test(`${impl.name}: hasEventForMatrixMessage is scoped to matrix-to-threema`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({
@@ -75,7 +66,7 @@ for (const impl of implementations) {
     }
   });
 
-  test(`${impl.name}: recordEvent returns inserted:false on a duplicate claim`, async () => {
+  void test(`${impl.name}: recordEvent returns inserted:false on a duplicate claim`, async () => {
     const { store, close } = await impl.make();
     try {
       const first = await store.recordEvent({
@@ -100,7 +91,7 @@ for (const impl of implementations) {
     }
   });
 
-  test(`${impl.name}: attachThreemaMessageId fills the outbound claim`, async () => {
+  void test(`${impl.name}: attachThreemaMessageId fills the outbound claim`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({
@@ -120,7 +111,7 @@ for (const impl of implementations) {
     }
   });
 
-  test(`${impl.name}: releaseEvent deletes the matching claim`, async () => {
+  void test(`${impl.name}: releaseEvent deletes the matching claim`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({
@@ -139,7 +130,7 @@ for (const impl of implementations) {
     }
   });
 
-  test(`${impl.name}: releaseEvent by threemaMessageId deletes the matching claim`, async () => {
+  void test(`${impl.name}: releaseEvent by threemaMessageId deletes the matching claim`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({
@@ -155,7 +146,7 @@ for (const impl of implementations) {
     }
   });
 
-  test(`${impl.name}: listEvents filters by owner`, async () => {
+  void test(`${impl.name}: listEvents filters by owner`, async () => {
     const { store, close } = await impl.make();
     try {
       await store.recordEvent({

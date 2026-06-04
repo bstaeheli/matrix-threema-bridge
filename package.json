@@ -11,9 +11,18 @@
     "install:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs",
     "start:bridge": "pnpm --filter @matrix-threema-bridge/bridge start",
     "test:bridge": "pnpm --filter @matrix-threema-bridge/bridge test",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "release": "bash dev/scripts/release.sh"
   },
   "devDependencies": {
-    "typescript": "^5.8.3"
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.4.1",
+    "eslint-config-prettier": "^10.1.8",
+    "prettier": "^3.8.3",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.60.1"
   }
 }

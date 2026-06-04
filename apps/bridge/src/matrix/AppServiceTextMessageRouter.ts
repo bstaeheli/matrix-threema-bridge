@@ -48,9 +48,7 @@ export class MatrixPortalNotFoundError extends Error {
 
 export class MatrixEventOwnershipError extends Error {
   public constructor(sender: string, ownerMatrixUserId: string, roomId: string) {
-    super(
-      `Matrix event from ${sender} in ${roomId} does not belong to owning Matrix user ${ownerMatrixUserId}`
-    );
+    super(`Matrix event from ${sender} in ${roomId} does not belong to owning Matrix user ${ownerMatrixUserId}`);
     this.name = "MatrixEventOwnershipError";
   }
 }
@@ -80,7 +78,9 @@ export class AppServiceTextMessageRouter {
   readonly #portals: PortalStore;
   readonly #clients: ThreemaClientRegistry;
   readonly #events: BridgeEventStore;
-  readonly #downloadMatrixContent: ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
+  readonly #downloadMatrixContent:
+    | ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>)
+    | undefined;
 
   public constructor(options: AppServiceTextMessageRouterOptions) {
     this.#portals = options.portals;

@@ -77,7 +77,7 @@ matrix_threema_bridge_key_storage_password: ""
 matrix_threema_bridge_database_type: postgres
 matrix_threema_bridge_database_name: matrix_threema_bridge
 matrix_threema_bridge_database_username: matrix_threema_bridge
-matrix_threema_bridge_database_password: ""  # set in vars.yml / Vault
+matrix_threema_bridge_database_password: "" # set in vars.yml / Vault
 matrix_threema_bridge_database_hostname: "{{ postgres_connection_hostname | default('matrix-postgres') }}"
 matrix_threema_bridge_database_port: 5432
 matrix_threema_bridge_database_uri: "postgresql://{{ matrix_threema_bridge_database_username }}:{{ matrix_threema_bridge_database_password }}@{{ matrix_threema_bridge_database_hostname }}:{{ matrix_threema_bridge_database_port }}/{{ matrix_threema_bridge_database_name }}"

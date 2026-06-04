@@ -6,7 +6,7 @@ import { createHeadlessBackendFactoryAdapterPlan } from "../src/threema/Headless
 import type { DesktopBackendRuntimeLoaderProbeReport } from "../src/threema/DesktopBackendRuntimeLoader.js";
 import type { HeadlessBackendFactoryInventory } from "../src/threema/HeadlessBackendFactoryInventory.js";
 
-test("plans a profile-scoped headless factory adapter boundary", () => {
+void test("plans a profile-scoped headless factory adapter boundary", () => {
   const profileDir = path.resolve("profiles", "login-1");
   const plan = createHeadlessBackendFactoryAdapterPlan({
     profileDir,
@@ -46,7 +46,7 @@ test("plans a profile-scoped headless factory adapter boundary", () => {
   );
 });
 
-test("blocks factory adapter planning when configured paths escape the profile", () => {
+void test("blocks factory adapter planning when configured paths escape the profile", () => {
   const buildWiring = createDesktopBackendBuildWiring("upstream");
   const plan = createHeadlessBackendFactoryAdapterPlan({
     profileDir: path.resolve("profiles", "login-1"),

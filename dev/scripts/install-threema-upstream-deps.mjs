@@ -12,7 +12,9 @@ const args = new Set(process.argv.slice(2));
 const dryRun = args.has("--dry-run") || args.has("--check");
 
 if (args.has("--help") || args.has("-h")) {
-  console.log(`Usage: node dev/scripts/install-threema-upstream-deps.mjs [--check|--dry-run]\n\nValidates the vendored Threema Desktop dependency context and runs the controlled upstream pnpm install when prerequisites are satisfied.`);
+  console.log(
+    `Usage: node dev/scripts/install-threema-upstream-deps.mjs [--check|--dry-run]\n\nValidates the vendored Threema Desktop dependency context and runs the controlled upstream pnpm install when prerequisites are satisfied.`
+  );
   process.exit(0);
 }
 
@@ -20,7 +22,9 @@ const packageJson = readJson(packageJsonPath);
 const packageManager = typeof packageJson.packageManager === "string" ? packageJson.packageManager : undefined;
 const [packageManagerName, packageManagerVersion] = parsePackageManager(packageManager);
 const expectedNodeVersion =
-  packageJson.engines !== null && typeof packageJson.engines === "object" && typeof packageJson.engines.node === "string"
+  packageJson.engines !== null &&
+  typeof packageJson.engines === "object" &&
+  typeof packageJson.engines.node === "string"
     ? packageJson.engines.node
     : undefined;
 const workspaceYaml = readText(workspacePath);
@@ -59,7 +63,9 @@ if (command === undefined) {
 
 console.log(`Upstream root: ${upstreamRoot}`);
 console.log(`Package manager: ${packageManager ?? "<missing>"}`);
-console.log(`Node.js: ${process.versions.node}${expectedNodeVersion === undefined ? "" : ` (expected ${expectedNodeVersion})`}`);
+console.log(
+  `Node.js: ${process.versions.node}${expectedNodeVersion === undefined ? "" : ` (expected ${expectedNodeVersion})`}`
+);
 console.log(`Build-sensitive dependencies: ${onlyBuiltDependencies.join(", ") || "<none>"}`);
 if (command !== undefined) {
   console.log(`Install command: ${command[0]} ${command[1].map(quoteArg).join(" ")}`);

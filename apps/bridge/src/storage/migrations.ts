@@ -208,9 +208,7 @@ function assertStrictlyIncreasingVersions(migrations: readonly Migration[]): voi
   let previous = 0;
   for (const migration of migrations) {
     if (migration.version <= previous) {
-      throw new Error(
-        `Migrations must have strictly increasing versions; got ${migration.version} after ${previous}`
-      );
+      throw new Error(`Migrations must have strictly increasing versions; got ${migration.version} after ${previous}`);
     }
     previous = migration.version;
   }

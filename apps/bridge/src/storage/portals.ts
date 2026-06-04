@@ -89,7 +89,7 @@ export class InMemoryPortalStore implements PortalStore {
 
   public async listPortalsForLogin(ownerMatrixUserId: string, loginId: string): Promise<readonly Portal[]> {
     return [...this.#portalsByRoomId.values()].filter(
-      p => p.ownerMatrixUserId === ownerMatrixUserId && p.loginId === loginId
+      (p) => p.ownerMatrixUserId === ownerMatrixUserId && p.loginId === loginId
     );
   }
 }

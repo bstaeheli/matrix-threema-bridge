@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
+import type { Logger } from "pino";
 import {
   createDesktopBackendBuildWiring,
   extractImportMetaEnvKeys,
@@ -22,7 +23,13 @@ import { rendezvousEmojisForBytes } from "./rendezvousEmoji.js";
 export interface HeadlessBackendRuntimeLoaderOptions {
   readonly upstreamRoot: string;
   readonly buildWiring?: DesktopBackendBuildWiring;
+  readonly logger?: Logger;
 }
+
+type RuntimeLogLevel = "trace" | "debug" | "info" | "warn" | "error";
+
+/** The virtual runtime entry functions accept a single options object and return a Promise. */
+type RuntimeEntryFunction = (options: Record<string, unknown>) => Promise<unknown>;
 
 const runtimeEntrypoint = "headless-backend-runtime";
 const runtimeExportName = "loadExistingIdentityWithHeadlessBackend";
@@ -31,25 +38,53 @@ const pairingRuntimeExportName = "startPairingWithHeadlessBackend";
 export class HeadlessBackendRuntimeLoader {
   readonly #upstreamRoot: string;
   readonly #buildWiring: DesktopBackendBuildWiring;
+  readonly #logger: Logger | undefined;
 
   public constructor(options: HeadlessBackendRuntimeLoaderOptions) {
     this.#upstreamRoot = options.upstreamRoot;
     this.#buildWiring = options.buildWiring ?? createDesktopBackendBuildWiring(options.upstreamRoot);
+    this.#logger = options.logger;
+  }
+
+  /**
+   * Builds an `onLog` sink for the in-runtime `hlog()` helper from the injected Pino logger.
+   * Returns `undefined` when no logger was injected so the runtime keeps using `console.*`
+   * (existing tests/standalone behavior is unchanged).
+   */
+  #createRuntimeLogSink(): ((level: RuntimeLogLevel, args: readonly unknown[]) => void) | undefined {
+    const runtimeLog = this.#logger?.child({ component: "threema-runtime" });
+    if (runtimeLog === undefined) {
+      return undefined;
+    }
+    const levelMap: Record<RuntimeLogLevel, "debug" | "info" | "warn" | "error"> = {
+      trace: "debug",
+      debug: "debug",
+      info: "info",
+      warn: "warn",
+      error: "error"
+    };
+    return (level, args) => {
+      const mapped = levelMap[level] ?? "info";
+      const message = args.map((arg) => (typeof arg === "string" ? arg : safeStringify(arg))).join(" ");
+      runtimeLog[mapped]({ args }, message);
+    };
   }
 
   public async loadExistingIdentity(input: BackendLoadInput): Promise<LoadedThreemaIdentity> {
     const runtime = await this.#importRuntime();
-    const loadExistingIdentity = runtime[runtimeExportName];
+    const loadExistingIdentity = runtime[runtimeExportName] as RuntimeEntryFunction | undefined;
     if (typeof loadExistingIdentity !== "function") {
       throw new Error(`Headless backend runtime did not export ${runtimeExportName}.`);
     }
 
-    const result = await loadExistingIdentity({
+    const onLog = this.#createRuntimeLogSink();
+    const result = (await loadExistingIdentity({
       keyStoragePassword: input.keyStoragePassword,
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage,
-      onConnectionError: input.onConnectionError
-    }) as {
+      onConnectionError: input.onConnectionError,
+      ...(onLog ? { onLog } : {})
+    })) as {
       sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }>;
       sendMediaMessage?: (
         identity: string,
@@ -92,12 +127,13 @@ export class HeadlessBackendRuntimeLoader {
 
   public async startPairing(input: BackendPairInput): Promise<PairingResult> {
     const runtime = await this.#importRuntime();
-    const startPairing = runtime[pairingRuntimeExportName];
+    const startPairing = runtime[pairingRuntimeExportName] as RuntimeEntryFunction | undefined;
     if (typeof startPairing !== "function") {
       throw new Error(`Headless backend runtime did not export ${pairingRuntimeExportName}.`);
     }
 
     const states: PairingState[] = [];
+    const onLog = this.#createRuntimeLogSink();
     await startPairing({
       keyStoragePassword: input.keyStoragePassword,
       onPairingState: async (state: unknown) => {
@@ -105,7 +141,8 @@ export class HeadlessBackendRuntimeLoader {
         states.push(normalizedState);
         await input.onPairingState?.(normalizedState);
       },
-      profileDir: input.profileDir
+      profileDir: input.profileDir,
+      ...(onLog ? { onLog } : {})
     });
     return { profileDir: input.profileDir, states };
   }
@@ -156,7 +193,6 @@ export class HeadlessBackendRuntimeLoader {
         await rm(probeDir, { recursive: true, force: true });
       }
     }
-
   }
 }
 
@@ -213,6 +249,20 @@ function createVirtualRuntimeSource(): string {
       globalThis.MessageChannel = NodeMessageChannel;
     }
 
+    // Optional log sink injected by the loader (options.onLog). When set, runtime log lines
+    // are forwarded to the host's Pino logger instead of console.*; when unset, fall back to
+    // console.* so standalone/test usage is unchanged.
+    let __onLog = undefined;
+    function hlog(level, ...args) {
+      if (__onLog) {
+        try {
+          __onLog(level, args);
+          return;
+        } catch {}
+      }
+      console[level](...args);
+    }
+
     ${createHeadlessDesktopFactoryVirtualSource()}
 
     let wasmPackagesInitialized = false;
@@ -224,11 +274,11 @@ function createVirtualRuntimeSource(): string {
           const format = (data) => [tag, ...data];
           return {
             prefix,
-            trace: (...data) => console.trace(...format(data)),
-            debug: (...data) => console.debug(...format(data)),
-            info: (...data) => console.info(...format(data)),
-            warn: (...data) => console.warn(...format(data)),
-            error: (...data) => console.error(...format(data)),
+            trace: (...data) => hlog("trace", ...format(data)),
+            debug: (...data) => hlog("debug", ...format(data)),
+            info: (...data) => hlog("info", ...format(data)),
+            warn: (...data) => hlog("warn", ...format(data)),
+            error: (...data) => hlog("error", ...format(data)),
             assert: (condition, ...data) => {
               if (!condition) {
                 throw new Error(\`Assertion failed: \${format(data).join(" ")}\`);
@@ -252,7 +302,7 @@ function createVirtualRuntimeSource(): string {
           // For the electron service, allow non-critical cleanup calls as no-ops
           if (serviceName === "electron") {
             return (...args) => {
-              console.debug(\`[headless] \${serviceName}.\${String(property)} called (no-op)\`);
+              hlog("debug", \`[headless] \${serviceName}.\${String(property)} called (no-op)\`);
               return undefined;
             };
           }
@@ -283,7 +333,7 @@ function createVirtualRuntimeSource(): string {
       const blobId = view.blobId;
       const encryptionKey = view.encryptionKey;
       if (!blobId || !encryptionKey) {
-        console.warn("[headless] directBlobDownload: missing blobId or encryptionKey");
+        hlog("warn", "[headless] directBlobDownload: missing blobId or encryptionKey");
         return undefined;
       }
 
@@ -295,7 +345,7 @@ function createVirtualRuntimeSource(): string {
       // We need the DGID (dgpk.public) which is stored differently.
       // Fall back to getting it from the captured backend's logged output or use a stored value.
       if (!globalThis.__bridgeDgidHex || !globalThis.__bridgeD2mDeviceIdHex) {
-        console.warn("[headless] directBlobDownload: device group info not captured");
+        hlog("warn", "[headless] directBlobDownload: device group info not captured");
         return undefined;
       }
       const dgidHex = globalThis.__bridgeDgidHex;
@@ -308,7 +358,7 @@ function createVirtualRuntimeSource(): string {
       const domain = isLive ? "threema.ch" : "test.threema.ch";
       const url = \`https://blob-mirror-\${prefix4}.\${domain}/\${prefix8}/\${blobIdHex}?deviceId=\${d2mDeviceIdHex}&deviceGroupId=\${dgidHex}&scope=public\`;
 
-      console.info("[headless] directBlobDownload: fetching", url.replace(blobIdHex, blobIdHex.slice(0, 8) + "..."));
+      hlog("info", "[headless] directBlobDownload: fetching", url.replace(blobIdHex, blobIdHex.slice(0, 8) + "..."));
 
       try {
         // Use Node.js https module directly to avoid any fetch interception in the bundled runtime
@@ -353,20 +403,20 @@ function createVirtualRuntimeSource(): string {
           keyBytes = new Uint8Array(encryptionKey);
         }
 
-        console.info("[headless] directBlobDownload: encrypted size:", encryptedData.byteLength, "key available:", keyBytes.byteLength === 32);
+        hlog("info", "[headless] directBlobDownload: encrypted size:", encryptedData.byteLength, "key available:", keyBytes.byteLength === 32);
 
         // Use tweetnacl for decryption (available via require in bundled runtime)
         const nacl = require("tweetnacl");
         const decrypted = nacl.secretbox.open(encryptedData, nonce, keyBytes);
         if (!decrypted) {
-          console.warn("[headless] directBlobDownload: decryption failed");
+          hlog("warn", "[headless] directBlobDownload: decryption failed");
           return undefined;
         }
 
-        console.info("[headless] directBlobDownload: success,", decrypted.byteLength, "bytes");
+        hlog("info", "[headless] directBlobDownload: success,", decrypted.byteLength, "bytes");
         return Buffer.from(decrypted);
       } catch (err) {
-        console.warn("[headless] directBlobDownload: error:", err?.message ?? err);
+        hlog("warn", "[headless] directBlobDownload: error:", err?.message ?? err);
         return undefined;
       }
     }
@@ -397,13 +447,13 @@ function createVirtualRuntimeSource(): string {
               };
             }
           } catch (err) {
-            console.warn("[headless] blob() failed after state=synced:", err?.message ?? err);
+            hlog("warn", "[headless] blob() failed after state=synced:", err?.message ?? err);
             break;
           }
         }
 
         if (state === "failed") {
-          console.warn("[headless] blob download permanently failed for message");
+          hlog("warn", "[headless] blob download permanently failed for message");
           return undefined;
         }
 
@@ -413,7 +463,7 @@ function createVirtualRuntimeSource(): string {
       // Fallback: direct blob download
       const msg = messageStore.get();
       const view = msg.view;
-      console.info("[headless] blob state after wait:", view.state, "- attempting direct download");
+      hlog("info", "[headless] blob state after wait:", view.state, "- attempting direct download");
       const bytes = await directBlobDownload(view, null);
       if (bytes) {
         return {
@@ -515,7 +565,7 @@ function createVirtualRuntimeSource(): string {
       try {
         allConvs = handle.model.conversations.getAll().get();
       } catch (err) {
-        console.warn("[headless] backfill: failed to get conversations:", err?.message ?? err);
+        hlog("warn", "[headless] backfill: failed to get conversations:", err?.message ?? err);
         return results;
       }
       for (const convStore of allConvs) {
@@ -562,7 +612,7 @@ function createVirtualRuntimeSource(): string {
                     receivedAt,
                   });
                 } else {
-                  console.warn("[headless] backfill: skipping media message", messageId, "(blob not available)");
+                  hlog("warn", "[headless] backfill: skipping media message", messageId, "(blob not available)");
                 }
               }
             } catch {
@@ -581,7 +631,7 @@ function createVirtualRuntimeSource(): string {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
         async create(notification) {
-          console.debug("[headless] notification.create:", notification.type, notification.options?.tag, notification.identifier);
+          hlog("debug", "[headless] notification.create:", notification.type, notification.options?.tag, notification.identifier);
           if (notification.type === "new-message" && options?.onIncomingMessage) {
             const tag = notification.options?.tag ?? "";
             // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-HEXID" for groups
@@ -606,7 +656,7 @@ function createVirtualRuntimeSource(): string {
                   if (mediaResult === null) return;  // outbound — do not echo back to Matrix
                   media = mediaResult;
                 } else {
-                  console.warn("[headless] no handle available for media fetch — message", notification.identifier);
+                  hlog("warn", "[headless] no handle available for media fetch — message", notification.identifier);
                 }
               }
             } else if (tag.startsWith("group-") && notification.identifier) {
@@ -622,16 +672,16 @@ function createVirtualRuntimeSource(): string {
                   media = groupInfo.media;
                 } else {
                   // outbound message or unresolvable group — do not dispatch
-                  console.warn("[headless] group info fetch returned undefined for", tag, notification.identifier);
+                  hlog("warn", "[headless] group info fetch returned undefined for", tag, notification.identifier);
                   return;
                 }
               } else {
-                console.warn("[headless] no handle available for group media fetch — message", notification.identifier);
+                hlog("warn", "[headless] no handle available for group media fetch — message", notification.identifier);
                 return;
               }
             }
 
-            console.debug("[headless] dispatching onIncomingMessage:", tag, "media:", media !== undefined, "body:", body !== undefined);
+            hlog("debug", "[headless] dispatching onIncomingMessage:", tag, "media:", media !== undefined, "body:", body !== undefined);
             options.onIncomingMessage({
               senderIdentity,
               senderName,
@@ -773,6 +823,7 @@ function createVirtualRuntimeSource(): string {
     }
 
     export async function ${runtimeExportName}(options) {
+      __onLog = options.onLog;
       const logging = createLoggerFactory();
       await initializeWasmPackages(logging);
       const endpoint = createEndpointService({ logging });
@@ -1051,6 +1102,7 @@ function createVirtualRuntimeSource(): string {
     }
 
     export async function ${pairingRuntimeExportName}(options) {
+      __onLog = options.onLog;
       const logging = createLoggerFactory();
       await initializeWasmPackages(logging);
       const endpoint = createEndpointService({ logging });
@@ -1175,6 +1227,17 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function safeStringify(value: unknown): string {
+  if (value instanceof Error) {
+    return value.message;
+  }
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
 /**
  * Builds a JavaScript string defining `__headlessImportMetaGlob` that returns
  * the actual Threema Desktop migration SQL files. This replaces the Vite-specific
@@ -1185,7 +1248,9 @@ function buildMigrationGlobFunction(upstreamRoot: string): string {
   const migrationsDir = path.join(upstreamRoot, "apps", "desktop", "src", "migrations");
   let files: string[];
   try {
-    files = readdirSync(migrationsDir).filter(f => f.endsWith(".sql")).sort();
+    files = readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
   } catch {
     // If migrations dir doesn't exist, fall back to empty
     return "const __headlessImportMetaGlob = () => ({});";

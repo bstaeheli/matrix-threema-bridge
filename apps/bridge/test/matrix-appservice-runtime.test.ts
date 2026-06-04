@@ -41,26 +41,23 @@ class RecordingIntent implements MatrixAppServiceIntent {
   public readonly createdRooms: MatrixCreateRoomOptions[] = [];
   public readonly uploads: Array<{ readonly data: string; readonly options: MatrixUploadContentOptions }> = [];
 
-  public async sendEvent(
+  public sendEvent(
     roomId: string,
     eventType: string,
     content: MatrixEventContent
   ): Promise<{ readonly event_id: string }> {
     this.sentEvents.push({ roomId, eventType, content });
-    return { event_id: `$${this.sentEvents.length}:${roomId}` };
+    return Promise.resolve({ event_id: `$${this.sentEvents.length}:${roomId}` });
   }
 
-  public async createRoom(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }> {
+  public createRoom(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }> {
     this.createdRooms.push(options);
-    return { room_id: `!room-${this.createdRooms.length}:localhost` };
+    return Promise.resolve({ room_id: `!room-${this.createdRooms.length}:localhost` });
   }
 
-  public async uploadContent(
-    data: string,
-    options: MatrixUploadContentOptions
-  ): Promise<{ readonly content_uri: string }> {
+  public uploadContent(data: string, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }> {
     this.uploads.push({ data, options });
-    return { content_uri: `mxc://localhost/upload-${this.uploads.length}` };
+    return Promise.resolve({ content_uri: `mxc://localhost/upload-${this.uploads.length}` });
   }
 }
 
@@ -84,12 +81,12 @@ class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
   public readonly sentMedia: SendMediaMessageOptions[] = [];
 
-  public async hasIdentity(): Promise<boolean> {
-    return true;
+  public hasIdentity(): Promise<boolean> {
+    return Promise.resolve(true);
   }
 
-  public async loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
-    return { profileDir: "profiles/fake" };
+  public loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
+    return Promise.resolve({ profileDir: "profiles/fake" });
   }
 
   public async startPairing(options: StartPairingOptions) {
@@ -115,14 +112,14 @@ class FakeTextClient implements ThreemaBridgeClient {
     return { profileDir: "profiles/fake", states: [] };
   }
 
-  public async sendTextMessage(options: SendTextMessageOptions) {
+  public sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
-    return { threemaMessageId: `threema-${this.sentTexts.length}` };
+    return Promise.resolve({ threemaMessageId: `threema-${this.sentTexts.length}` });
   }
 
-  public async sendMediaMessage(options: SendMediaMessageOptions) {
+  public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
-    return { threemaMessageId: `threema-media-${this.sentMedia.length}` };
+    return Promise.resolve({ threemaMessageId: `threema-media-${this.sentMedia.length}` });
   }
 }
 
@@ -133,16 +130,16 @@ class FakeClientRegistry implements ThreemaClientRegistry {
     this.#clients.set(`${ownerMatrixUserId}\0${loginId}`, client);
   }
 
-  public async getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
+  public getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
     const client = this.#clients.get(`${ownerMatrixUserId}\0${loginId}`);
     if (client === undefined) {
-      throw new Error(`Missing client for ${ownerMatrixUserId}/${loginId}`);
+      return Promise.reject(new Error(`Missing client for ${ownerMatrixUserId}/${loginId}`));
     }
-    return client;
+    return Promise.resolve(client);
   }
 }
 
-test("dispatches management commands, Matrix text, and incoming Threema text through AppService adapters", async () => {
+void test("dispatches management commands, Matrix text, and incoming Threema text through AppService adapters", async () => {
   const intents = new RecordingIntentProvider();
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
@@ -159,9 +156,9 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   });
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const managementCommands = new ManagementCommandHandler({
-    clientForUser: async (matrixUserId) => {
+    clientForUser: (matrixUserId) => {
       assert.equal(matrixUserId, "@alice:localhost");
-      return client;
+      return Promise.resolve(client);
     },
     commandPrefix: "!threema",
     messenger
@@ -174,7 +171,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
       clients,
       events,
       portals,
-      downloadMatrixContent: async () => ({ data: Buffer.from("img"), contentType: "image/jpeg" })
+      downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("img"), contentType: "image/jpeg" })
     })
   });
   const incoming = new ThreemaIncomingTextRouter({
@@ -298,7 +295,7 @@ test("dispatches management commands, Matrix text, and incoming Threema text thr
   );
 });
 
-test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient and routes incoming Threema to Matrix", async () => {
+void test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient and routes incoming Threema to Matrix", async () => {
   const intents = new RecordingIntentProvider();
   const portals = new InMemoryPortalStore();
   const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
@@ -319,9 +316,9 @@ test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient 
       botUserId: "@bridgebot:localhost",
       isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
       managementCommands: new ManagementCommandHandler({
-        clientForUser: async (matrixUserId) => {
+        clientForUser: (matrixUserId) => {
           assert.equal(matrixUserId, "@alice:localhost");
-          return client;
+          return Promise.resolve(client);
         },
         commandPrefix: "!threema",
         messenger
@@ -394,13 +391,13 @@ test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeClient 
   );
 });
 
-test("ignores bridge bot and ghost events before outgoing routing", async () => {
+void test("ignores bridge bot and ghost events before outgoing routing", async () => {
   const runtime = new MatrixAppServiceRuntime({
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
-      clientForUser: async () => {
-        throw new Error("not used");
+      clientForUser: () => {
+        return Promise.reject(new Error("not used"));
       },
       commandPrefix: "!threema",
       messenger: new MatrixAppServiceMessenger({
@@ -437,7 +434,7 @@ test("ignores bridge bot and ghost events before outgoing routing", async () => 
   );
 });
 
-test("rejects unauthorized users and reports outgoing delivery failures", async () => {
+void test("rejects unauthorized users and reports outgoing delivery failures", async () => {
   const intents = new RecordingIntentProvider();
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const runtime = new MatrixAppServiceRuntime({
@@ -446,7 +443,7 @@ test("rejects unauthorized users and reports outgoing delivery failures", async 
     isAllowedUser: (matrixUserId) => matrixUserId === "@alice:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
-      clientForUser: async () => new FakeTextClient(),
+      clientForUser: () => Promise.resolve(new FakeTextClient()),
       commandPrefix: "!threema",
       messenger
     }),
@@ -485,7 +482,7 @@ test("rejects unauthorized users and reports outgoing delivery failures", async 
   ]);
 });
 
-test("routes Matrix m.image events to Threema media sending", async () => {
+void test("routes Matrix m.image events to Threema media sending", async () => {
   const clients = new FakeClientRegistry();
   const client = new FakeTextClient();
   const portals = new InMemoryPortalStore();
@@ -503,18 +500,18 @@ test("routes Matrix m.image events to Threema media sending", async () => {
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
-      clientForUser: async () => client,
+      clientForUser: () => Promise.resolve(client),
       commandPrefix: "!threema",
       messenger: {
-        async sendNotice() {},
-        async sendImage() {}
+        sendNotice: () => Promise.resolve(),
+        sendImage: () => Promise.resolve()
       }
     }),
     outgoingText: new AppServiceTextMessageRouter({
       clients,
       events,
       portals,
-      downloadMatrixContent: async () => ({ data: Buffer.from("img"), contentType: "image/jpeg" })
+      downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("img"), contentType: "image/jpeg" })
     })
   });
 
@@ -546,16 +543,18 @@ test("routes Matrix m.image events to Threema media sending", async () => {
   ]);
 });
 
-test("consumes management command failures instead of forwarding them to Threema", async () => {
+void test("consumes management command failures instead of forwarding them to Threema", async () => {
   const forbiddenMessenger = {
-    async sendNotice(): Promise<void> {
-      throw Object.assign(new Error("You are not invited to this room."), {
-        errcode: "M_FORBIDDEN",
-        statusCode: 403
-      });
+    sendNotice(): Promise<void> {
+      return Promise.reject(
+        Object.assign(new Error("You are not invited to this room."), {
+          errcode: "M_FORBIDDEN",
+          statusCode: 403
+        })
+      );
     },
-    async sendImage(): Promise<void> {
-      throw new Error("not used");
+    sendImage(): Promise<void> {
+      return Promise.reject(new Error("not used"));
     }
   };
   const clients = new FakeClientRegistry();
@@ -576,7 +575,7 @@ test("consumes management command failures instead of forwarding them to Threema
     failureMessenger: forbiddenMessenger,
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
-      clientForUser: async () => client,
+      clientForUser: () => Promise.resolve(client),
       commandPrefix: "!threema",
       messenger: forbiddenMessenger
     }),
@@ -596,7 +595,7 @@ test("consumes management command failures instead of forwarding them to Threema
   assert.deepEqual(client.sentTexts, []);
 });
 
-test("creates a Matrix AppService registration template for bridge bot and ghost users", () => {
+void test("creates a Matrix AppService registration template for bridge bot and ghost users", () => {
   const registration = createMatrixAppServiceRegistration({
     id: "matrix-threema-bridge",
     homeserverToken: "hs-secret",
@@ -625,7 +624,7 @@ test("creates a Matrix AppService registration template for bridge bot and ghost
   assert.match(createMatrixAppServiceRegistrationYaml(registrationFromOptions()), /sender_localpart: threemabridge/);
 });
 
-test("adapts matrix-appservice-bridge events into the runtime controller", async () => {
+void test("adapts matrix-appservice-bridge events into the runtime controller", async () => {
   const intents = new RecordingIntentProvider();
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const portals = new InMemoryPortalStore();
@@ -644,7 +643,7 @@ test("adapts matrix-appservice-bridge events into the runtime controller", async
     botUserId: "@bridgebot:localhost",
     isGhostUser: () => false,
     managementCommands: new ManagementCommandHandler({
-      clientForUser: async () => new FakeTextClient(),
+      clientForUser: () => Promise.resolve(new FakeTextClient()),
       commandPrefix: "!threema",
       messenger
     }),

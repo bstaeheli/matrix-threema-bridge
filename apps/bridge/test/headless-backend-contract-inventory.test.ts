@@ -8,7 +8,7 @@ import {
   inspectHeadlessBackendContracts
 } from "../src/threema/HeadlessBackendContractInventory.js";
 
-test("extracts readonly members from upstream TypeScript interfaces", () => {
+void test("extracts readonly members from upstream TypeScript interfaces", () => {
   assert.deepEqual(
     extractReadonlyInterfaceMembers(
       `
@@ -23,7 +23,7 @@ test("extracts readonly members from upstream TypeScript interfaces", () => {
   );
 });
 
-test("inspects headless Backend.createFromKeyStorage contracts", async () => {
+void test("inspects headless Backend.createFromKeyStorage contracts", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-contracts-"));
 
   try {

@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
-import {
-  AppServiceTextMessageRouter,
-  MatrixEventOwnershipError
-} from "../src/matrix/AppServiceTextMessageRouter.js";
+import { AppServiceTextMessageRouter, MatrixEventOwnershipError } from "../src/matrix/AppServiceTextMessageRouter.js";
 import {
   MatrixAppServiceMessenger,
   MatrixAppServiceRoomService,
@@ -18,10 +15,7 @@ import {
   type MatrixUploadContentOptions
 } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
-import {
-  BridgeSessionManager,
-  BridgeSessionOwnershipError
-} from "../src/session/BridgeSessionManager.js";
+import { BridgeSessionManager, BridgeSessionOwnershipError } from "../src/session/BridgeSessionManager.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
@@ -44,30 +38,25 @@ class RecordingIntent implements MatrixAppServiceIntent {
   public readonly createdRooms: MatrixCreateRoomOptions[] = [];
   public readonly uploads: Array<{ readonly data: string; readonly options: MatrixUploadContentOptions }> = [];
 
-  public constructor(
-    private readonly counters: { eventId: number; roomId: number; uploadId: number }
-  ) {}
+  public constructor(private readonly counters: { eventId: number; roomId: number; uploadId: number }) {}
 
-  public async sendEvent(
+  public sendEvent(
     roomId: string,
     eventType: string,
     content: MatrixEventContent
   ): Promise<{ readonly event_id: string }> {
     this.sentEvents.push({ roomId, eventType, content });
-    return { event_id: `$${this.counters.eventId++}:${roomId}` };
+    return Promise.resolve({ event_id: `$${this.counters.eventId++}:${roomId}` });
   }
 
-  public async createRoom(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }> {
+  public createRoom(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }> {
     this.createdRooms.push(options);
-    return { room_id: `!room-${this.counters.roomId++}:localhost` };
+    return Promise.resolve({ room_id: `!room-${this.counters.roomId++}:localhost` });
   }
 
-  public async uploadContent(
-    data: string,
-    options: MatrixUploadContentOptions
-  ): Promise<{ readonly content_uri: string }> {
+  public uploadContent(data: string, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }> {
     this.uploads.push({ data, options });
-    return { content_uri: `mxc://localhost/upload-${this.counters.uploadId++}` };
+    return Promise.resolve({ content_uri: `mxc://localhost/upload-${this.counters.uploadId++}` });
   }
 }
 
@@ -92,33 +81,36 @@ class FakeSessionClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
   public readonly sentMedia: SendMediaMessageOptions[] = [];
 
-  public constructor(private readonly profileDir: string, private readonly messagePrefix: string) {}
+  public constructor(
+    private readonly profileDir: string,
+    private readonly messagePrefix: string
+  ) {}
 
-  public async hasIdentity(): Promise<boolean> {
-    return true;
+  public hasIdentity(): Promise<boolean> {
+    return Promise.resolve(true);
   }
 
-  public async loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
+  public loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
     this.loadCalls.push(options);
-    return { profileDir: this.profileDir };
+    return Promise.resolve({ profileDir: this.profileDir });
   }
 
-  public async startPairing(_options: StartPairingOptions) {
-    return { profileDir: this.profileDir, states: [] };
+  public startPairing(_options: StartPairingOptions) {
+    return Promise.resolve({ profileDir: this.profileDir, states: [] });
   }
 
-  public async sendTextMessage(options: SendTextMessageOptions) {
+  public sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
-    return { threemaMessageId: `${this.messagePrefix}-${this.sentTexts.length}` };
+    return Promise.resolve({ threemaMessageId: `${this.messagePrefix}-${this.sentTexts.length}` });
   }
 
-  public async sendMediaMessage(options: SendMediaMessageOptions) {
+  public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
-    return { threemaMessageId: `${this.messagePrefix}-media-${this.sentMedia.length}` };
+    return Promise.resolve({ threemaMessageId: `${this.messagePrefix}-media-${this.sentMedia.length}` });
   }
 }
 
-test("proves G6 multi-user isolation across session ownership, portal routing, incoming ghosts, and event recording", async () => {
+void test("proves G6 multi-user isolation across session ownership, portal routing, incoming ghosts, and event recording", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   const aliceLogin = await logins.createUserLogin({
     ownerMatrixUserId: "@alice:localhost",
@@ -139,7 +131,7 @@ test("proves G6 multi-user isolation across session ownership, portal routing, i
       sessionClients.set(login.loginId, client);
       return client;
     },
-    keyStoragePasswordForLogin: async (login) => `password:${login.loginId}`
+    keyStoragePasswordForLogin: (login) => Promise.resolve(`password:${login.loginId}`)
   });
 
   const startedSessions = await sessions.startStoredSessions();

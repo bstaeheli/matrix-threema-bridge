@@ -24,10 +24,7 @@ export async function inspectHeadlessBackendContracts(upstreamRoot: string): Pro
   const factoryMethods = extractReadonlyInterfaceMembers(backendSource, "FactoriesForBackend");
   const frontendServiceMembers = extractReadonlyInterfaceMembers(servicesSource, "ServicesForBackendController");
   const loadingStateSetupMembers = extractReadonlyInterfaceMembers(backendSource, "LoadingStateSetup");
-  const certificatePinRecoveryMembers = extractReadonlyInterfaceMembers(
-    backendSource,
-    "CertificatePinRecoveryHandle"
-  );
+  const certificatePinRecoveryMembers = extractReadonlyInterfaceMembers(backendSource, "CertificatePinRecoveryHandle");
 
   return {
     backendInitMembers,

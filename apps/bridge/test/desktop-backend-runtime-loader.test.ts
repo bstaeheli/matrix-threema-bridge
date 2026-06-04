@@ -8,7 +8,7 @@ import {
   extractAliasImportSpecifiers
 } from "../src/threema/DesktopBackendRuntimeLoader.js";
 
-test("extracts Desktop alias import specifiers", () => {
+void test("extracts Desktop alias import specifiers", () => {
   assert.deepEqual(
     extractAliasImportSpecifiers(`
       import { Backend } from "~/common/dom/backend";
@@ -19,7 +19,7 @@ test("extracts Desktop alias import specifiers", () => {
   );
 });
 
-test("probes backend worker entrypoint with Desktop aliases and import.meta.env defines", async () => {
+void test("probes backend worker entrypoint with Desktop aliases and import.meta.env defines", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-runtime-loader-"));
 
   try {
@@ -61,7 +61,7 @@ test("probes backend worker entrypoint with Desktop aliases and import.meta.env 
   }
 });
 
-test("probes factory wiring entrypoint with nested import.meta.env defines", async () => {
+void test("probes factory wiring entrypoint with nested import.meta.env defines", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-loader-"));
   const factoryEntrypoint = path.join(
     upstreamRoot,

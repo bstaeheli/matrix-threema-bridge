@@ -17,10 +17,7 @@ export interface HeadlessEndpoint {
     listener: HeadlessEndpointEventListener,
     options?: { readonly once?: boolean }
   ) => void;
-  readonly removeEventListener: (
-    type: "message" | "messageerror",
-    listener: HeadlessEndpointEventListener
-  ) => void;
+  readonly removeEventListener: (type: "message" | "messageerror", listener: HeadlessEndpointEventListener) => void;
   readonly start: () => void;
   readonly close: () => void;
 }
@@ -150,10 +147,7 @@ class MutableHeadlessEndpoint implements HeadlessEndpoint {
     this.#listeners.add(listener);
   }
 
-  public removeEventListener(
-    type: "message" | "messageerror",
-    listener: HeadlessEndpointEventListener
-  ): void {
+  public removeEventListener(type: "message" | "messageerror", listener: HeadlessEndpointEventListener): void {
     if (type === "message") {
       this.#listeners.delete(listener);
     }

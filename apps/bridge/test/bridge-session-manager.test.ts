@@ -20,39 +20,40 @@ class FakeSessionClient implements ThreemaBridgeClient {
 
   public constructor(private readonly identityExists: boolean) {}
 
-  public async hasIdentity(): Promise<boolean> {
-    return this.identityExists;
+  public hasIdentity(): Promise<boolean> {
+    return Promise.resolve(this.identityExists);
   }
 
-  public async loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
+  public loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity> {
     this.loadCalls.push(options);
-    return { profileDir: "profiles/fake" };
+    return Promise.resolve({ profileDir: "profiles/fake" });
   }
 
-  public async startPairing(_options: StartPairingOptions) {
-    throw new Error("not used");
+  public startPairing(_options: StartPairingOptions) {
+    return Promise.reject(new Error("not used"));
   }
 
-  public async sendTextMessage(options: SendTextMessageOptions) {
+  public sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
-    return { threemaMessageId: `msg-${this.sentTexts.length}` };
+    return Promise.resolve({ threemaMessageId: `msg-${this.sentTexts.length}` });
   }
 
-  public async sendMediaMessage(options: SendMediaMessageOptions) {
+  public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
-    return { threemaMessageId: `media-${this.sentMedia.length}` };
+    return Promise.resolve({ threemaMessageId: `media-${this.sentMedia.length}` });
   }
 
-  public async backfillMessagesSince() {
-    return [];
+  public backfillMessagesSince() {
+    return Promise.resolve([]);
   }
 
-  public async disconnect(): Promise<void> {
+  public disconnect(): Promise<void> {
     this.disconnectCalls += 1;
+    return Promise.resolve();
   }
 }
 
-test("manages one runtime session per Matrix-owned login", async () => {
+void test("manages one runtime session per Matrix-owned login", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   const aliceLogin = await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const bobLogin = await logins.createUserLogin({ ownerMatrixUserId: "@bob:localhost", loginId: "bob-login" });
@@ -64,7 +65,7 @@ test("manages one runtime session per Matrix-owned login", async () => {
       clients.set(login.loginId, client);
       return client;
     },
-    keyStoragePasswordForLogin: async (login) => `password:${login.loginId}`
+    keyStoragePasswordForLogin: (login) => Promise.resolve(`password:${login.loginId}`)
   });
 
   const aliceStatus = await manager.startSession("@alice:localhost", aliceLogin.loginId);
@@ -78,7 +79,7 @@ test("manages one runtime session per Matrix-owned login", async () => {
   await assert.rejects(manager.getClient("@alice:localhost", "bob-login"), BridgeSessionOwnershipError);
 });
 
-test("reports created, stopped, and error session states", async () => {
+void test("reports created, stopped, and error session states", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const manager = new BridgeSessionManager({
@@ -94,20 +95,20 @@ test("reports created, stopped, and error session states", async () => {
   const failingManager = new BridgeSessionManager({
     logins,
     clientFactory: () => ({
-      async hasIdentity() {
-        return true;
+      hasIdentity() {
+        return Promise.resolve(true);
       },
-      async loadExistingIdentity() {
-        throw new Error("keystorage failed");
+      loadExistingIdentity() {
+        return Promise.reject(new Error("keystorage failed"));
       },
-      async startPairing() {
-        throw new Error("not used");
+      startPairing() {
+        return Promise.reject(new Error("not used"));
       },
-      async sendTextMessage() {
-        throw new Error("not used");
+      sendTextMessage() {
+        return Promise.reject(new Error("not used"));
       },
-      async sendMediaMessage() {
-        throw new Error("not used");
+      sendMediaMessage() {
+        return Promise.reject(new Error("not used"));
       }
     })
   });
@@ -118,7 +119,7 @@ test("reports created, stopped, and error session states", async () => {
   assert.equal(status?.lastError, "keystorage failed");
 });
 
-test("restores paired sessions at startup and stops runtime sessions on shutdown", async () => {
+void test("restores paired sessions at startup and stops runtime sessions on shutdown", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   const aliceLogin = await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const bobLogin = await logins.createUserLogin({ ownerMatrixUserId: "@bob:localhost", loginId: "bob-login" });
@@ -145,7 +146,7 @@ test("restores paired sessions at startup and stops runtime sessions on shutdown
   );
 });
 
-test("stopSession disconnects the client and evicts the session so the next start is fresh", async () => {
+void test("stopSession disconnects the client and evicts the session so the next start is fresh", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const clients: FakeSessionClient[] = [];
@@ -171,7 +172,7 @@ test("stopSession disconnects the client and evicts the session so the next star
   assert.equal(clients[1]?.loadCalls.length, 1);
 });
 
-test("reconnectSession disconnects the old client and builds a new one", async () => {
+void test("reconnectSession disconnects the old client and builds a new one", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const clients: FakeSessionClient[] = [];
@@ -193,32 +194,32 @@ test("reconnectSession disconnects the old client and builds a new one", async (
   assert.equal(clients[1]?.disconnectCalls, 0);
 });
 
-test("stopAllSessions stays robust when a client disconnect throws", async () => {
+void test("stopAllSessions stays robust when a client disconnect throws", async () => {
   const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" });
   const manager = new BridgeSessionManager({
     logins,
     clientFactory: () => ({
-      async hasIdentity() {
-        return true;
+      hasIdentity() {
+        return Promise.resolve(true);
       },
-      async loadExistingIdentity() {
-        return { profileDir: "profiles/fake" };
+      loadExistingIdentity() {
+        return Promise.resolve({ profileDir: "profiles/fake" });
       },
-      async startPairing() {
-        throw new Error("not used");
+      startPairing() {
+        return Promise.reject(new Error("not used"));
       },
-      async sendTextMessage() {
-        throw new Error("not used");
+      sendTextMessage() {
+        return Promise.reject(new Error("not used"));
       },
-      async sendMediaMessage() {
-        throw new Error("not used");
+      sendMediaMessage() {
+        return Promise.reject(new Error("not used"));
       },
-      async backfillMessagesSince() {
-        return [];
+      backfillMessagesSince() {
+        return Promise.resolve([]);
       },
-      async disconnect() {
-        throw new Error("disconnect failed");
+      disconnect() {
+        return Promise.reject(new Error("disconnect failed"));
       }
     })
   });
@@ -233,7 +234,7 @@ test("stopAllSessions stays robust when a client disconnect throws", async () =>
   assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "stopped");
 });
 
-test("runs graceful shutdown tasks in reverse order and reports failures", async () => {
+void test("runs graceful shutdown tasks in reverse order and reports failures", async () => {
   const shutdown = new GracefulShutdown();
   const calls: string[] = [];
   shutdown.addTask({
@@ -255,8 +256,5 @@ test("runs graceful shutdown tasks in reverse order and reports failures", async
     { taskName: "first", ok: true }
   ]);
   assert.deepEqual(calls, ["second", "first"]);
-  assert.throws(
-    () => shutdown.addTask({ name: "late", run: () => undefined }),
-    /Cannot add shutdown tasks/
-  );
+  assert.throws(() => shutdown.addTask({ name: "late", run: () => undefined }), /Cannot add shutdown tasks/);
 });

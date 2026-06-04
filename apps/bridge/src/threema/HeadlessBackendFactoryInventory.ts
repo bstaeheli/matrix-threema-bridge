@@ -61,15 +61,7 @@ const requiredFactorySources: readonly RequiredFactorySource[] = [
   {
     member: "FactoriesForBackend.tempFileStorage",
     implementation: "TempFileSystemFileStorage",
-    sourcePath: path.join(
-      "apps",
-      "desktop",
-      "src",
-      "common",
-      "node",
-      "file-storage",
-      "temp-system-file-storage.ts"
-    ),
+    sourcePath: path.join("apps", "desktop", "src", "common", "node", "file-storage", "temp-system-file-storage.ts"),
     sourceMarkers: [/class\s+TempFileSystemFileStorage/],
     wiringMarkers: [/tempFileStorage:\s*\(/, /new\s+TempFileSystemFileStorage/]
   }
@@ -128,9 +120,7 @@ function missingPatternDescriptions(
   patterns: readonly RegExp[],
   source: string
 ): readonly string[] {
-  return patterns
-    .filter((pattern) => !pattern.test(source))
-    .map((pattern) => `${kind} marker ${pattern.toString()}`);
+  return patterns.filter((pattern) => !pattern.test(source)).map((pattern) => `${kind} marker ${pattern.toString()}`);
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

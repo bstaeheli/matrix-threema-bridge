@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { inspectUpstreamDesktopDependencySetup } from "../src/threema/UpstreamDesktopDependencySetup.js";
 
-test("reports a safe upstream Desktop dependency setup command and prerequisites", async () => {
+void test("reports a safe upstream Desktop dependency setup command and prerequisites", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-dependency-setup-"));
 
   try {
@@ -40,7 +40,7 @@ test("reports a safe upstream Desktop dependency setup command and prerequisites
   }
 });
 
-test("blocks unsafe upstream dependency installation when the checkout or toolchain is incomplete", async () => {
+void test("blocks unsafe upstream dependency installation when the checkout or toolchain is incomplete", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-dependency-setup-blocked-"));
 
   try {

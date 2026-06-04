@@ -11,7 +11,9 @@ globalThis.WebSocket = class PatchedWebSocket extends OriginalWebSocket {
     super(url, protocols);
     this.addEventListener("open", () => console.log(`[WS] ✅ Connected: ${urlStr.slice(0, 80)}`));
     this.addEventListener("error", () => console.log(`[WS] ❌ Error: ${urlStr.slice(0, 80)}`));
-    this.addEventListener("close", (e: any) => console.log(`[WS] Closed: code=${e.code} reason=${e.reason} url=${urlStr.slice(0, 80)}`));
+    this.addEventListener("close", (e: any) =>
+      console.log(`[WS] Closed: code=${e.code} reason=${e.reason} url=${urlStr.slice(0, 80)}`)
+    );
   }
 } as any;
 
@@ -43,7 +45,10 @@ async function main() {
     });
 
     console.log("\n✅ PAIRING SUCCESSFUL!");
-    console.log("Result:", JSON.stringify(result, (_, v) => typeof v === "bigint" ? v.toString() : v, 2));
+    console.log(
+      "Result:",
+      JSON.stringify(result, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2)
+    );
   } catch (error: any) {
     console.error("\n❌ PAIRING FAILED!");
     console.error("Error:", error?.message ?? error);
@@ -54,4 +59,4 @@ async function main() {
   }
 }
 
-main();
+void main();

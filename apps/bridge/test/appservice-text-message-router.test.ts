@@ -20,26 +20,26 @@ class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
   public readonly sentMedia: SendMediaMessageOptions[] = [];
 
-  public async hasIdentity(): Promise<boolean> {
-    return true;
+  public hasIdentity(): Promise<boolean> {
+    return Promise.resolve(true);
   }
 
-  public async loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
-    return { profileDir: "profiles/fake" };
+  public loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
+    return Promise.resolve({ profileDir: "profiles/fake" });
   }
 
-  public async startPairing() {
-    return { profileDir: "profiles/fake", states: [] };
+  public startPairing() {
+    return Promise.resolve({ profileDir: "profiles/fake", states: [] });
   }
 
-  public async sendTextMessage(options: SendTextMessageOptions) {
+  public sendTextMessage(options: SendTextMessageOptions) {
     this.sentTexts.push(options);
-    return { threemaMessageId: `threema-${this.sentTexts.length}` };
+    return Promise.resolve({ threemaMessageId: `threema-${this.sentTexts.length}` });
   }
 
-  public async sendMediaMessage(options: SendMediaMessageOptions) {
+  public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
-    return { threemaMessageId: `threema-media-${this.sentMedia.length}` };
+    return Promise.resolve({ threemaMessageId: `threema-media-${this.sentMedia.length}` });
   }
 }
 
@@ -51,17 +51,17 @@ class FakeClientRegistry implements ThreemaClientRegistry {
     this.#clients.set(`${ownerMatrixUserId}\0${loginId}`, client);
   }
 
-  public async getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
+  public getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
     this.lookups.push({ ownerMatrixUserId, loginId });
     const client = this.#clients.get(`${ownerMatrixUserId}\0${loginId}`);
     if (client === undefined) {
-      throw new Error(`Missing fake client for ${ownerMatrixUserId}/${loginId}`);
+      return Promise.reject(new Error(`Missing fake client for ${ownerMatrixUserId}/${loginId}`));
     }
-    return client;
+    return Promise.resolve(client);
   }
 }
 
-test("routes Matrix text only through the owning login client and records event mapping", async () => {
+void test("routes Matrix text only through the owning login client and records event mapping", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -109,7 +109,7 @@ test("routes Matrix text only through the owning login client and records event 
   );
 });
 
-test("rejects cross-user Matrix events before reaching any Threema client", async () => {
+void test("rejects cross-user Matrix events before reaching any Threema client", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -138,7 +138,7 @@ test("rejects cross-user Matrix events before reaching any Threema client", asyn
   assert.deepEqual(await events.listEvents(), []);
 });
 
-test("rejects Matrix text events for unknown rooms", async () => {
+void test("rejects Matrix text events for unknown rooms", async () => {
   const router = new AppServiceTextMessageRouter({
     clients: new FakeClientRegistry(),
     events: new InMemoryBridgeEventStore(),
@@ -156,7 +156,7 @@ test("rejects Matrix text events for unknown rooms", async () => {
   );
 });
 
-test("routes Matrix image messages to Threema media sending", async () => {
+void test("routes Matrix image messages to Threema media sending", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -173,10 +173,11 @@ test("routes Matrix image messages to Threema media sending", async () => {
     clients,
     events,
     portals,
-    downloadMatrixContent: async () => ({
-      data: Buffer.from("img"),
-      contentType: "image/jpeg"
-    })
+    downloadMatrixContent: () =>
+      Promise.resolve({
+        data: Buffer.from("img"),
+        contentType: "image/jpeg"
+      })
   });
 
   const result = await router.routeMatrixEvent({
@@ -219,7 +220,7 @@ test("routes Matrix image messages to Threema media sending", async () => {
   );
 });
 
-test("rejects unsupported Matrix message types", async () => {
+void test("rejects unsupported Matrix message types", async () => {
   const portals = new InMemoryPortalStore();
   const clients = new FakeClientRegistry();
   clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
@@ -247,7 +248,7 @@ test("rejects unsupported Matrix message types", async () => {
   );
 });
 
-test("routes Matrix m.file messages to Threema file sending", async () => {
+void test("routes Matrix m.file messages to Threema file sending", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -264,10 +265,11 @@ test("routes Matrix m.file messages to Threema file sending", async () => {
     clients,
     events,
     portals,
-    downloadMatrixContent: async () => ({
-      data: Buffer.from("pdfcontent"),
-      contentType: "application/pdf"
-    })
+    downloadMatrixContent: () =>
+      Promise.resolve({
+        data: Buffer.from("pdfcontent"),
+        contentType: "application/pdf"
+      })
   });
 
   const result = await router.routeMatrixEvent({
@@ -288,7 +290,7 @@ test("routes Matrix m.file messages to Threema file sending", async () => {
   assert.deepEqual(client.sentMedia[0]?.media.fileName, "document.pdf");
 });
 
-test("routes Matrix m.video messages to Threema file sending", async () => {
+void test("routes Matrix m.video messages to Threema file sending", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -305,10 +307,11 @@ test("routes Matrix m.video messages to Threema file sending", async () => {
     clients,
     events,
     portals,
-    downloadMatrixContent: async () => ({
-      data: Buffer.from("videodata"),
-      contentType: "video/mp4"
-    })
+    downloadMatrixContent: () =>
+      Promise.resolve({
+        data: Buffer.from("videodata"),
+        contentType: "video/mp4"
+      })
   });
 
   const result = await router.routeMatrixEvent({
@@ -328,7 +331,7 @@ test("routes Matrix m.video messages to Threema file sending", async () => {
   assert.deepEqual(client.sentMedia[0]?.media.mimeType, "video/mp4");
 });
 
-test("routes Matrix m.audio messages to Threema file sending", async () => {
+void test("routes Matrix m.audio messages to Threema file sending", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -345,10 +348,11 @@ test("routes Matrix m.audio messages to Threema file sending", async () => {
     clients,
     events,
     portals,
-    downloadMatrixContent: async () => ({
-      data: Buffer.from("audiodata"),
-      contentType: "audio/ogg"
-    })
+    downloadMatrixContent: () =>
+      Promise.resolve({
+        data: Buffer.from("audiodata"),
+        contentType: "audio/ogg"
+      })
   });
 
   const result = await router.routeMatrixEvent({
@@ -368,7 +372,7 @@ test("routes Matrix m.audio messages to Threema file sending", async () => {
   assert.deepEqual(client.sentMedia[0]?.media.mimeType, "audio/ogg");
 });
 
-test("includes caption when filename differs from body in image messages", async () => {
+void test("includes caption when filename differs from body in image messages", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -385,10 +389,11 @@ test("includes caption when filename differs from body in image messages", async
     clients,
     events,
     portals,
-    downloadMatrixContent: async () => ({
-      data: Buffer.from("img"),
-      contentType: "image/png"
-    })
+    downloadMatrixContent: () =>
+      Promise.resolve({
+        data: Buffer.from("img"),
+        contentType: "image/png"
+      })
   });
 
   await router.routeMatrixEvent({
@@ -408,7 +413,7 @@ test("includes caption when filename differs from body in image messages", async
   assert.equal(client.sentMedia[0]?.media.fileName, "sunset.png");
 });
 
-test("rejects media messages without an mxc URL", async () => {
+void test("rejects media messages without an mxc URL", async () => {
   const portals = new InMemoryPortalStore();
   const clients = new FakeClientRegistry();
   clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
@@ -423,7 +428,7 @@ test("rejects media messages without an mxc URL", async () => {
     clients,
     events: new InMemoryBridgeEventStore(),
     portals,
-    downloadMatrixContent: async () => ({ data: Buffer.from("x"), contentType: "image/jpeg" })
+    downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("x"), contentType: "image/jpeg" })
   });
 
   await assert.rejects(
@@ -437,7 +442,7 @@ test("rejects media messages without an mxc URL", async () => {
   );
 });
 
-test("rejects media messages when downloader is not configured", async () => {
+void test("rejects media messages when downloader is not configured", async () => {
   const portals = new InMemoryPortalStore();
   const clients = new FakeClientRegistry();
   clients.addClient("@alice:localhost", "alice-login", new FakeTextClient());
@@ -466,7 +471,7 @@ test("rejects media messages when downloader is not configured", async () => {
   );
 });
 
-test("routes text message to a group portal via conversationId", async () => {
+void test("routes text message to a group portal via conversationId", async () => {
   const fakeClient = new FakeTextClient();
   const clients = new FakeClientRegistry();
   clients.addClient("@alice:localhost", "login-1", fakeClient);
@@ -499,7 +504,7 @@ test("routes text message to a group portal via conversationId", async () => {
   assert.equal(fakeClient.sentTexts[0]!.text, "Hello group!");
 });
 
-test("redelivery with the same eventId is deduplicated and sends to Threema exactly once", async () => {
+void test("redelivery with the same eventId is deduplicated and sends to Threema exactly once", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
@@ -532,33 +537,33 @@ test("redelivery with the same eventId is deduplicated and sends to Threema exac
   assert.equal(client.sentTexts.length, 1, "Threema send happens exactly once across redeliveries");
 });
 
-test("a send failure releases the claim so a subsequent delivery re-sends", async () => {
+void test("a send failure releases the claim so a subsequent delivery re-sends", async () => {
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
   const clients = new FakeClientRegistry();
 
   let failNext = true;
   const flakyClient: ThreemaBridgeClient = {
-    async hasIdentity() {
-      return true;
+    hasIdentity() {
+      return Promise.resolve(true);
     },
-    async loadExistingIdentity() {
-      return { profileDir: "profiles/fake" } as LoadedThreemaIdentity;
+    loadExistingIdentity() {
+      return Promise.resolve({ profileDir: "profiles/fake" } as LoadedThreemaIdentity);
     },
-    async startPairing() {
-      return { profileDir: "profiles/fake", states: [] };
+    startPairing() {
+      return Promise.resolve({ profileDir: "profiles/fake", states: [] });
     },
     sentTexts: [] as SendTextMessageOptions[],
-    async sendTextMessage(options: SendTextMessageOptions) {
+    sendTextMessage(options: SendTextMessageOptions) {
       if (failNext) {
         failNext = false;
-        throw new Error("threema offline");
+        return Promise.reject(new Error("threema offline"));
       }
       (this.sentTexts as SendTextMessageOptions[]).push(options);
-      return { threemaMessageId: "threema-retry" };
+      return Promise.resolve({ threemaMessageId: "threema-retry" });
     },
-    async sendMediaMessage() {
-      throw new Error("unused");
+    sendMediaMessage() {
+      return Promise.reject(new Error("unused"));
     }
   } as unknown as ThreemaBridgeClient & { sentTexts: SendTextMessageOptions[] };
   clients.addClient("@alice:localhost", "alice-login", flakyClient);

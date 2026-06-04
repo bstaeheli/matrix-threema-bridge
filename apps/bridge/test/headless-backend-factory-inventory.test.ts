@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { inspectHeadlessBackendFactoryInventory } from "../src/threema/HeadlessBackendFactoryInventory.js";
 
-test("finds upstream Desktop factory delegation sources", async () => {
+void test("finds upstream Desktop factory delegation sources", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-inventory-"));
 
   try {
@@ -58,7 +58,10 @@ test("finds upstream Desktop factory delegation sources", async () => {
       "FactoriesForBackend.keyStorage",
       "FactoriesForBackend.tempFileStorage"
     ]);
-    assert.equal(inventory.sources.every((source) => source.canDelegateWithoutElectronUi), true);
+    assert.equal(
+      inventory.sources.every((source) => source.canDelegateWithoutElectronUi),
+      true
+    );
   } finally {
     await rm(upstreamRoot, { recursive: true, force: true });
   }

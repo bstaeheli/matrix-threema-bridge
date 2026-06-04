@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { HeadlessThreemaBackendHost } from "../src/threema/HeadlessThreemaBackendHost.js";
 import type { PairingState } from "../src/threema/ThreemaBridgeClient.js";
 
-test("preflight reports missing upstream files", async () => {
+void test("preflight reports missing upstream files", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "empty-threema-upstream-"));
 
   try {
@@ -23,7 +23,7 @@ test("preflight reports missing upstream files", async () => {
   }
 });
 
-test("preflight detects the current worker/proxy integration blockers", async () => {
+void test("preflight detects the current worker/proxy integration blockers", async () => {
   const upstreamRoot = await createMinimalUpstreamFixture();
 
   try {
@@ -78,7 +78,7 @@ test("preflight detects the current worker/proxy integration blockers", async ()
   }
 });
 
-test("loadExistingIdentity calls Backend.createFromKeyStorage through the headless runtime", async () => {
+void test("loadExistingIdentity calls Backend.createFromKeyStorage through the headless runtime", async () => {
   const upstreamRoot = await createMinimalUpstreamFixture();
 
   try {
@@ -92,7 +92,7 @@ test("loadExistingIdentity calls Backend.createFromKeyStorage through the headle
   }
 });
 
-test("startPairing calls Backend.createFromDeviceJoin through the headless runtime", async () => {
+void test("startPairing calls Backend.createFromDeviceJoin through the headless runtime", async () => {
   const upstreamRoot = await createMinimalUpstreamFixture();
 
   try {

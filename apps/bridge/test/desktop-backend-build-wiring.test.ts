@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { test } from "node:test";
-import {
-  createDesktopBackendBuildWiring,
-  extractImportMetaEnvKeys
-} from "../src/threema/DesktopBackendBuildWiring.js";
+import { createDesktopBackendBuildWiring, extractImportMetaEnvKeys } from "../src/threema/DesktopBackendBuildWiring.js";
 
-test("creates Desktop alias mappings for a headless bridge build", () => {
+void test("creates Desktop alias mappings for a headless bridge build", () => {
   const upstreamRoot = path.resolve("vendor", "threema-desktop");
   const wiring = createDesktopBackendBuildWiring(upstreamRoot);
 
@@ -20,20 +17,17 @@ test("creates Desktop alias mappings for a headless bridge build", () => {
   );
 });
 
-test("creates define entries for Desktop import.meta.env values", () => {
+void test("creates define entries for Desktop import.meta.env values", () => {
   const wiring = createDesktopBackendBuildWiring("upstream");
 
   assert.equal(wiring.importMetaEnv.BUILD_VARIANT, "consumer");
   assert.equal(wiring.importMetaEnv.BUILD_ENVIRONMENT, "sandbox");
-  assert.equal(wiring.define["import.meta.env.BUILD_VARIANT"], "\"consumer\"");
-  assert.equal(wiring.define["import.meta.env.KEY_STORAGE_PATH"], "[\"data\",\"keystorage.bin\"]");
-  assert.equal(
-    wiring.define["import.meta.env.LOG_PATH.BACKEND_WORKER"],
-    "[\"data\",\"debug-bw.log\"]"
-  );
+  assert.equal(wiring.define["import.meta.env.BUILD_VARIANT"], '"consumer"');
+  assert.equal(wiring.define["import.meta.env.KEY_STORAGE_PATH"], '["data","keystorage.bin"]');
+  assert.equal(wiring.define["import.meta.env.LOG_PATH.BACKEND_WORKER"], '["data","debug-bw.log"]');
 });
 
-test("extracts import.meta.env keys from Desktop source", () => {
+void test("extracts import.meta.env keys from Desktop source", () => {
   assert.deepEqual(
     extractImportMetaEnvKeys(`
       import.meta.env.BUILD_VARIANT;

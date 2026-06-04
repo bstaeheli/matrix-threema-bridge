@@ -58,8 +58,7 @@ export function createHeadlessBackendFactoryAdapterPlan(
   options: CreateHeadlessBackendFactoryAdapterPlanOptions
 ): HeadlessBackendFactoryAdapterPlan {
   const profileDir = path.resolve(options.profileDir);
-  const oldProfileDir =
-    options.oldProfileDir === undefined ? undefined : path.resolve(options.oldProfileDir);
+  const oldProfileDir = options.oldProfileDir === undefined ? undefined : path.resolve(options.oldProfileDir);
   const factorySources = new Map(options.factoryInventory.sources.map((source) => [source.member, source]));
   const pathConfig = createFactoryPathConfig(options.buildWiring, profileDir, oldProfileDir);
   const allowedProfileRoots = oldProfileDir === undefined ? [profileDir] : [profileDir, oldProfileDir];
@@ -85,8 +84,7 @@ export function createHeadlessBackendFactoryAdapterPlan(
   return {
     profileDir,
     oldProfileDir,
-    readyForAdapterImplementation:
-      blockers.length === 0 && members.every((member) => member.status === "ready"),
+    readyForAdapterImplementation: blockers.length === 0 && members.every((member) => member.status === "ready"),
     profileIsolationReady,
     runtimeDelegationReady,
     members,
@@ -190,10 +188,7 @@ function createFactoryMemberPlan(
   };
 }
 
-function createUpstreamFactoryProfilePaths(
-  member: string,
-  pathConfig: FactoryPathConfig
-): readonly string[] {
+function createUpstreamFactoryProfilePaths(member: string, pathConfig: FactoryPathConfig): readonly string[] {
   switch (member) {
     case "FactoriesForBackend.keyStorage":
       return compact([
@@ -213,10 +208,7 @@ function createUpstreamFactoryProfilePaths(
   }
 }
 
-function createUpstreamFactoryCreatedDirectories(
-  member: string,
-  pathConfig: FactoryPathConfig
-): readonly string[] {
+function createUpstreamFactoryCreatedDirectories(member: string, pathConfig: FactoryPathConfig): readonly string[] {
   switch (member) {
     case "FactoriesForBackend.keyStorage":
       return compact([
@@ -232,16 +224,15 @@ function createUpstreamFactoryCreatedDirectories(
   }
 }
 
-function createSourceBlockers(
-  member: string,
-  source: HeadlessBackendFactorySource | undefined
-): readonly string[] {
+function createSourceBlockers(member: string, source: HeadlessBackendFactorySource | undefined): readonly string[] {
   if (source === undefined) {
     return [`${member} has no upstream factory inventory entry.`];
   }
 
   return [
-    ...(source.available ? [] : [`${member} is missing upstream source or wiring markers: ${source.missingMarkers.join(", ")}`]),
+    ...(source.available
+      ? []
+      : [`${member} is missing upstream source or wiring markers: ${source.missingMarkers.join(", ")}`]),
     ...(source.canDelegateWithoutElectronUi
       ? []
       : [`${member} still depends on Electron UI and cannot be delegated from a headless adapter.`])

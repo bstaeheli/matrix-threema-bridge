@@ -31,9 +31,7 @@ export class InMemoryUserLoginStore implements UserLoginStore {
   }
 
   public async getDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin | undefined> {
-    return Array.from(this.#logins.values()).find(
-      (login) => login.ownerMatrixUserId === ownerMatrixUserId
-    );
+    return Array.from(this.#logins.values()).find((login) => login.ownerMatrixUserId === ownerMatrixUserId);
   }
 
   public async listUserLogins(ownerMatrixUserId?: string): Promise<readonly UserLogin[]> {

@@ -55,7 +55,8 @@ export class SqlRemoteUserStore implements RemoteUserStore {
       loginId: input.loginId,
       threemaIdentity: input.threemaIdentity,
       matrixUserId:
-        input.matrixUserId ?? existing?.matrixUserId ??
+        input.matrixUserId ??
+        existing?.matrixUserId ??
         createGhostMatrixUserId(input.threemaIdentity, this.#homeserverDomain),
       displayName: input.displayName ?? existing?.displayName,
       avatarHash: input.avatarHash ?? existing?.avatarHash,

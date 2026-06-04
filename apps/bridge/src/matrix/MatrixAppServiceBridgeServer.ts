@@ -1,9 +1,4 @@
-import {
-  Bridge,
-  type BridgeOpts,
-  type Request as MatrixBridgeRequest,
-  type WeakEvent
-} from "matrix-appservice-bridge";
+import { Bridge, type BridgeOpts, type Request as MatrixBridgeRequest, type WeakEvent } from "matrix-appservice-bridge";
 import type { MatrixAppServiceRuntime, MatrixAppServiceMessageEvent } from "./MatrixAppServiceRuntime.js";
 
 export interface MatrixAppServiceBridgeServerOptions {
@@ -36,7 +31,7 @@ export function createMatrixAppServiceBridgeOptions(options: MatrixAppServiceBri
           return;
         }
 
-        request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
+        void request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
       }
     }
   };
@@ -46,10 +41,12 @@ export function createMatrixAppServiceBridge(options: MatrixAppServiceBridgeServ
   return new Bridge(createMatrixAppServiceBridgeOptions(options));
 }
 
-export async function runMatrixAppServiceBridge(options: MatrixAppServiceBridgeServerOptions & {
-  readonly port: number;
-  readonly hostname?: string;
-}): Promise<Bridge> {
+export async function runMatrixAppServiceBridge(
+  options: MatrixAppServiceBridgeServerOptions & {
+    readonly port: number;
+    readonly hostname?: string;
+  }
+): Promise<Bridge> {
   // We need the bridge reference for auto-join, but the bridge needs the controller.
   // Solution: use a deferred reference in the controller closure.
   let bridgeRef: Bridge | undefined;
@@ -71,9 +68,9 @@ export async function runMatrixAppServiceBridge(options: MatrixAppServiceBridgeS
         // Auto-join rooms when a bridge-managed user (ghost or bot) is invited.
         // Do NOT auto-join real Matrix users — they must accept invites themselves.
         if (event.type === "m.room.member" && event.content["membership"] === "invite" && bridgeRef !== undefined) {
-          const target = event.state_key as string | undefined;
+          const target = event.state_key;
           if (target !== undefined && (options.isBridgeManagedUser?.(target) ?? true)) {
-            request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
+            void request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
             return;
           }
         }
@@ -84,7 +81,7 @@ export async function runMatrixAppServiceBridge(options: MatrixAppServiceBridgeS
           return;
         }
 
-        request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
+        void request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
       }
     }
   };

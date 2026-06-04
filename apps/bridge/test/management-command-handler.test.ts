@@ -17,12 +17,14 @@ class RecordingMessenger implements ManagementMessenger {
   public readonly notices: { readonly roomId: string; readonly body: string }[] = [];
   public readonly images: { readonly roomId: string; readonly image: ManagementImageMessage }[] = [];
 
-  public async sendNotice(roomId: string, body: string): Promise<void> {
+  public sendNotice(roomId: string, body: string): Promise<void> {
     this.notices.push({ roomId, body });
+    return Promise.resolve();
   }
 
-  public async sendImage(roomId: string, image: ManagementImageMessage): Promise<void> {
+  public sendImage(roomId: string, image: ManagementImageMessage): Promise<void> {
     this.images.push({ roomId, image });
+    return Promise.resolve();
   }
 }
 
@@ -30,12 +32,12 @@ class FakeThreemaBridgeClient implements ThreemaBridgeClient {
   public startPairingCalls: StartPairingOptions[] = [];
   public mediaCalls: SendMediaMessageOptions[] = [];
 
-  public async hasIdentity(): Promise<boolean> {
-    return false;
+  public hasIdentity(): Promise<boolean> {
+    return Promise.resolve(false);
   }
 
-  public async loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
-    throw new Error("not used");
+  public loadExistingIdentity(): Promise<LoadedThreemaIdentity> {
+    return Promise.reject(new Error("not used"));
   }
 
   public async startPairing(options: StartPairingOptions) {
@@ -62,26 +64,26 @@ class FakeThreemaBridgeClient implements ThreemaBridgeClient {
     return { profileDir: "profiles/alice", states: [] };
   }
 
-  public async sendTextMessage() {
-    throw new Error("not used");
+  public sendTextMessage() {
+    return Promise.reject(new Error("not used"));
   }
 
-  public async sendMediaMessage(options: SendMediaMessageOptions) {
+  public sendMediaMessage(options: SendMediaMessageOptions) {
     this.mediaCalls.push(options);
-    throw new Error("not used");
+    return Promise.reject(new Error("not used"));
   }
 }
 
-test("handles !threema pair by sending QR image and emoji comparison states", async () => {
+void test("handles !threema pair by sending QR image and emoji comparison states", async () => {
   const messenger = new RecordingMessenger();
   const client = new FakeThreemaBridgeClient();
   const handler = new ManagementCommandHandler({
-    clientForUser: async (matrixUserId) => {
+    clientForUser: (matrixUserId) => {
       assert.equal(matrixUserId, "@alice:localhost");
-      return client;
+      return Promise.resolve(client);
     },
     commandPrefix: "!threema",
-    keyStoragePasswordForUser: async () => "password",
+    keyStoragePasswordForUser: () => Promise.resolve("password"),
     messenger
   });
 
@@ -112,10 +114,10 @@ test("handles !threema pair by sending QR image and emoji comparison states", as
   assert.doesNotMatch(JSON.stringify([...messenger.notices, ...messenger.images]), /secret-join-uri/);
 });
 
-test("ignores non-management messages", async () => {
+void test("ignores non-management messages", async () => {
   const messenger = new RecordingMessenger();
   const handler = new ManagementCommandHandler({
-    clientForUser: async () => new FakeThreemaBridgeClient(),
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
     commandPrefix: "!threema",
     messenger
   });
@@ -132,25 +134,25 @@ test("ignores non-management messages", async () => {
   assert.deepEqual(messenger.images, []);
 });
 
-test("handles help, status, and stop-pairing management commands", async () => {
+void test("handles help, status, and stop-pairing management commands", async () => {
   const messenger = new RecordingMessenger();
   let stopPairingCalled = false;
   const handler = new ManagementCommandHandler({
-    clientForUser: async () => new FakeThreemaBridgeClient(),
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
     commandPrefix: "!threema",
     messenger,
-    statusForUser: async (matrixUserId) => {
+    statusForUser: (matrixUserId) => {
       assert.equal(matrixUserId, "@alice:localhost");
-      return {
+      return Promise.resolve({
         loginId: "alice-login",
         loginStatus: "paired",
         sessionStatus: "running"
-      };
+      });
     },
-    stopPairingForUser: async (matrixUserId) => {
+    stopPairingForUser: (matrixUserId) => {
       assert.equal(matrixUserId, "@alice:localhost");
       stopPairingCalled = true;
-      return true;
+      return Promise.resolve(true);
     }
   });
 
@@ -185,10 +187,10 @@ test("handles help, status, and stop-pairing management commands", async () => {
   assert.equal(stopPairingCalled, true);
 });
 
-test("reports missing status and absent cancellable pairing attempts", async () => {
+void test("reports missing status and absent cancellable pairing attempts", async () => {
   const messenger = new RecordingMessenger();
   const handler = new ManagementCommandHandler({
-    clientForUser: async () => new FakeThreemaBridgeClient(),
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
     commandPrefix: "!threema",
     messenger
   });
@@ -208,16 +210,16 @@ test("reports missing status and absent cancellable pairing attempts", async () 
   assert.equal(messenger.notices[1]?.body, "No active cancellable Threema pairing attempt is running.");
 });
 
-test("repairs portal rooms and reports the repaired count", async () => {
+void test("repairs portal rooms and reports the repaired count", async () => {
   const messenger = new RecordingMessenger();
   let repairedForUser: string | undefined;
   const handler = new ManagementCommandHandler({
-    clientForUser: async () => new FakeThreemaBridgeClient(),
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
     commandPrefix: "!threema",
     messenger,
-    repairRoomsForUser: async (matrixUserId) => {
+    repairRoomsForUser: (matrixUserId) => {
       repairedForUser = matrixUserId;
-      return { repairedCount: 2 };
+      return Promise.resolve({ repairedCount: 2 });
     }
   });
 
@@ -231,13 +233,10 @@ test("repairs portal rooms and reports the repaired count", async () => {
   );
 
   assert.equal(repairedForUser, "@alice:localhost");
-  assert.equal(
-    messenger.notices[0]?.body,
-    "✅ Repaired 2 portal room(s) and ensured the bridge bot is present."
-  );
+  assert.equal(messenger.notices[0]?.body, "✅ Repaired 2 portal room(s) and ensured the bridge bot is present.");
 });
 
-test("reports pairing errors to the management room", async () => {
+void test("reports pairing errors to the management room", async () => {
   const messenger = new RecordingMessenger();
   const errorState: PairingState = {
     state: "error",
@@ -245,25 +244,25 @@ test("reports pairing errors to the management room", async () => {
     message: "Rendezvous failed"
   };
   const client: ThreemaBridgeClient = {
-    async hasIdentity() {
-      return false;
+    hasIdentity() {
+      return Promise.resolve(false);
     },
-    async loadExistingIdentity() {
-      throw new Error("not used");
+    loadExistingIdentity() {
+      return Promise.reject(new Error("not used"));
     },
     async startPairing(options) {
       await options.onPairingState?.(errorState);
       throw new Error("Rendezvous failed");
     },
-    async sendTextMessage() {
-      throw new Error("not used");
+    sendTextMessage() {
+      return Promise.reject(new Error("not used"));
     },
-    async sendMediaMessage() {
-      throw new Error("not used");
+    sendMediaMessage() {
+      return Promise.reject(new Error("not used"));
     }
   };
   const handler = new ManagementCommandHandler({
-    clientForUser: async () => client,
+    clientForUser: () => Promise.resolve(client),
     commandPrefix: "!threema",
     messenger
   });

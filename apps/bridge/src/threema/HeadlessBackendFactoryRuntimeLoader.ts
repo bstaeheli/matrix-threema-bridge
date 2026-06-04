@@ -51,10 +51,7 @@ export interface HeadlessBackendExternalDependencyStatus {
 
 const virtualFactoryEntrypoint = "bridge:headless-threema-desktop-factories";
 export const factoryExportName = "createHeadlessDesktopFactories";
-const nodeBuiltinSpecifiers = new Set([
-  ...builtinModules,
-  ...builtinModules.map((moduleName) => `node:${moduleName}`)
-]);
+const nodeBuiltinSpecifiers = new Set([...builtinModules, ...builtinModules.map((moduleName) => `node:${moduleName}`)]);
 
 export class HeadlessBackendFactoryRuntimeLoader {
   readonly #upstreamRoot: string;
@@ -99,7 +96,10 @@ export class HeadlessBackendFactoryRuntimeLoader {
       const outputText = result.outputFiles.map((outputFile) => outputFile.text).join("\n");
       const remainingImportMetaEnvKeys = extractImportMetaEnvKeys(outputText);
       const externalDependencies = Array.from(externalDependencySpecifiers).sort();
-      const externalDependencyStatuses = await inspectExternalDependencyStatuses(externalDependencies, this.#upstreamRoot);
+      const externalDependencyStatuses = await inspectExternalDependencyStatuses(
+        externalDependencies,
+        this.#upstreamRoot
+      );
       const missingExternalDependencies = externalDependencyStatuses
         .filter((dependency) => !dependency.resolved)
         .map((dependency) => dependency.specifier);
@@ -474,22 +474,20 @@ async function inspectExternalDependencyStatuses(
 
 async function loadUpstreamDependencyContext(upstreamRoot: string): Promise<UpstreamDependencyContext> {
   const workspaceConfig = await readOptionalYamlRecord(path.join(upstreamRoot, "pnpm-workspace.yaml"));
-  const desktopPackageJson = await readOptionalJsonRecord(
-    path.join(upstreamRoot, "apps", "desktop", "package.json")
-  );
+  const desktopPackageJson = await readOptionalJsonRecord(path.join(upstreamRoot, "apps", "desktop", "package.json"));
 
   return {
     desktopDependencies: readDependencyDeclarations(desktopPackageJson),
     catalogVersions: readStringMap(asRecord(workspaceConfig.catalog)),
     workspacePackages: await readWorkspacePackages(upstreamRoot),
     onlyBuiltDependencies: new Set(readStringArray(workspaceConfig.onlyBuiltDependencies)),
-    electronExternalDependencies: new Set(
-      readStringArray(asRecord(desktopPackageJson.electron).external)
-    )
+    electronExternalDependencies: new Set(readStringArray(asRecord(desktopPackageJson.electron).external))
   };
 }
 
-function readDependencyDeclarations(packageJson: Record<string, unknown>): ReadonlyMap<string, UpstreamDependencyDeclaration> {
+function readDependencyDeclarations(
+  packageJson: Record<string, unknown>
+): ReadonlyMap<string, UpstreamDependencyDeclaration> {
   const declarations = new Map<string, UpstreamDependencyDeclaration>();
   const sections = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] as const;
 
@@ -627,10 +625,15 @@ function packageUsesEsmImportResolution(requireFromContext: NodeJS.Require, pack
 
   const packageJson = asRecord(JSON.parse(readFileSync(packageJsonPath, "utf8")));
   const exports = packageJson.exports;
-  return packageJson.type === "module" || typeof packageJson.module === "string" || exportMapContainsImportCondition(exports);
+  return (
+    packageJson.type === "module" || typeof packageJson.module === "string" || exportMapContainsImportCondition(exports)
+  );
 }
 
-function findPackageJsonInResolutionContext(requireFromContext: NodeJS.Require, packageName: string): string | undefined {
+function findPackageJsonInResolutionContext(
+  requireFromContext: NodeJS.Require,
+  packageName: string
+): string | undefined {
   return (requireFromContext.resolve.paths(packageName) ?? [])
     .map((nodeModulesPath) => path.join(nodeModulesPath, packageName, "package.json"))
     .find((packageJsonPath) => existsSync(packageJsonPath));
@@ -703,7 +706,11 @@ function asRecord(value: unknown): Record<string, unknown> {
 async function tryImportFactoryModule(
   outputText: string,
   upstreamRoot: string
-): Promise<{ readonly canImport: boolean; readonly exportedSymbols: readonly string[]; readonly diagnostics: readonly string[] }> {
+): Promise<{
+  readonly canImport: boolean;
+  readonly exportedSymbols: readonly string[];
+  readonly diagnostics: readonly string[];
+}> {
   let probeDir: string | undefined;
   try {
     probeDir = await mkdtemp(path.join(getDesktopAppRoot(upstreamRoot), ".matrix-threema-bridge-factory-probe-"));
@@ -730,7 +737,6 @@ async function tryImportFactoryModule(
       await rm(probeDir, { recursive: true, force: true });
     }
   }
-
 }
 
 function getDesktopAppRoot(upstreamRoot: string): string {
@@ -750,7 +756,10 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 function isModuleNotFoundError(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND" || (error as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND";
+  return (
+    (error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND" ||
+    (error as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND"
+  );
 }
 
 function escapeRegExp(value: string): string {

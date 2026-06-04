@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  MigrationRunner,
-  executorTransaction,
-  type Migration
-} from "../src/storage/migrations.js";
+import { MigrationRunner, executorTransaction, type Migration } from "../src/storage/migrations.js";
 import { schemaStatementsFor } from "../src/storage/schema.js";
 import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
 import type { SqlExecutor, SqlRow } from "../src/storage/sql.js";
@@ -17,16 +13,12 @@ const V2_INDEXES = ["events_threema_dedup_idx", "events_matrix_dedup_idx"] as co
 const ALL_VERSIONS = [1, 2] as const;
 
 async function tableNames(database: SqlExecutor): Promise<Set<string>> {
-  const rows = await database.all<{ readonly name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table'"
-  );
+  const rows = await database.all<{ readonly name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'");
   return new Set(rows.map((row) => row.name));
 }
 
 async function indexNames(database: SqlExecutor): Promise<Set<string>> {
-  const rows = await database.all<{ readonly name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'index'"
-  );
+  const rows = await database.all<{ readonly name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'");
   return new Set(rows.map((row) => row.name));
 }
 
@@ -37,7 +29,7 @@ async function appliedVersions(database: SqlExecutor): Promise<number[]> {
   return rows.map((row) => Number(row.version));
 }
 
-test("fresh install applies the baseline schema and records version 1", async () => {
+void test("fresh install applies the baseline schema and records version 1", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     await database.migrate();
@@ -59,7 +51,7 @@ test("fresh install applies the baseline schema and records version 1", async ()
   }
 });
 
-test("re-running migrate() is an idempotent no-op", async () => {
+void test("re-running migrate() is an idempotent no-op", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     await database.migrate();
@@ -74,17 +66,13 @@ test("re-running migrate() is an idempotent no-op", async () => {
     const secondRow = await database.get<{ readonly applied_at: string }>(
       "SELECT applied_at FROM schema_migrations WHERE version = 1"
     );
-    assert.equal(
-      secondRow?.applied_at,
-      firstRow?.applied_at,
-      "the recorded v1 row must not be rewritten on re-run"
-    );
+    assert.equal(secondRow?.applied_at, firstRow?.applied_at, "the recorded v1 row must not be rewritten on re-run");
   } finally {
     database.close();
   }
 });
 
-test("adopts a pre-existing database created by the old IF NOT EXISTS path", async () => {
+void test("adopts a pre-existing database created by the old IF NOT EXISTS path", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     // Simulate the pre-migration "loop all DDL" code: create the baseline tables directly
@@ -95,7 +83,14 @@ test("adopts a pre-existing database created by the old IF NOT EXISTS path", asy
     await database.run(
       "INSERT INTO user_logins (login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at) " +
         "VALUES (?, ?, ?, ?, ?, ?)",
-      ["login-1", "@alice:localhost", "paired", "/profiles/login-1", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"]
+      [
+        "login-1",
+        "@alice:localhost",
+        "paired",
+        "/profiles/login-1",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z"
+      ]
     );
 
     const tablesBefore = await tableNames(database);
@@ -103,7 +98,11 @@ test("adopts a pre-existing database created by the old IF NOT EXISTS path", asy
 
     await database.migrate();
 
-    assert.deepEqual(await appliedVersions(database), [...ALL_VERSIONS], "adopts existing DB and applies outstanding steps");
+    assert.deepEqual(
+      await appliedVersions(database),
+      [...ALL_VERSIONS],
+      "adopts existing DB and applies outstanding steps"
+    );
     const surviving = await database.get<{ readonly status: string }>(
       "SELECT status FROM user_logins WHERE login_id = ?",
       ["login-1"]
@@ -114,7 +113,7 @@ test("adopts a pre-existing database created by the old IF NOT EXISTS path", asy
   }
 });
 
-test("applies an outstanding step in order on an already-baselined database", async () => {
+void test("applies an outstanding step in order on an already-baselined database", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     // Baseline first via the production runner.
@@ -125,7 +124,7 @@ test("applies an outstanding step in order on an already-baselined database", as
     // MIGRATIONS list is untouched. Use a version above all production versions.
     const throwawayVersion = ALL_VERSIONS[ALL_VERSIONS.length - 1] + 1;
     const testMigrations: readonly Migration[] = [
-      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: async () => undefined })),
+      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: () => Promise.resolve(undefined) })),
       {
         version: throwawayVersion,
         name: "add-throwaway-table",
@@ -156,14 +155,14 @@ test("applies an outstanding step in order on an already-baselined database", as
   }
 });
 
-test("rolls back and reports a failing step without recording its version", async () => {
+void test("rolls back and reports a failing step without recording its version", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     await database.migrate();
 
     const brokenVersion = ALL_VERSIONS[ALL_VERSIONS.length - 1] + 1;
     const failing: readonly Migration[] = [
-      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: async () => undefined })),
+      ...ALL_VERSIONS.map((version) => ({ version, name: "noop", up: () => Promise.resolve(undefined) })),
       {
         version: brokenVersion,
         name: "broken-step",
@@ -194,11 +193,11 @@ test("rolls back and reports a failing step without recording its version", asyn
   }
 });
 
-test("rejects migration lists whose versions are not strictly increasing", () => {
+void test("rejects migration lists whose versions are not strictly increasing", () => {
   const stub: SqlExecutor = {
-    run: async () => ({ changes: 0 }),
-    get: async <Row extends SqlRow>() => undefined as Row | undefined,
-    all: async () => []
+    run: () => Promise.resolve({ changes: 0 }),
+    get: <Row extends SqlRow>() => Promise.resolve(undefined as Row | undefined),
+    all: () => Promise.resolve([])
   };
   assert.throws(
     () =>
@@ -206,23 +205,23 @@ test("rejects migration lists whose versions are not strictly increasing", () =>
         executor: stub,
         dialect: "sqlite",
         migrations: [
-          { version: 1, name: "a", up: async () => undefined },
-          { version: 1, name: "b", up: async () => undefined }
+          { version: 1, name: "a", up: () => Promise.resolve(undefined) },
+          { version: 1, name: "b", up: () => Promise.resolve(undefined) }
         ]
       }),
     /strictly increasing/
   );
 });
 
-test("executorTransaction issues plain BEGIN/COMMIT/ROLLBACK through the executor seam", async () => {
+void test("executorTransaction issues plain BEGIN/COMMIT/ROLLBACK through the executor seam", async () => {
   const issued: string[] = [];
   const recording: SqlExecutor = {
-    run: async (sql) => {
+    run: (sql) => {
       issued.push(sql);
-      return { changes: 0 };
+      return Promise.resolve({ changes: 0 });
     },
-    get: async <Row extends SqlRow>() => undefined as Row | undefined,
-    all: async () => []
+    get: <Row extends SqlRow>() => Promise.resolve(undefined as Row | undefined),
+    all: () => Promise.resolve([])
   };
 
   const transaction = executorTransaction(recording);
@@ -260,7 +259,7 @@ async function insertEventRow(
   );
 }
 
-test("v2 creates both partial dedup indexes", async () => {
+void test("v2 creates both partial dedup indexes", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     await database.migrate();
@@ -273,7 +272,7 @@ test("v2 creates both partial dedup indexes", async () => {
   }
 });
 
-test("v2 removes pre-existing duplicate rows, keeping the MIN(event_id) survivor", async () => {
+void test("v2 removes pre-existing duplicate rows, keeping the MIN(event_id) survivor", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     // Pre-migration shape: baseline tables only, no dedup indexes yet.
@@ -322,7 +321,7 @@ test("v2 removes pre-existing duplicate rows, keeping the MIN(event_id) survivor
   }
 });
 
-test("after v2 a duplicate INSERT OR IGNORE is ignored without throwing", async () => {
+void test("after v2 a duplicate INSERT OR IGNORE is ignored without throwing", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   try {
     await database.migrate();
@@ -340,15 +339,7 @@ test("after v2 a duplicate INSERT OR IGNORE is ignored without throwing", async 
     const result = await database.run(
       "INSERT OR IGNORE INTO events (event_id, owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-      [
-        "evt-2",
-        "@alice:localhost",
-        "login-1",
-        "tmid-1",
-        null,
-        "threema-to-matrix",
-        "2026-01-01T00:00:02.000Z"
-      ]
+      ["evt-2", "@alice:localhost", "login-1", "tmid-1", null, "threema-to-matrix", "2026-01-01T00:00:02.000Z"]
     );
     assert.equal(result.changes, 0, "duplicate insert is ignored");
 

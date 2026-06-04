@@ -41,7 +41,8 @@ export async function inspectUpstreamDesktopDependencySetup(
 ): Promise<UpstreamDesktopDependencySetupReport> {
   const rootPackageJson = await readOptionalJsonRecord(path.join(upstreamRoot, "package.json"));
   const workspaceConfig = await readOptionalYamlRecord(path.join(upstreamRoot, "pnpm-workspace.yaml"));
-  const packageManager = typeof rootPackageJson.packageManager === "string" ? rootPackageJson.packageManager : undefined;
+  const packageManager =
+    typeof rootPackageJson.packageManager === "string" ? rootPackageJson.packageManager : undefined;
   const [packageManagerName, packageManagerVersion] = parsePackageManager(packageManager);
   const expectedNodeVersion = readExpectedNodeVersion(rootPackageJson);
   const actualNodeVersion = process.versions.node;
@@ -52,8 +53,9 @@ export async function inspectUpstreamDesktopDependencySetup(
   const npmrcPresent = await fileExists(npmrcPath);
   const nvmrcVersion = await readOptionalTrimmedFile(nvmrcPath);
   const onlyBuiltDependencies = [...readStringArray(workspaceConfig.onlyBuiltDependencies)].sort();
-  const buildSensitiveDependencies = onlyBuiltDependencies.filter((dependency) =>
-    dependency === "argon2" || dependency === "better-sqlcipher" || dependency === "@threema/libthreema-wasm"
+  const buildSensitiveDependencies = onlyBuiltDependencies.filter(
+    (dependency) =>
+      dependency === "argon2" || dependency === "better-sqlcipher" || dependency === "@threema/libthreema-wasm"
   );
   const pnpmExecutableVersion = readCommandVersion("pnpm", ["--version"]);
   const npxExecutableVersion = readCommandVersion("npx", ["--version"]);
@@ -156,7 +158,11 @@ function createDependencySetupBlockers(options: {
   if (!options.lockfilePresent) {
     blockers.push("The upstream pnpm-lock.yaml is missing from the vendored checkout.");
   }
-  if (options.engineStrict && options.expectedNodeVersion !== undefined && options.actualNodeVersion !== options.expectedNodeVersion) {
+  if (
+    options.engineStrict &&
+    options.expectedNodeVersion !== undefined &&
+    options.actualNodeVersion !== options.expectedNodeVersion
+  ) {
     blockers.push(
       `The current Node.js version is ${options.actualNodeVersion}, but upstream requires ${options.expectedNodeVersion}.`
     );

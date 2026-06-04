@@ -1,6 +1,7 @@
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Logger } from "pino";
 import {
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
@@ -88,6 +89,7 @@ export interface HeadlessBackendBuildWiringReport {
 export interface HeadlessThreemaBackendHostOptions {
   readonly upstreamRoot?: string;
   readonly environment?: "sandbox" | "live";
+  readonly logger?: Logger;
 }
 
 export interface IncomingThreemaMediaContent {
@@ -172,7 +174,10 @@ const requiredSourceFiles: readonly RequiredSourceFile[] = [
     path: path.join("apps", "desktop", "config", "vite.config.ts"),
     description: "Desktop build-time constants",
     patterns: [
-      { description: "current key-storage path constant", pattern: /KEY_STORAGE_PATH:\s*\['data',\s*'keystorage\.bin'\]/ },
+      {
+        description: "current key-storage path constant",
+        pattern: /KEY_STORAGE_PATH:\s*\['data',\s*'keystorage\.bin'\]/
+      },
       {
         description: "deprecated key-storage path constant",
         pattern: /DEPRECATED_KEY_STORAGE_PATH:\s*\['data',\s*'keystorage\.pb3'\]/
@@ -257,10 +262,12 @@ const emptyDependencySetupReport: UpstreamDesktopDependencySetupReport = {
 export class HeadlessThreemaBackendHost {
   readonly #upstreamRoot: string;
   readonly #environment: "sandbox" | "live";
+  readonly #logger: Logger | undefined;
 
   public constructor(options: HeadlessThreemaBackendHostOptions = {}) {
     this.#upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
     this.#environment = options.environment ?? "sandbox";
+    this.#logger = options.logger;
   }
 
   public async preflight(options: HeadlessBackendPreflightOptions = {}): Promise<HeadlessBackendPreflightReport> {
@@ -299,7 +306,8 @@ export class HeadlessThreemaBackendHost {
       upstreamRoot: this.#upstreamRoot
     }).probe();
     const buildWiringReport = createBuildWiringReport(buildWiring, requiredImportMetaEnvKeys, runtimeLoaderReport);
-    const contracts = missingFiles.length === 0 ? await inspectHeadlessBackendContracts(this.#upstreamRoot) : emptyContractInventory;
+    const contracts =
+      missingFiles.length === 0 ? await inspectHeadlessBackendContracts(this.#upstreamRoot) : emptyContractInventory;
     const factoryDelegation =
       missingFiles.length === 0
         ? await inspectHeadlessBackendFactoryInventory(this.#upstreamRoot)
@@ -330,7 +338,9 @@ export class HeadlessThreemaBackendHost {
           }).probe()
         : emptyFactoryExecutableReport;
     const dependencySetup =
-      missingFiles.length === 0 ? await inspectUpstreamDesktopDependencySetup(this.#upstreamRoot) : emptyDependencySetupReport;
+      missingFiles.length === 0
+        ? await inspectUpstreamDesktopDependencySetup(this.#upstreamRoot)
+        : emptyDependencySetupReport;
     const upstreamFactoryDelegationReady =
       factoryAdapter?.readyForAdapterImplementation === true && factoryExecutable.canImportFactoryModule;
     const serviceReadiness =
@@ -382,7 +392,8 @@ export class HeadlessThreemaBackendHost {
     if (report.ready) {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
-        upstreamRoot: this.#upstreamRoot
+        upstreamRoot: this.#upstreamRoot,
+        logger: this.#logger
       }).loadExistingIdentity(input);
     }
 
@@ -394,7 +405,8 @@ export class HeadlessThreemaBackendHost {
     if (report.ready) {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
-        upstreamRoot: this.#upstreamRoot
+        upstreamRoot: this.#upstreamRoot,
+        logger: this.#logger
       }).startPairing(input);
     }
 
@@ -486,7 +498,10 @@ function createIntegrationBlockers(options: {
       `The headless factory adapter boundary is not ready for this profile: ${options.factoryAdapter.blockers.join(" ")}`
     );
   }
-  if (options.factoryAdapter?.readyForAdapterImplementation === true && !options.factoryExecutable.canImportFactoryModule) {
+  if (
+    options.factoryAdapter?.readyForAdapterImplementation === true &&
+    !options.factoryExecutable.canImportFactoryModule
+  ) {
     const missingDependencies =
       options.factoryExecutable.missingExternalDependencySpecifiers.length === 0
         ? ""

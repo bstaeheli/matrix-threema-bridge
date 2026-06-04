@@ -29,12 +29,14 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   public constructor(options: BridgeSessionManagerOptions) {
     this.#logins = options.logins;
     this.#clientFactory = options.clientFactory;
-    this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (async () => "");
+    this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (() => Promise.resolve(""));
   }
 
   public async getOrCreateDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin> {
-    return (await this.#logins.getDefaultLogin(ownerMatrixUserId)) ??
-      (await this.#logins.createUserLogin({ ownerMatrixUserId }));
+    return (
+      (await this.#logins.getDefaultLogin(ownerMatrixUserId)) ??
+      (await this.#logins.createUserLogin({ ownerMatrixUserId }))
+    );
   }
 
   public async getClient(ownerMatrixUserId: string, loginId: string): Promise<ThreemaBridgeClient> {
@@ -53,9 +55,10 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   }
 
   public async completePairing(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
-    const login = loginId === undefined
-      ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
-      : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
+    const login =
+      loginId === undefined
+        ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
+        : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
 
     // Mark login as paired in the database
     const updatedLogin = await this.#logins.updateUserLoginStatus(login.loginId, "paired");
@@ -66,7 +69,10 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return session.snapshot();
   }
 
-  public async stopSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
+  public async stopSession(
+    ownerMatrixUserId: string,
+    loginId?: string
+  ): Promise<UserBridgeSessionSnapshot | undefined> {
     const login = await this.#getLoginForUser(ownerMatrixUserId, loginId);
     if (login === undefined) {
       return undefined;
@@ -156,13 +162,15 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       return undefined;
     }
 
-    return this.#sessions.get(login.loginId)?.snapshot() ?? {
-      ownerMatrixUserId: login.ownerMatrixUserId,
-      loginId: login.loginId,
-      profileDir: login.profileDir,
-      loginStatus: login.status,
-      sessionStatus: "stopped"
-    };
+    return (
+      this.#sessions.get(login.loginId)?.snapshot() ?? {
+        ownerMatrixUserId: login.ownerMatrixUserId,
+        loginId: login.loginId,
+        profileDir: login.profileDir,
+        loginStatus: login.status,
+        sessionStatus: "stopped"
+      }
+    );
   }
 
   public async listStatuses(ownerMatrixUserId?: string): Promise<readonly UserBridgeSessionSnapshot[]> {

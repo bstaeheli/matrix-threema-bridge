@@ -6,7 +6,7 @@ import {
 } from "../src/threema/HeadlessBackendEndpointPrimitives.js";
 import { HeadlessBackendUnsupportedOperationError } from "../src/threema/HeadlessBackendPrimitives.js";
 
-test("creates message-port-like endpoint pairs", () => {
+void test("creates message-port-like endpoint pairs", () => {
   const registry = new HeadlessEndpointRegistry();
   const pair = registry.createPair("electron");
   const received: unknown[] = [];
@@ -18,7 +18,7 @@ test("creates message-port-like endpoint pairs", () => {
   assert.deepEqual(pair.local.sentMessages, [{ type: "ping" }]);
 });
 
-test("supports once listeners and endpoint closing", () => {
+void test("supports once listeners and endpoint closing", () => {
   const registry = new HeadlessEndpointRegistry();
   const pair = registry.createPair("media");
   const received: unknown[] = [];
@@ -32,7 +32,7 @@ test("supports once listeners and endpoint closing", () => {
   assert.throws(() => pair.local.postMessage("third"), /closed headless endpoint/);
 });
 
-test("creates BackendInit endpoint tokens with headless system info", () => {
+void test("creates BackendInit endpoint tokens with headless system info", () => {
   const registry = new HeadlessEndpointRegistry();
   const init = createHeadlessBackendInit(registry, {
     arch: "x64",
@@ -50,7 +50,7 @@ test("creates BackendInit endpoint tokens with headless system info", () => {
   assert.equal(init.systemInfo.locale, "de-CH");
 });
 
-test("wraps frontend endpoints as explicit failures until real adapters exist", () => {
+void test("wraps frontend endpoints as explicit failures until real adapters exist", () => {
   const registry = new HeadlessEndpointRegistry();
   const pair = registry.createPair("systemDialog");
   const wrapped = registry.wrap<{ readonly open: () => void }>("systemDialog", pair.remote);

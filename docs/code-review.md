@@ -70,12 +70,13 @@
 - **Impact:** Over-claiming: the exclusive claim is not limited to the local HS and can collide with other bridges; unanchored `.*` patterns match more than intended. In practice Synapse only routes for its own domain, but the registration entry is still too broad and semantically wrong.
 - **Recommendation:** Anchor to domain and end, e.g. `@threema_.*:your\.domain$` (escape the domain). Adjust the generator (`createMatrixAppServiceRegistration`) and the Ansible template together; thread the domain through as an option.
 
-### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium
+### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium — 🟡 partially addressed
 
 - **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` — among others the blob-URL log `:309`, DGID capture/log `:805-816`, device IDs `:793-799`, various `console.info/debug/warn` in the virtual source
 - **Finding:** The bundled headless runtime uses `console.*` throughout. These outputs do **not** go through the Pino redaction allowlist defined in `main.ts:52-68`. Logged items include the DGID (64-char hex device-group identifier), device IDs, (partially) masked blob URLs, and contact identities.
 - **Impact:** Sensitive identifiers land on stdout regardless of the redaction config; in `format: json` production logs they are persisted and can be aggregated. Weakens the confidentiality of device/identity metadata.
 - **Recommendation:** Route runtime logging through the already-injected logger factory or a redaction-aware sink; do not log DGID/device IDs/URLs at `info`, but at `debug` and/or masked.
+- **🟡 Partially addressed (QUA-03):** Runtime/backend logging no longer bypasses Pino — it now flows through `threema-runtime`/`threema-backend` Pino children, so the central level control and JSON formatting apply uniformly. **Remaining:** Pino `redact` matches structured field *paths*, not free-text message content or the generic `args` array, so DGID/device-ID *values* are still not masked, and some are still emitted at `info`. Closing this needs value-level masking (or demoting those specific lines to `debug`) inside the runtime — tracked as a follow-up.
 
 ### [SEC-06] Latent path traversal in profile path resolution            Severity: Low
 
@@ -195,33 +196,37 @@
 
 **Test baseline (grounded):** `pnpm test:bridge` → **105 tests, 104 pass / 0 fail / 1 skipped**; `pnpm build:bridge` (equivalent to `tsc --noEmit`) clean. 25 test files under `apps/bridge/test/`.
 
-### [QUA-01] No linter/formatter in the first-party workspace            Severity: Medium
+### [QUA-01] No linter/formatter in the first-party workspace            Severity: Medium — ✅ resolved
 
 - **File:** no `eslint.config.*` / `.eslintrc*` / `.prettierrc*` present in the first-party tree; `package.json` (root) and `apps/bridge/package.json:9-13` have **no** `lint`/`format` scripts; CI (`.forgejo/workflows/docker.yml`) only runs `build:bridge` + `test:bridge` (lines 72/75), no lint step
 - **Finding:** There is no automated style/correctness check. Especially with the `void promise.catch(...)` patterns and process-wide `process.on(...)` lifecycles common in the code, a type-aware lint setup would catch real bugs.
 - **Impact:** Classes of defects go undetected — e.g. `no-floating-promises`/`no-misused-promises` would have flagged the listener leak from **COR-02** and the dead export from **QUA-02**; `require-await`/`no-unused-vars` keep the code consistent. Style drift must be caught manually in review.
 - **Recommendation:** Introduce ESLint (typescript-eslint, typed) + Prettier with a correctness-focused rule set (`no-floating-promises`, `no-misused-promises`, `require-await`, `no-unused-vars`, `consistent-type-imports`), add a `lint` script, and wire it as a CI step before `test`.
+- **✅ Resolution:** Flat-config ESLint with `typescript-eslint` typed linting (`recommendedTypeChecked`, via a dedicated `apps/bridge/tsconfig.eslint.json` covering `src` + `test`) + `eslint-config-prettier`; rules `no-floating-promises`, `no-misused-promises`, `no-unused-vars`, `consistent-type-imports` are on as errors. Prettier (`.prettierrc.json`, docs ignored) with `lint`/`lint:fix`/`format`/`format:check` scripts, and CI now runs **Lint** + **Format check** before Build/Test. *Note:* `require-await` is deliberately **off** — its autofix strips `async` from Promise-returning store/executor methods that `throw` (e.g. `createPortal`, `createUserLogin`), which would turn rejections into synchronous throws and break the `Promise` contract; this footgun is documented in `eslint.config.js`.
 
-### [QUA-02] Dead export `toMatrixTextMessageEvent` with divergent semantics            Severity: Low
+### [QUA-02] Dead export `toMatrixTextMessageEvent` with divergent semantics            Severity: Low — ✅ resolved
 
 - **File:** `apps/bridge/src/matrix/MatrixAppServiceRuntime.ts:335-349`
 - **Finding:** The function is exported but referenced neither in `src/` nor in `test/` (only its own definition + compiled `dist/`). Worse, it **drops** the media fields (`url`/`filename`/`info`) and thereby diverges from the live path (`handleMatrixEvent:113-124`, which passes those fields through).
 - **Impact:** Dead code; worse, a **trap**: if someone wired this "mapper" up in the future, media messages would be silently lost.
 - **Recommendation:** Remove it — or, if intended as the canonical mapper, actually use it in `handleMatrixEvent` **and** add the media fields. (A linter, QUA-01, would report the unused export.)
+- **✅ Resolution:** Removed (`toMatrixTextMessageEvent` is gone; no references remain in `src/` or `test/`). The live `handleMatrixEvent` path, which correctly passes media fields, is the single mapper.
 
-### [QUA-03] Two parallel logging systems: `console.*` alongside Pino            Severity: Low
+### [QUA-03] Two parallel logging systems: `console.*` alongside Pino            Severity: Low — ✅ resolved
 
 - **File:** `apps/bridge/src/threema/HeadlessBackendPrimitives.ts:70-74` and the inline runtime source in `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (`createLoggerFactory`, various `console.*`)
 - **Finding:** The backend/runtime layer builds `console`-based loggers that bypass the central Pino instance (levels, `format: json`, the redaction allowlist from `main.ts:46-69`). Two logging paths coexist; in production (`format: json`) only Pino is structured cleanly.
 - **Impact:** Inconsistent logs (unstructured `console` lines mix into the JSON stream), uneven level control. The security facet (redaction bypass) is captured as **SEC-05**.
 - **Recommendation:** Route backend/runtime logging through an injected Pino child or a thin adapter, so levels, JSON format, and redaction apply uniformly.
+- **✅ Resolution:** A Pino `logger` is threaded `main.ts → HeadlessThreemaBackendHost → HeadlessBackendRuntimeLoader`. `HeadlessLoggerFactory` now logs through a `threema-backend` child when a logger is injected (console fallback otherwise). The inline runtime routes its `createLoggerFactory` and the scattered `[headless]` `console.*` calls through a module-level `hlog()` helper that forwards to an injected `onLog` sink → a `threema-runtime` Pino child (console fallback when unset). The DGID-capturing `console.info` interception is preserved untouched. Verified: the modified runtime string still bundles + imports cleanly via esbuild.
 
-### [QUA-04] tsconfig could be stricter            Severity: Low
+### [QUA-04] tsconfig could be stricter            Severity: Low — ✅ mostly resolved
 
 - **File:** `tsconfig.base.json`
 - **Finding:** `strict: true` and `noUncheckedIndexedAccess: true` are enabled (good). However, `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`, and `exactOptionalPropertyTypes` are missing. Given the many `#private` class hierarchies and optional-heavy interfaces, these would add safety.
 - **Impact:** Low — missed compile-time checks (unused symbols, forgotten `override` markers, switch fallthrough).
 - **Recommendation:** Enable at least `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noUnusedLocals`/`noUnusedParameters`. `exactOptionalPropertyTypes` likely needs small adjustments (the code uses `?:` + `?? undefined` patterns throughout) — introduce it separately.
+- **✅ Resolution:** `tsconfig.base.json` now enables `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noUnusedLocals`, `noUnusedParameters` (build stays clean). `exactOptionalPropertyTypes` is intentionally deferred as recommended (the `?:` + `?? undefined` patterns need a separate pass).
 
 ### [QUA-05] Very large modules / runtime code embedded as a string            Severity: Medium
 
@@ -332,12 +337,12 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 
 ### Tier 4 — Tooling, schema & structure (mid-term)
 
-12. **QUA-01** — ESLint (typed) + Prettier + a `lint` CI step. *Catches classes like COR-02/QUA-02 automatically going forward.*
+12. ~~**QUA-01** — ESLint (typed) + Prettier + a `lint` CI step.~~ ✅ flat-config typed ESLint + Prettier + CI Lint/Format-check steps. *(QUA-02 + QUA-03/SEC-05 + QUA-04 landed in the same pass — see below.)*
 13. ✅ **ARC-04** — versioned, forward-only migration runner on `SqlExecutor` (`storage/migrations.ts`, `schema_migrations` table, per-step transactions, 7 tests).
 14. **ARC-05** — `pg.Pool` with reconnect; optional `transaction(fn)`.
 15. **QUA-05 / ARC-02** — extract the inline runtime string into a real `.ts` file (type checking/lint/test); pin the vendor commit, gate bumps on a green inventory run.
-16. **QUA-02** — remove or correctly wire the dead export `toMatrixTextMessageEvent`.
-17. **QUA-03 / SEC-05** — route runtime `console.*` logging through a Pino child (uniform redaction/levels/JSON).
+16. ~~**QUA-02** — remove or correctly wire the dead export `toMatrixTextMessageEvent`.~~ ✅ removed.
+17. ~~**QUA-03 / SEC-05** — route runtime `console.*` logging through a Pino child (uniform redaction/levels/JSON).~~ ✅ QUA-03 done (logging unified through Pino children); 🟡 SEC-05 value-level masking of DGID/device IDs remains a follow-up.
 
 ### Tier 5 — Known limitations / hardening notes (deliberate, as needed)
 
@@ -345,7 +350,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
 20. **SEC-04** — anchor the namespace regex to domain/end.
 21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
-22. **SEC-06 / QUA-04** — profile-path containment check; stricter tsconfig flags.
+22. **SEC-06** — profile-path containment check. *(QUA-04 stricter tsconfig flags ✅ done in the Tier-4 tooling pass; `exactOptionalPropertyTypes` still deferred.)*
 
 ### Cross-check against `PROJECTPLAN.md` (known issues)
 

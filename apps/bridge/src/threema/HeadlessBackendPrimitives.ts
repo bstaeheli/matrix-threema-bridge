@@ -1,3 +1,5 @@
+import type { Logger } from "pino";
+
 export type HeadlessLoadingState = Readonly<Record<string, unknown>> & {
   readonly state: string;
 };
@@ -26,11 +28,13 @@ export class HeadlessBackendUnsupportedOperationError extends Error {
   }
 }
 
-export function createHeadlessSystemInfo(options: {
-  readonly arch?: string;
-  readonly locale?: string;
-  readonly platform?: NodeJS.Platform;
-} = {}): HeadlessSystemInfo {
+export function createHeadlessSystemInfo(
+  options: {
+    readonly arch?: string;
+    readonly locale?: string;
+    readonly platform?: NodeJS.Platform;
+  } = {}
+): HeadlessSystemInfo {
   return {
     os: mapNodePlatformToThreemaOs(options.platform ?? process.platform),
     arch: options.arch ?? process.arch,
@@ -61,17 +65,47 @@ export function createExplicitFailureProxy<T extends object>(serviceName: string
 }
 
 export class HeadlessLoggerFactory {
+  readonly #sink: Logger | undefined;
+
+  /**
+   * @param logger Optional Pino logger. When provided, backend log lines are routed through a
+   *   `logger.child({ component: "threema-backend" })` sink (trace/debug → debug, info → info,
+   *   warn → warn, error → error). When omitted, the factory falls back to `console.*` (unchanged
+   *   behavior for tests and standalone usage).
+   */
+  public constructor(logger?: Logger) {
+    this.#sink = logger?.child({ component: "threema-backend" });
+  }
+
   public logger(tag: string, style?: string): HeadlessLogger {
     const prefix = style === undefined ? ([tag] as const) : ([tag, style] as const);
     const format = (data: readonly unknown[]): readonly unknown[] => [tag, ...data];
+    const sink = this.#sink;
+
+    const emit =
+      sink === undefined
+        ? {
+            trace: (...data: readonly unknown[]): void => console.trace(...format(data)),
+            debug: (...data: readonly unknown[]): void => console.debug(...format(data)),
+            info: (...data: readonly unknown[]): void => console.info(...format(data)),
+            warn: (...data: readonly unknown[]): void => console.warn(...format(data)),
+            error: (...data: readonly unknown[]): void => console.error(...format(data))
+          }
+        : {
+            trace: (...data: readonly unknown[]): void => sink.debug({ args: format(data) }, tag),
+            debug: (...data: readonly unknown[]): void => sink.debug({ args: format(data) }, tag),
+            info: (...data: readonly unknown[]): void => sink.info({ args: format(data) }, tag),
+            warn: (...data: readonly unknown[]): void => sink.warn({ args: format(data) }, tag),
+            error: (...data: readonly unknown[]): void => sink.error({ args: format(data) }, tag)
+          };
 
     return {
       prefix,
-      trace: (...data) => console.trace(...format(data)),
-      debug: (...data) => console.debug(...format(data)),
-      info: (...data) => console.info(...format(data)),
-      warn: (...data) => console.warn(...format(data)),
-      error: (...data) => console.error(...format(data)),
+      trace: (...data) => emit.trace(...data),
+      debug: (...data) => emit.debug(...data),
+      info: (...data) => emit.info(...data),
+      warn: (...data) => emit.warn(...data),
+      error: (...data) => emit.error(...data),
       assert: (condition, ...data): asserts condition => {
         if (!condition) {
           throw new Error(`Assertion failed: ${format(data).join(" ")}`);
@@ -93,17 +127,20 @@ export class HeadlessLoadingStateTracker {
     return this.#history;
   }
 
-  public async updateState(state: HeadlessLoadingState): Promise<void> {
+  public updateState(state: HeadlessLoadingState): Promise<void> {
     this.#currentState = state;
     this.#history.push(state);
+    return Promise.resolve();
   }
 }
 
 export class HeadlessCertificatePinRecoveryHandle {
-  public async recoverCertificatePins(): Promise<{ readonly isRemoteSecretActive: boolean }> {
-    throw new HeadlessBackendUnsupportedOperationError(
-      "Certificate pin recovery",
-      "recovering pins needs a user-mediated credential flow and must not be silently no-op'd"
+  public recoverCertificatePins(): Promise<{ readonly isRemoteSecretActive: boolean }> {
+    return Promise.reject(
+      new HeadlessBackendUnsupportedOperationError(
+        "Certificate pin recovery",
+        "recovering pins needs a user-mediated credential flow and must not be silently no-op'd"
+      )
     );
   }
 }

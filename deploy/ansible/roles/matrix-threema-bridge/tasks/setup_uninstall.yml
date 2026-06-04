@@ -22,7 +22,6 @@
   ansible.builtin.systemd:
     daemon_reload: true
   when: matrix_threema_bridge_service_removal.changed | default(false) | bool
-
 # Note: config and profile data under matrix_threema_bridge_base_path are kept
 # on purpose (Threema key storage). Remove that directory manually if you also
 # want to discard the linked sessions.

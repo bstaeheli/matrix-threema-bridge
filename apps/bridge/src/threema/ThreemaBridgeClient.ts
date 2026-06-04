@@ -50,7 +50,11 @@ export interface ThreemaDesktopAdapterOptions {
   readonly onConnectionError?: (error: Error) => void;
   readonly backendHost?: {
     loadExistingIdentity(
-      options: LoadExistingIdentityOptions & { readonly profileDir: string; readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>; readonly onConnectionError?: (error: Error) => void }
+      options: LoadExistingIdentityOptions & {
+        readonly profileDir: string;
+        readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
+        readonly onConnectionError?: (error: Error) => void;
+      }
     ): Promise<LoadedThreemaIdentity>;
     startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;
   };

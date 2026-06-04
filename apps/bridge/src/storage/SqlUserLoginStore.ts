@@ -24,7 +24,11 @@ export class SqlUserLoginStore implements UserLoginStore {
   readonly #profileResolver: ProfileResolver;
   readonly #now: () => Date;
 
-  public constructor(options: { readonly executor: SqlExecutor; readonly profileRoot: string; readonly now?: () => Date }) {
+  public constructor(options: {
+    readonly executor: SqlExecutor;
+    readonly profileRoot: string;
+    readonly now?: () => Date;
+  }) {
     this.#executor = options.executor;
     this.#profileResolver = createProfileResolver(options.profileRoot);
     this.#now = options.now ?? (() => new Date());
@@ -123,10 +127,7 @@ export class SqlUserLoginStore implements UserLoginStore {
     if (existing === undefined) {
       return false;
     }
-    await this.#executor.run(
-      `DELETE FROM user_logins WHERE login_id = ?`,
-      [loginId]
-    );
+    await this.#executor.run(`DELETE FROM user_logins WHERE login_id = ?`, [loginId]);
     return true;
   }
 }

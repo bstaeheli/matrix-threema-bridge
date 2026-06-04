@@ -1,0 +1,7 @@
+dist
+node_modules
+vendor
+pnpm-lock.yaml
+
+# Prose/docs are authored by hand; don't let the formatter churn them.
+**/*.md

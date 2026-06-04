@@ -95,14 +95,8 @@ export interface ThreemaIncomingTextRouterOptions {
  * Supports {{.Name}} and {{.Identity}} placeholders.
  * Falls back to identity when name is not available.
  */
-export function formatGhostDisplayName(
-  template: string,
-  name: string | undefined,
-  identity: string
-): string {
-  return template
-    .replaceAll("{{.Name}}", name ?? identity)
-    .replaceAll("{{.Identity}}", identity);
+export function formatGhostDisplayName(template: string, name: string | undefined, identity: string): string {
+  return template.replaceAll("{{.Name}}", name ?? identity).replaceAll("{{.Identity}}", identity);
 }
 
 export interface RoutedThreemaTextMessage {
@@ -162,11 +156,12 @@ export class ThreemaIncomingTextRouter {
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
       () => this.#createDirectPortal(event, remoteUser),
-      (p) => this.#matrixRooms.sendTextAsGhost({
-        roomId: p.matrixRoomId,
-        ghostMatrixUserId: remoteUser.matrixUserId,
-        text: event.text
-      })
+      (p) =>
+        this.#matrixRooms.sendTextAsGhost({
+          roomId: p.matrixRoomId,
+          ghostMatrixUserId: remoteUser.matrixUserId,
+          text: event.text
+        })
     );
 
     await this.#events.recordEvent({
@@ -189,11 +184,12 @@ export class ThreemaIncomingTextRouter {
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
       () => this.#createDirectPortal(event, remoteUser),
-      (p) => this.#matrixRooms.uploadAndSendMediaAsGhost({
-        roomId: p.matrixRoomId,
-        ghostMatrixUserId: remoteUser.matrixUserId,
-        media: event.media
-      })
+      (p) =>
+        this.#matrixRooms.uploadAndSendMediaAsGhost({
+          roomId: p.matrixRoomId,
+          ghostMatrixUserId: remoteUser.matrixUserId,
+          media: event.media
+        })
     );
 
     await this.#events.recordEvent({
@@ -207,7 +203,9 @@ export class ThreemaIncomingTextRouter {
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
   }
 
-  public async routeIncomingGroupText(event: ThreemaIncomingGroupTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
+  public async routeIncomingGroupText(
+    event: ThreemaIncomingGroupTextEvent
+  ): Promise<RoutedThreemaTextMessage | undefined> {
     if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
       return undefined;
     }
@@ -216,11 +214,12 @@ export class ThreemaIncomingTextRouter {
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
       () => this.#createGroupPortal(event, remoteUser),
-      (p) => this.#matrixRooms.sendTextAsGhost({
-        roomId: p.matrixRoomId,
-        ghostMatrixUserId: remoteUser.matrixUserId,
-        text: event.text
-      })
+      (p) =>
+        this.#matrixRooms.sendTextAsGhost({
+          roomId: p.matrixRoomId,
+          ghostMatrixUserId: remoteUser.matrixUserId,
+          text: event.text
+        })
     );
 
     await this.#events.recordEvent({
@@ -234,7 +233,9 @@ export class ThreemaIncomingTextRouter {
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
   }
 
-  public async routeIncomingGroupMedia(event: ThreemaIncomingGroupMediaEvent): Promise<RoutedThreemaTextMessage | undefined> {
+  public async routeIncomingGroupMedia(
+    event: ThreemaIncomingGroupMediaEvent
+  ): Promise<RoutedThreemaTextMessage | undefined> {
     if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
       return undefined;
     }
@@ -243,11 +244,12 @@ export class ThreemaIncomingTextRouter {
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
       () => this.#createGroupPortal(event, remoteUser),
-      (p) => this.#matrixRooms.uploadAndSendMediaAsGhost({
-        roomId: p.matrixRoomId,
-        ghostMatrixUserId: remoteUser.matrixUserId,
-        media: event.media
-      })
+      (p) =>
+        this.#matrixRooms.uploadAndSendMediaAsGhost({
+          roomId: p.matrixRoomId,
+          ghostMatrixUserId: remoteUser.matrixUserId,
+          media: event.media
+        })
     );
 
     await this.#events.recordEvent({
@@ -283,7 +285,9 @@ export class ThreemaIncomingTextRouter {
         if (createErr instanceof DuplicatePortalError) {
           // Another concurrent message already recreated the portal; fetch and use it.
           const fetched = await this.#portals.getPortalByConversation(
-            portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId
+            portal.ownerMatrixUserId,
+            portal.loginId,
+            portal.threemaConversationId
           );
           if (fetched === undefined) throw createErr;
           newPortal = fetched;
@@ -323,14 +327,9 @@ export class ThreemaIncomingTextRouter {
     return run;
   }
 
-  async #ensureGhostAndPortal(
-    event: ThreemaIncomingBaseEvent
-  ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
-    return this.#withConversationLock(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.threemaConversationId,
-      () => this.#ensureGhostAndPortalLocked(event)
+  async #ensureGhostAndPortal(event: ThreemaIncomingBaseEvent): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
+    return this.#withConversationLock(event.ownerMatrixUserId, event.loginId, event.threemaConversationId, () =>
+      this.#ensureGhostAndPortalLocked(event)
     );
   }
 
@@ -356,9 +355,7 @@ export class ThreemaIncomingTextRouter {
       event.loginId,
       event.threemaConversationId
     );
-    const portal =
-      existingPortal ??
-      (await this.#createDirectPortalRecovering(event, remoteUser));
+    const portal = existingPortal ?? (await this.#createDirectPortalRecovering(event, remoteUser));
 
     // Update the DM room name when the contact's display name changes.
     if (existingPortal !== undefined) {
@@ -377,11 +374,8 @@ export class ThreemaIncomingTextRouter {
   async #ensureGroupGhostAndPortal(
     event: ThreemaIncomingGroupBaseEvent
   ): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
-    return this.#withConversationLock(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.threemaConversationId,
-      () => this.#ensureGroupGhostAndPortalLocked(event)
+    return this.#withConversationLock(event.ownerMatrixUserId, event.loginId, event.threemaConversationId, () =>
+      this.#ensureGroupGhostAndPortalLocked(event)
     );
   }
 
@@ -408,9 +402,7 @@ export class ThreemaIncomingTextRouter {
       event.loginId,
       event.threemaConversationId
     );
-    const portal =
-      existingPortal ??
-      (await this.#createGroupPortalRecovering(event, remoteUser));
+    const portal = existingPortal ?? (await this.#createGroupPortalRecovering(event, remoteUser));
 
     return { remoteUser, portal };
   }

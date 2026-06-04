@@ -6,18 +6,14 @@ import pino from "pino";
 import { ZodError } from "zod";
 import { createAllowedUserMatcher, loadConfig, type BridgeConfig } from "./config.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
-import {
-  AppServiceTextMessageRouter
-} from "./matrix/AppServiceTextMessageRouter.js";
+import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
 import {
   isBridgeGhostUser,
   MatrixAppServiceMessenger,
   MatrixAppServiceRoomService,
   MatrixAppServiceRuntime
 } from "./matrix/MatrixAppServiceRuntime.js";
-import {
-  createMatrixAppServiceRegistrationYaml
-} from "./matrix/MatrixAppServiceRegistration.js";
+import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
 import { runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
 import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
@@ -90,7 +86,9 @@ function hasArgument(name: string): boolean {
   return process.argv.includes(name);
 }
 
-async function openDatabase(config: BridgeConfig): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
+async function openDatabase(
+  config: BridgeConfig
+): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
   if (config.database.type === "sqlite") {
     return await SqliteBridgeDatabase.open(config.database.uri);
   }
@@ -164,7 +162,7 @@ async function main(): Promise<void> {
     const eventStore = new SqlBridgeEventStore({ executor: database, dialect: config.database.type });
 
     // --- Session Manager ---
-    const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment });
+    const backendHost = new HeadlessThreemaBackendHost({ environment: config.threema.environment, logger });
 
     // The incoming text router is created after the deferred intent provider,
     // but the clientFactory closure only uses it at runtime (after bridge start).
@@ -173,7 +171,11 @@ async function main(): Promise<void> {
     // sessionManager is assigned right after — forward reference for reconnect callback.
     let sessionManager: BridgeSessionManager;
 
-    const clientFactory = (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }): ThreemaBridgeClient =>
+    const clientFactory = (login: {
+      profileDir: string;
+      ownerMatrixUserId: string;
+      loginId: string;
+    }): ThreemaBridgeClient =>
       new ThreemaDesktopAdapter({
         profileDir: login.profileDir,
         backendHost,
@@ -184,74 +186,129 @@ async function main(): Promise<void> {
           const isGroup = message.conversationTag.startsWith("group-");
           if (message.media !== undefined) {
             if (isGroup && message.groupName !== undefined) {
-              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag, mimeType: message.media.mimeType }, "Routing incoming Threema group media to Matrix");
-              void incomingText.routeIncomingGroupMedia({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                groupName: message.groupName,
-                media: message.media
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema group media to Matrix");
-              });
+              logger.info(
+                {
+                  loginId: login.loginId,
+                  from: message.senderIdentity,
+                  tag: message.conversationTag,
+                  mimeType: message.media.mimeType
+                },
+                "Routing incoming Threema group media to Matrix"
+              );
+              void incomingText
+                .routeIncomingGroupMedia({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaMessageId: message.messageId,
+                  threemaConversationId: message.conversationTag,
+                  senderThreemaIdentity: message.senderIdentity,
+                  senderName: message.senderName,
+                  groupName: message.groupName,
+                  media: message.media
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to route incoming Threema group media to Matrix"
+                  );
+                });
             } else if (!isGroup) {
-              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag, mimeType: message.media.mimeType }, "Routing incoming Threema media to Matrix");
-              void incomingText.routeIncomingMedia({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                media: message.media
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema media to Matrix");
-              });
+              logger.info(
+                {
+                  loginId: login.loginId,
+                  from: message.senderIdentity,
+                  tag: message.conversationTag,
+                  mimeType: message.media.mimeType
+                },
+                "Routing incoming Threema media to Matrix"
+              );
+              void incomingText
+                .routeIncomingMedia({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaMessageId: message.messageId,
+                  threemaConversationId: message.conversationTag,
+                  senderThreemaIdentity: message.senderIdentity,
+                  senderName: message.senderName,
+                  media: message.media
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to route incoming Threema media to Matrix"
+                  );
+                });
             }
           } else if (message.body !== undefined) {
             if (isGroup && message.groupName !== undefined) {
-              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag }, "Routing incoming Threema group text to Matrix");
-              void incomingText.routeIncomingGroupText({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                groupName: message.groupName,
-                text: message.body
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema group text to Matrix");
-              });
+              logger.info(
+                { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
+                "Routing incoming Threema group text to Matrix"
+              );
+              void incomingText
+                .routeIncomingGroupText({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaMessageId: message.messageId,
+                  threemaConversationId: message.conversationTag,
+                  senderThreemaIdentity: message.senderIdentity,
+                  senderName: message.senderName,
+                  groupName: message.groupName,
+                  text: message.body
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to route incoming Threema group text to Matrix"
+                  );
+                });
             } else if (!isGroup) {
-              logger.info({ loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag }, "Routing incoming Threema text to Matrix");
-              void incomingText.routeIncomingText({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                senderThreemaIdentity: message.senderIdentity,
-                senderName: message.senderName,
-                text: message.body
-              }).catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
-              });
+              logger.info(
+                { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
+                "Routing incoming Threema text to Matrix"
+              );
+              void incomingText
+                .routeIncomingText({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaMessageId: message.messageId,
+                  threemaConversationId: message.conversationTag,
+                  senderThreemaIdentity: message.senderIdentity,
+                  senderName: message.senderName,
+                  text: message.body
+                })
+                .catch((error) => {
+                  logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
+                });
             }
           } else {
-            logger.warn({ loginId: login.loginId, messageId: message.messageId, tag: message.conversationTag, from: message.senderIdentity, hasBody: message.body !== undefined, hasMedia: message.media !== undefined }, "Incoming Threema message dropped (no media, no body)");
+            logger.warn(
+              {
+                loginId: login.loginId,
+                messageId: message.messageId,
+                tag: message.conversationTag,
+                from: message.senderIdentity,
+                hasBody: message.body !== undefined,
+                hasMedia: message.media !== undefined
+              },
+              "Incoming Threema message dropped (no media, no body)"
+            );
           }
         },
         onConnectionError: (error) => {
           logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — reconnecting in 5s");
           setTimeout(() => {
-            void sessionManager.reconnectSession(login.ownerMatrixUserId, login.loginId).then(() => {
-              logger.info({ loginId: login.loginId }, "Reconnected Threema session after connection error");
-            }).catch((err: unknown) => {
-              logger.error({ err, loginId: login.loginId }, "Failed to reconnect Threema session after connection error");
-            });
+            void sessionManager
+              .reconnectSession(login.ownerMatrixUserId, login.loginId)
+              .then(() => {
+                logger.info({ loginId: login.loginId }, "Reconnected Threema session after connection error");
+              })
+              .catch((err: unknown) => {
+                logger.error(
+                  { err, loginId: login.loginId },
+                  "Failed to reconnect Threema session after connection error"
+                );
+              });
           }, 5000);
         }
       });
@@ -259,7 +316,7 @@ async function main(): Promise<void> {
     sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
-      keyStoragePasswordForLogin: async () => keyStoragePassword
+      keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword)
     });
 
     // --- Matrix Bot identity ---
@@ -277,9 +334,7 @@ async function main(): Promise<void> {
         if (bridgeInstance === undefined) {
           throw new Error("Bridge not yet started");
         }
-        const intent = matrixUserId === undefined
-          ? bridgeInstance.getIntent()
-          : bridgeInstance.getIntent(matrixUserId);
+        const intent = matrixUserId === undefined ? bridgeInstance.getIntent() : bridgeInstance.getIntent(matrixUserId);
         return {
           async sendEvent(roomId: string, eventType: string, content: Record<string, unknown>) {
             await intent.ensureRegistered();
@@ -292,7 +347,7 @@ async function main(): Promise<void> {
               options: {
                 invite: [...options.invite],
                 ...(options.is_direct !== undefined && { is_direct: options.is_direct }),
-                preset: options.preset as "trusted_private_chat",
+                preset: options.preset,
                 name: options.name
               }
             });
@@ -319,7 +374,10 @@ async function main(): Promise<void> {
     };
 
     const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
-    const roomService = new MatrixAppServiceRoomService({ intents: deferredIntentProvider, botMatrixUserId: botUserId });
+    const roomService = new MatrixAppServiceRoomService({
+      intents: deferredIntentProvider,
+      botMatrixUserId: botUserId
+    });
 
     // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
     incomingText = new ThreemaIncomingTextRouter({
@@ -339,7 +397,7 @@ async function main(): Promise<void> {
         return await sessionManager.getClient(matrixUserId, login.loginId);
       },
       messenger,
-      keyStoragePasswordForUser: async () => keyStoragePassword,
+      keyStoragePasswordForUser: () => Promise.resolve(keyStoragePassword),
       statusForUser: async (matrixUserId) => {
         const status = await sessionManager.getStatus(matrixUserId);
         if (status === undefined) return undefined;
@@ -401,7 +459,10 @@ async function main(): Promise<void> {
           }
         }
 
-        function ghostUserIdForPortalRepair(threemaConversationId: string, homeserverDomain: string): string | undefined {
+        function ghostUserIdForPortalRepair(
+          threemaConversationId: string,
+          homeserverDomain: string
+        ): string | undefined {
           if (threemaConversationId.startsWith("contact-")) {
             return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
           }
@@ -475,8 +536,8 @@ async function main(): Promise<void> {
 
     // --- Restore stored sessions ---
     const restoredSessions = await sessionManager.startStoredSessions();
-    const running = restoredSessions.filter(s => s.sessionStatus === "running");
-    const failed = restoredSessions.filter(s => s.sessionStatus === "error");
+    const running = restoredSessions.filter((s) => s.sessionStatus === "running");
+    const failed = restoredSessions.filter((s) => s.sessionStatus === "error");
     if (running.length > 0) {
       logger.info({ count: running.length }, "Restored stored Threema sessions");
     }
@@ -491,14 +552,15 @@ async function main(): Promise<void> {
           const client = await sessionManager.getClient(session.ownerMatrixUserId, session.loginId);
           const anchor = await eventStore.getLatestEventTimestamp(session.ownerMatrixUserId, session.loginId);
           // Default backfill window: 7 days if no prior events exist
-          const sinceMs = anchor?.getTime() ?? (Date.now() - 7 * 24 * 3600 * 1000);
+          const sinceMs = anchor?.getTime() ?? Date.now() - 7 * 24 * 3600 * 1000;
           const messages = await client.backfillMessagesSince(sinceMs);
           if (messages.length === 0) return;
           logger.info({ loginId: session.loginId, count: messages.length }, "Backfilling offline Threema messages");
           let bridged = 0;
           for (const msg of messages) {
             if (msg.senderIdentity === undefined) continue;
-            if (await eventStore.hasEventForThreemaMessage(session.ownerMatrixUserId, session.loginId, msg.messageId)) continue;
+            if (await eventStore.hasEventForThreemaMessage(session.ownerMatrixUserId, session.loginId, msg.messageId))
+              continue;
             const isGroup = msg.conversationTag.startsWith("group-");
             try {
               if (msg.media !== undefined) {
@@ -567,12 +629,21 @@ async function main(): Promise<void> {
     const shutdown = new GracefulShutdown();
     shutdown.addTask({
       name: "close-database",
-      run: async () => { await database.close(); }
+      run: async () => {
+        await database.close();
+      }
     });
-    shutdown.addTask({ name: "stop-threema-sessions", run: async () => { await sessionManager.stopAllSessions(); } });
+    shutdown.addTask({
+      name: "stop-threema-sessions",
+      run: async () => {
+        await sessionManager.stopAllSessions();
+      }
+    });
     shutdown.addTask({
       name: "close-matrix-listener",
-      run: async () => { await bridgeInstance?.close(); }
+      run: async () => {
+        await bridgeInstance?.close();
+      }
     });
 
     const handleShutdownSignal = async (signal: string) => {
@@ -588,8 +659,12 @@ async function main(): Promise<void> {
       process.exit(0);
     };
 
-    process.on("SIGTERM", () => { void handleShutdownSignal("SIGTERM"); });
-    process.on("SIGINT", () => { void handleShutdownSignal("SIGINT"); });
+    process.on("SIGTERM", () => {
+      void handleShutdownSignal("SIGTERM");
+    });
+    process.on("SIGINT", () => {
+      void handleShutdownSignal("SIGINT");
+    });
     process.on("SIGABRT", () => {
       bootstrapLogger.fatal("Process received SIGABRT (WASM abort?)");
       process.exit(134);
@@ -621,10 +696,7 @@ async function main(): Promise<void> {
     }
 
     if (error instanceof ZodError) {
-      bootstrapLogger.error(
-        { issues: error.issues, configPath },
-        "Bridge config validation failed"
-      );
+      bootstrapLogger.error({ issues: error.issues, configPath }, "Bridge config validation failed");
       process.exitCode = 1;
       return;
     }

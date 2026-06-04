@@ -1,10 +1,9 @@
 import type {
-  ManagementCommandEvent,
   ManagementCommandHandler,
   ManagementImageMessage,
   ManagementMessenger
 } from "../management/ManagementCommandHandler.js";
-import type { AppServiceTextMessageRouter, MatrixTextMessageEvent } from "./AppServiceTextMessageRouter.js";
+import type { AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
 import type {
   EnsureDirectRoomOptions,
   EnsureGroupRoomOptions,
@@ -37,12 +36,7 @@ export interface MatrixAppServiceMessageEvent {
 export type MatrixAppServiceRuntimeResult =
   | {
       readonly kind: "ignored";
-      readonly reason:
-        | "unsupported-event"
-        | "bridge-sender"
-        | "ghost-sender"
-        | "unauthorized-user"
-        | "duplicate-event";
+      readonly reason: "unsupported-event" | "bridge-sender" | "ghost-sender" | "unauthorized-user" | "duplicate-event";
     }
   | { readonly kind: "management-command" }
   | { readonly kind: "matrix-to-threema" };
@@ -101,10 +95,9 @@ export class MatrixAppServiceRuntime {
           sender: event.sender
         });
       } catch (error) {
-        await this.#failureMessenger?.sendNotice(
-          event.roomId,
-          `Threema command failed: ${errorMessage(error)}`
-        ).catch(() => {});
+        await this.#failureMessenger
+          ?.sendNotice(event.roomId, `Threema command failed: ${errorMessage(error)}`)
+          .catch(() => {});
       }
       return { kind: "management-command" };
     }
@@ -146,10 +139,7 @@ export interface MatrixAppServiceIntentProvider {
 export interface MatrixAppServiceIntent {
   sendEvent(roomId: string, eventType: string, content: MatrixEventContent): Promise<{ readonly event_id: string }>;
   createRoom?(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }>;
-  uploadContent?(
-    data: string | Buffer,
-    options: MatrixUploadContentOptions
-  ): Promise<{ readonly content_uri: string }>;
+  uploadContent?(data: string | Buffer, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }>;
   setDisplayName?(displayName: string): Promise<void>;
   setRoomName?(roomId: string, name: string): Promise<void>;
 }
@@ -258,7 +248,9 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     return { matrixEventId: sent.event_id };
   }
 
-  public async uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+  public async uploadAndSendMediaAsGhost(
+    options: SendMediaAsGhostOptions
+  ): Promise<{ readonly matrixEventId: string }> {
     const { media, roomId, ghostMatrixUserId } = options;
     const intent = this.#intents.getIntent(ghostMatrixUserId);
 
@@ -309,10 +301,14 @@ function mediaMsgtype(type: string, mimeType?: string): string {
   if (mimeType?.startsWith("video/")) return "m.video";
   if (mimeType?.startsWith("audio/")) return "m.audio";
   switch (type) {
-    case "image": return "m.image";
-    case "video": return "m.video";
-    case "audio": return "m.audio";
-    default:      return "m.file";
+    case "image":
+      return "m.image";
+    case "video":
+      return "m.video";
+    case "audio":
+      return "m.audio";
+    default:
+      return "m.file";
   }
 }
 
@@ -339,22 +335,6 @@ export class MatrixBridgeApplication {
 
 export function isBridgeGhostUser(homeserverDomain: string, matrixUserId: string): boolean {
   return matrixUserId.startsWith("@threema_") && matrixUserId.endsWith(`:${homeserverDomain}`);
-}
-
-export function toMatrixTextMessageEvent(event: MatrixAppServiceMessageEvent): MatrixTextMessageEvent | undefined {
-  if (event.type !== "m.room.message" || typeof event.content.msgtype !== "string" || typeof event.content.body !== "string") {
-    return undefined;
-  }
-
-  return {
-    eventId: event.eventId,
-    roomId: event.roomId,
-    sender: event.sender,
-    content: {
-      msgtype: event.content.msgtype,
-      body: event.content.body
-    }
-  };
 }
 
 function errorMessage(error: unknown): string {

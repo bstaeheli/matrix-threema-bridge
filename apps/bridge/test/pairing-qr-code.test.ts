@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPairingQrCode } from "../src/threema/pairingQrCode.js";
 
-test("creates terminal and SVG QR representations for pairing payloads", async () => {
+void test("creates terminal and SVG QR representations for pairing payloads", async () => {
   const qrCode = await createPairingQrCode("threema://join-fixture");
 
   assert.equal(qrCode.payload, "threema://join-fixture");

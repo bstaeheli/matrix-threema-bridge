@@ -10,7 +10,7 @@ import {
 } from "../src/threema/HeadlessBackendPrimitives.js";
 import { assessHeadlessBackendServiceReadiness } from "../src/threema/HeadlessBackendServiceReadiness.js";
 
-test("tracks loading-state transitions without dropping them", async () => {
+void test("tracks loading-state transitions without dropping them", async () => {
   const tracker = new HeadlessLoadingStateTracker();
 
   await tracker.updateState({ state: "initializing" });
@@ -26,7 +26,7 @@ test("tracks loading-state transitions without dropping them", async () => {
   ]);
 });
 
-test("certificate pin recovery fails explicitly instead of becoming a no-op", async () => {
+void test("certificate pin recovery fails explicitly instead of becoming a no-op", async () => {
   const handle = new HeadlessCertificatePinRecoveryHandle();
 
   await assert.rejects(handle.recoverCertificatePins(), {
@@ -35,7 +35,7 @@ test("certificate pin recovery fails explicitly instead of becoming a no-op", as
   });
 });
 
-test("creates deterministic headless system information", () => {
+void test("creates deterministic headless system information", () => {
   assert.deepEqual(createHeadlessSystemInfo({ arch: "x64", locale: "de-CH", platform: "win32" }), {
     arch: "x64",
     isSafeStorageAvailable: false,
@@ -44,7 +44,7 @@ test("creates deterministic headless system information", () => {
   });
 });
 
-test("explicit failure proxies surface unsupported frontend calls", () => {
+void test("explicit failure proxies surface unsupported frontend calls", () => {
   const electron = createExplicitFailureProxy<{ readonly restartApp: () => void }>("electron");
 
   assert.throws(() => electron.restartApp(), {
@@ -53,13 +53,13 @@ test("explicit failure proxies surface unsupported frontend calls", () => {
   });
 });
 
-test("headless logger assertions fail loudly", () => {
+void test("headless logger assertions fail loudly", () => {
   const logger = new HeadlessLoggerFactory().logger("test");
 
   assert.throws(() => logger.assert(false, "missing service"), /Assertion failed: test missing service/);
 });
 
-test("assesses implemented, upstream-factory, and explicit-failure contract readiness", () => {
+void test("assesses implemented, upstream-factory, and explicit-failure contract readiness", () => {
   const readiness = assessHeadlessBackendServiceReadiness(
     {
       backendInitMembers: ["electronEndpoint"],
@@ -124,7 +124,7 @@ test("assesses implemented, upstream-factory, and explicit-failure contract read
   );
 });
 
-test("marks upstream factory members implemented once runtime delegation is executable", () => {
+void test("marks upstream factory members implemented once runtime delegation is executable", () => {
   const readiness = assessHeadlessBackendServiceReadiness(
     {
       backendInitMembers: [],

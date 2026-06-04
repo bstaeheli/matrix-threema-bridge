@@ -28,16 +28,8 @@ export interface BridgeEventStore {
   recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }>;
   listEvents(ownerMatrixUserId?: string): Promise<readonly BridgeEvent[]>;
   getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined>;
-  hasEventForThreemaMessage(
-    ownerMatrixUserId: string,
-    loginId: string,
-    threemaMessageId: string
-  ): Promise<boolean>;
-  hasEventForMatrixMessage(
-    ownerMatrixUserId: string,
-    loginId: string,
-    matrixEventId: string
-  ): Promise<boolean>;
+  hasEventForThreemaMessage(ownerMatrixUserId: string, loginId: string, threemaMessageId: string): Promise<boolean>;
+  hasEventForMatrixMessage(ownerMatrixUserId: string, loginId: string, matrixEventId: string): Promise<boolean>;
   /** Attach the Threema message id to a previously recorded outbound claim. */
   attachThreemaMessageId(
     ownerMatrixUserId: string,
@@ -58,7 +50,7 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
   }
 
   public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
-    const duplicate = this.#events.some(e => isSameClaim(e, input));
+    const duplicate = this.#events.some((e) => isSameClaim(e, input));
     if (duplicate) {
       return { inserted: false };
     }
@@ -74,12 +66,12 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     if (ownerMatrixUserId === undefined) {
       return [...this.#events];
     }
-    return this.#events.filter(e => e.ownerMatrixUserId === ownerMatrixUserId);
+    return this.#events.filter((e) => e.ownerMatrixUserId === ownerMatrixUserId);
   }
 
   public async getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined> {
     const relevant = this.#events.filter(
-      e => e.ownerMatrixUserId === ownerMatrixUserId && e.loginId === loginId && e.direction === "threema-to-matrix"
+      (e) => e.ownerMatrixUserId === ownerMatrixUserId && e.loginId === loginId && e.direction === "threema-to-matrix"
     );
     if (relevant.length === 0) return undefined;
     return relevant.reduce((a, b) => (a.timestamp > b.timestamp ? a : b)).timestamp;
@@ -91,7 +83,7 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     threemaMessageId: string
   ): Promise<boolean> {
     return this.#events.some(
-      e =>
+      (e) =>
         e.ownerMatrixUserId === ownerMatrixUserId &&
         e.loginId === loginId &&
         e.threemaMessageId === threemaMessageId &&
@@ -105,7 +97,7 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     matrixEventId: string
   ): Promise<boolean> {
     return this.#events.some(
-      e =>
+      (e) =>
         e.ownerMatrixUserId === ownerMatrixUserId &&
         e.loginId === loginId &&
         e.matrixEventId === matrixEventId &&

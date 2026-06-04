@@ -34,8 +34,7 @@ export class SqlBridgeEventStore implements BridgeEventStore {
   }
 
   public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
-    const insertVerb =
-      this.#dialect === "postgres" ? "INSERT INTO events" : "INSERT OR IGNORE INTO events";
+    const insertVerb = this.#dialect === "postgres" ? "INSERT INTO events" : "INSERT OR IGNORE INTO events";
     const onConflict = this.#dialect === "postgres" ? " ON CONFLICT DO NOTHING" : "";
     const { changes } = await this.#executor.run(
       `${insertVerb}

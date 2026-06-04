@@ -16,7 +16,7 @@ const fixtureQrCode: PairingQrCode = {
   terminal: "terminal qr"
 };
 
-test("returns false when no Threema key storage exists in the profile", async () => {
+void test("returns false when no Threema key storage exists in the profile", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -28,7 +28,7 @@ test("returns false when no Threema key storage exists in the profile", async ()
   }
 });
 
-test("returns true when current Threema key storage exists in the profile", async () => {
+void test("returns true when current Threema key storage exists in the profile", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -43,7 +43,7 @@ test("returns true when current Threema key storage exists in the profile", asyn
   }
 });
 
-test("returns true when deprecated Threema key storage exists in the profile", async () => {
+void test("returns true when deprecated Threema key storage exists in the profile", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -58,22 +58,19 @@ test("returns true when deprecated Threema key storage exists in the profile", a
   }
 });
 
-test("rejects loading an existing identity when no key storage exists", async () => {
+void test("rejects loading an existing identity when no key storage exists", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
     const adapter = new ThreemaDesktopAdapter({ profileDir });
 
-    await assert.rejects(
-      adapter.loadExistingIdentity({ keyStoragePassword: "" }),
-      NoThreemaIdentityError
-    );
+    await assert.rejects(adapter.loadExistingIdentity({ keyStoragePassword: "" }), NoThreemaIdentityError);
   } finally {
     await rm(profileDir, { recursive: true, force: true });
   }
 });
 
-test("reports the exact upstream blocker for loading an existing identity", async () => {
+void test("reports the exact upstream blocker for loading an existing identity", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
   let loadAttemptProfileDir: string | undefined;
 
@@ -84,12 +81,12 @@ test("reports the exact upstream blocker for loading an existing identity", asyn
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity(options) {
+        loadExistingIdentity(options) {
           loadAttemptProfileDir = options.profileDir;
-          throw new ThreemaBackendIntegrationBlockedError("Backend.createFromKeyStorage is not wired");
+          return Promise.reject(new ThreemaBackendIntegrationBlockedError("Backend.createFromKeyStorage is not wired"));
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });
@@ -104,7 +101,7 @@ test("reports the exact upstream blocker for loading an existing identity", asyn
   }
 });
 
-test("starts pairing through the headless backend host", async () => {
+void test("starts pairing through the headless backend host", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
   let pairingAttemptProfileDir: string | undefined;
 
@@ -112,8 +109,8 @@ test("starts pairing through the headless backend host", async () => {
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity() {
-          throw new Error("not used");
+        loadExistingIdentity() {
+          return Promise.reject(new Error("not used"));
         },
         async startPairing(options) {
           pairingAttemptProfileDir = options.profileDir;
@@ -147,7 +144,7 @@ test("starts pairing through the headless backend host", async () => {
   }
 });
 
-test("sendTextMessage delegates to loaded identity and extracts identity from conversation ID", async () => {
+void test("sendTextMessage delegates to loaded identity and extracts identity from conversation ID", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -158,17 +155,17 @@ test("sendTextMessage delegates to loaded identity and extracts identity from co
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity() {
-          return {
+        loadExistingIdentity() {
+          return Promise.resolve({
             profileDir,
-            sendTextMessage: async (recipientIdentity: string, text: string) => {
+            sendTextMessage: (recipientIdentity: string, text: string) => {
               sentMessages.push({ identity: recipientIdentity, text });
-              return { messageId: "msg-123" };
+              return Promise.resolve({ messageId: "msg-123" });
             }
-          };
+          });
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });
@@ -190,7 +187,7 @@ test("sendTextMessage delegates to loaded identity and extracts identity from co
   }
 });
 
-test("disconnect tears down the loaded identity and blocks further sends until reloaded", async () => {
+void test("disconnect tears down the loaded identity and blocks further sends until reloaded", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -201,17 +198,18 @@ test("disconnect tears down the loaded identity and blocks further sends until r
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity() {
-          return {
+        loadExistingIdentity() {
+          return Promise.resolve({
             profileDir,
-            sendTextMessage: async () => ({ messageId: "msg-1" }),
-            disconnect: async () => {
+            sendTextMessage: () => Promise.resolve({ messageId: "msg-1" }),
+            disconnect: () => {
               disconnectCalls += 1;
+              return Promise.resolve();
             }
-          };
+          });
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });
@@ -234,7 +232,7 @@ test("disconnect tears down the loaded identity and blocks further sends until r
   }
 });
 
-test("incoming message callback is passed through to backend host", async () => {
+void test("incoming message callback is passed through to backend host", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -246,12 +244,12 @@ test("incoming message callback is passed through to backend host", async () => 
       profileDir,
       onIncomingMessage: () => {},
       backendHost: {
-        async loadExistingIdentity(options) {
+        loadExistingIdentity(options) {
           capturedCallback = options.onIncomingMessage;
-          return { profileDir };
+          return Promise.resolve({ profileDir });
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });
@@ -263,7 +261,7 @@ test("incoming message callback is passed through to backend host", async () => 
   }
 });
 
-test("sendTextMessage routes group conversations to sendGroupTextMessage", async () => {
+void test("sendTextMessage routes group conversations to sendGroupTextMessage", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -274,18 +272,18 @@ test("sendTextMessage routes group conversations to sendGroupTextMessage", async
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity() {
-          return {
+        loadExistingIdentity() {
+          return Promise.resolve({
             profileDir,
-            sendTextMessage: async () => { throw new Error("should not be called for groups"); },
-            sendGroupTextMessage: async (conversationTag: string, text: string) => {
+            sendTextMessage: () => Promise.reject(new Error("should not be called for groups")),
+            sendGroupTextMessage: (conversationTag: string, text: string) => {
               sentGroupTexts.push({ tag: conversationTag, text });
-              return { messageId: "grp-msg-1" };
+              return Promise.resolve({ messageId: "grp-msg-1" });
             }
-          };
+          });
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });
@@ -303,7 +301,7 @@ test("sendTextMessage routes group conversations to sendGroupTextMessage", async
   }
 });
 
-test("sendMediaMessage routes group conversations to sendGroupMediaMessage", async () => {
+void test("sendMediaMessage routes group conversations to sendGroupMediaMessage", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
 
   try {
@@ -314,18 +312,18 @@ test("sendMediaMessage routes group conversations to sendGroupMediaMessage", asy
     const adapter = new ThreemaDesktopAdapter({
       profileDir,
       backendHost: {
-        async loadExistingIdentity() {
-          return {
+        loadExistingIdentity() {
+          return Promise.resolve({
             profileDir,
-            sendMediaMessage: async () => { throw new Error("should not be called for groups"); },
-            sendGroupMediaMessage: async (conversationTag: string, media: { fileName?: string }) => {
+            sendMediaMessage: () => Promise.reject(new Error("should not be called for groups")),
+            sendGroupMediaMessage: (conversationTag: string, media: { fileName?: string }) => {
               sentGroupMedia.push({ tag: conversationTag, fileName: media.fileName });
-              return { messageId: "grp-media-1" };
+              return Promise.resolve({ messageId: "grp-media-1" });
             }
-          };
+          });
         },
-        async startPairing() {
-          throw new Error("not used");
+        startPairing() {
+          return Promise.reject(new Error("not used"));
         }
       }
     });

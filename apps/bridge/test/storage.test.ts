@@ -10,7 +10,7 @@ import { createProfileResolver } from "../src/storage/profile-paths.js";
 import { schemaStatementsFor } from "../src/storage/schema.js";
 import { createLoginId } from "../src/storage/user-logins.js";
 
-test("creates stable URL-safe login IDs from Matrix user IDs", () => {
+void test("creates stable URL-safe login IDs from Matrix user IDs", () => {
   const loginId = createLoginId("@alice:localhost");
 
   assert.equal(loginId, createLoginId("@alice:localhost"));
@@ -19,13 +19,13 @@ test("creates stable URL-safe login IDs from Matrix user IDs", () => {
   assert.match(loginId, /^[A-Za-z0-9_-]+$/);
 });
 
-test("resolves Threema profile directories from login IDs only", () => {
+void test("resolves Threema profile directories from login IDs only", () => {
   const resolver = createProfileResolver(path.join("data", "profiles"));
 
   assert.equal(resolver.resolve("login-1"), path.resolve("data", "profiles", "login-1"));
 });
 
-test("exposes metadata schema for all required multi-user mapping tables", () => {
+void test("exposes metadata schema for all required multi-user mapping tables", () => {
   const statements = schemaStatementsFor("postgres").join("\n");
 
   for (const tableName of ["user_logins", "remote_users", "portals", "events", "bridge_state"]) {
@@ -37,14 +37,11 @@ test("exposes metadata schema for all required multi-user mapping tables", () =>
       statements,
       new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName} \\([\\s\\S]*owner_matrix_user_id TEXT NOT NULL`)
     );
-    assert.match(
-      statements,
-      new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName} \\([\\s\\S]*login_id TEXT NOT NULL`)
-    );
+    assert.match(statements, new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName} \\([\\s\\S]*login_id TEXT NOT NULL`));
   }
 });
 
-test("creates isolated user logins with deterministic profile directories", async () => {
+void test("creates isolated user logins with deterministic profile directories", async () => {
   let currentTime = new Date("2026-05-29T00:00:00.000Z");
   const store = new InMemoryUserLoginStore({
     profileRoot: path.join("data", "profiles"),
@@ -70,7 +67,7 @@ test("creates isolated user logins with deterministic profile directories", asyn
   assert.equal(updatedAlice.updatedAt.toISOString(), "2026-05-29T00:01:00.000Z");
 });
 
-test("rejects duplicate and unknown user login updates explicitly", async () => {
+void test("rejects duplicate and unknown user login updates explicitly", async () => {
   const store = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   const login = await store.createUserLogin({ ownerMatrixUserId: "@alice:localhost" });
 

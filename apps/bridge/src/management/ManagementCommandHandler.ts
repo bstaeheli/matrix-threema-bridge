@@ -56,12 +56,12 @@ export class ManagementCommandHandler {
     this.#bridgeVersion = options.bridgeVersion ?? "dev";
     this.#clientForUser = options.clientForUser;
     this.#messenger = options.messenger;
-    this.#keyStoragePasswordForUser = options.keyStoragePasswordForUser ?? (async () => "");
-    this.#statusForUser = options.statusForUser ?? (async () => undefined);
-    this.#stopPairingForUser = options.stopPairingForUser ?? (async () => false);
-    this.#onPairingComplete = options.onPairingComplete ?? (async () => {});
-    this.#unpairUser = options.unpairUser ?? (async () => false);
-    this.#repairRoomsForUser = options.repairRoomsForUser ?? (async () => ({ repairedCount: 0 }));
+    this.#keyStoragePasswordForUser = options.keyStoragePasswordForUser ?? (() => Promise.resolve(""));
+    this.#statusForUser = options.statusForUser ?? (() => Promise.resolve(undefined));
+    this.#stopPairingForUser = options.stopPairingForUser ?? (() => Promise.resolve(false));
+    this.#onPairingComplete = options.onPairingComplete ?? (() => Promise.resolve());
+    this.#unpairUser = options.unpairUser ?? (() => Promise.resolve(false));
+    this.#repairRoomsForUser = options.repairRoomsForUser ?? (() => Promise.resolve({ repairedCount: 0 }));
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -208,11 +208,11 @@ export class ManagementCommandHandler {
     }
 
     if (state.state === "nominated") {
-      const displayEmojis = state.emojis.slice(0, 3).map((emoji) => emoji.emoji).join(" ");
-      await this.#messenger.sendNotice(
-        roomId,
-        `Select the matching emoji set on the phone: ${displayEmojis}`
-      );
+      const displayEmojis = state.emojis
+        .slice(0, 3)
+        .map((emoji) => emoji.emoji)
+        .join(" ");
+      await this.#messenger.sendNotice(roomId, `Select the matching emoji set on the phone: ${displayEmojis}`);
       return;
     }
 

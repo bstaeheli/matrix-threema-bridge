@@ -18,14 +18,14 @@ async function main() {
 
     console.log("\n✅ IDENTITY LOADED SUCCESSFULLY!");
     console.log("Result:", JSON.stringify(result, null, 2));
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("\n❌ LOAD FAILED!");
-    console.error("Error:", error?.message ?? error);
-    if (error?.stack) {
+    console.error("Error:", error instanceof Error ? error.message : error);
+    if (error instanceof Error && error.stack !== undefined) {
       console.error("Stack:", error.stack);
     }
     process.exit(1);
   }
 }
 
-main();
+void main();

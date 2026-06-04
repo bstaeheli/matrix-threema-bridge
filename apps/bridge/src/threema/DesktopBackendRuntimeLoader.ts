@@ -25,14 +25,7 @@ export interface DesktopBackendRuntimeLoaderProbeReport {
   readonly diagnostics: readonly string[];
 }
 
-const defaultWorkerEntrypoint = path.join(
-  "apps",
-  "desktop",
-  "src",
-  "worker",
-  "backend",
-  "backend-worker.ts"
-);
+const defaultWorkerEntrypoint = path.join("apps", "desktop", "src", "worker", "backend", "backend-worker.ts");
 
 export class DesktopBackendRuntimeLoader {
   readonly #upstreamRoot: string;

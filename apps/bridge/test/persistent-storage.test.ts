@@ -18,7 +18,7 @@ interface PersistentTestDatabase extends SqlExecutor {
   close(): void | Promise<void>;
 }
 
-test("persists bridge mapping stores across SQLite database reopen", async () => {
+void test("persists bridge mapping stores across SQLite database reopen", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "matrix-threema-bridge-storage-"));
   const databasePath = path.join(tempDir, "bridge.sqlite");
   const profileRoot = path.join(tempDir, "profiles");
@@ -33,7 +33,7 @@ test("persists bridge mapping stores across SQLite database reopen", async () =>
   }
 });
 
-test(
+void test(
   "persists bridge mapping stores across PostgreSQL reconnect",
   { skip: process.env.BRIDGE_DB_URI === undefined ? "BRIDGE_DB_URI is not configured" : false },
   async () => {
@@ -56,7 +56,7 @@ test(
   }
 );
 
-test("SQL user login store preserves explicit duplicate and missing-login errors", async () => {
+void test("SQL user login store preserves explicit duplicate and missing-login errors", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");
   await database.migrate();
   const store = new SqlUserLoginStore({ executor: database, profileRoot: "profiles" });
@@ -126,7 +126,10 @@ async function exercisePersistentMappingStores(options: {
   const secondEvents = new SqlBridgeEventStore({ executor: secondDatabase });
 
   assert.equal((await secondLogins.getDefaultLogin("@alice:localhost"))?.status, "paired");
-  assert.equal((await secondLogins.getUserLogin(alice.loginId))?.profileDir, path.join(options.profileRoot, alice.loginId));
+  assert.equal(
+    (await secondLogins.getUserLogin(alice.loginId))?.profileDir,
+    path.join(options.profileRoot, alice.loginId)
+  );
   assert.equal(
     (await secondRemoteUsers.getRemoteUser("@alice:localhost", alice.loginId, "ECHOECHO"))?.matrixUserId,
     remoteUser.matrixUserId
@@ -135,7 +138,10 @@ async function exercisePersistentMappingStores(options: {
     (await secondPortals.getPortalByConversation("@alice:localhost", alice.loginId, "contact:ECHOECHO"))?.matrixRoomId,
     portal.matrixRoomId
   );
-  assert.equal((await secondPortals.getPortalByMatrixRoomId("!echo:localhost"))?.threemaConversationId, "contact:ECHOECHO");
+  assert.equal(
+    (await secondPortals.getPortalByMatrixRoomId("!echo:localhost"))?.threemaConversationId,
+    "contact:ECHOECHO"
+  );
   assert.deepEqual(
     (await secondEvents.listEvents()).map((event) => ({
       direction: event.direction,
