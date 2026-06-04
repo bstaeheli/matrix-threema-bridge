@@ -1,0 +1,277 @@
+import { randomUUID } from "node:crypto";
+import type {
+  BackfillMessage,
+  IncomingThreemaMessageEvent,
+  LoadExistingIdentityOptions,
+  PairingState,
+  SendMediaMessageOptions,
+  SendTextMessageOptions,
+  SentThreemaMessage
+} from "../threema/ThreemaBridgeClient.js";
+
+// ---------------------------------------------------------------------------
+// Commands (parent → child)
+// ---------------------------------------------------------------------------
+
+export interface LoadCommand {
+  readonly kind: "command";
+  readonly type: "load";
+  readonly id: string;
+  readonly options: LoadExistingIdentityOptions;
+}
+
+export interface HasIdentityCommand {
+  readonly kind: "command";
+  readonly type: "hasIdentity";
+  readonly id: string;
+}
+
+export interface SendTextCommand {
+  readonly kind: "command";
+  readonly type: "sendText";
+  readonly id: string;
+  readonly options: SendTextMessageOptions;
+}
+
+export interface SendMediaCommand {
+  readonly kind: "command";
+  readonly type: "sendMedia";
+  readonly id: string;
+  readonly options: SendMediaMessageOptions;
+}
+
+export interface BackfillCommand {
+  readonly kind: "command";
+  readonly type: "backfill";
+  readonly id: string;
+  readonly sinceMs: number;
+  readonly maxMessages?: number;
+}
+
+export interface DisconnectCommand {
+  readonly kind: "command";
+  readonly type: "disconnect";
+  readonly id: string;
+}
+
+export interface StartPairingCommand {
+  readonly kind: "command";
+  readonly type: "startPairing";
+  readonly id: string;
+  readonly keyStoragePassword: string;
+}
+
+export type ParentToChildMessage =
+  | LoadCommand
+  | HasIdentityCommand
+  | SendTextCommand
+  | SendMediaCommand
+  | BackfillCommand
+  | DisconnectCommand
+  | StartPairingCommand;
+
+// ---------------------------------------------------------------------------
+// Response result types per command
+// ---------------------------------------------------------------------------
+
+export type CommandResultMap = {
+  load: void;
+  hasIdentity: boolean;
+  sendText: SentThreemaMessage;
+  sendMedia: SentThreemaMessage;
+  backfill: readonly BackfillMessage[];
+  disconnect: void;
+  startPairing: void;
+};
+
+// ---------------------------------------------------------------------------
+// Responses (child → parent, correlated by id)
+// ---------------------------------------------------------------------------
+
+export interface OkResponse<R> {
+  readonly kind: "response";
+  readonly id: string;
+  readonly ok: true;
+  readonly result: R;
+}
+
+export interface ErrorResponse {
+  readonly kind: "response";
+  readonly id: string;
+  readonly ok: false;
+  readonly error: { readonly message: string; readonly name?: string };
+}
+
+export type CommandResponse<T extends ParentToChildMessage["type"] = ParentToChildMessage["type"]> =
+  | OkResponse<CommandResultMap[T]>
+  | ErrorResponse;
+
+// ---------------------------------------------------------------------------
+// Events (child → parent, unsolicited, no id)
+// ---------------------------------------------------------------------------
+
+export interface ReadyEvent {
+  readonly kind: "event";
+  readonly type: "ready";
+}
+
+export interface IncomingMessageEvent {
+  readonly kind: "event";
+  readonly type: "incomingMessage";
+  readonly event: IncomingThreemaMessageEvent;
+}
+
+export interface ConnectionErrorEvent {
+  readonly kind: "event";
+  readonly type: "connectionError";
+  readonly error: { readonly message: string; readonly name?: string };
+}
+
+export interface PairingStateEvent {
+  readonly kind: "event";
+  readonly type: "pairingState";
+  readonly state: PairingState;
+}
+
+export interface FatalEvent {
+  readonly kind: "event";
+  readonly type: "fatal";
+  readonly error: { readonly message: string };
+}
+
+export type ChildEvent = ReadyEvent | IncomingMessageEvent | ConnectionErrorEvent | PairingStateEvent | FatalEvent;
+
+// ---------------------------------------------------------------------------
+// Combined child → parent message union
+// ---------------------------------------------------------------------------
+
+export type ChildToParentMessage = CommandResponse | ChildEvent;
+
+// ---------------------------------------------------------------------------
+// Serialized error shape
+// ---------------------------------------------------------------------------
+
+export interface SerializedError {
+  readonly message: string;
+  readonly name?: string;
+}
+
+function deserializeError(serialized: SerializedError): Error {
+  const err = new Error(serialized.message);
+  if (serialized.name !== undefined) {
+    err.name = serialized.name;
+  }
+  return err;
+}
+
+// ---------------------------------------------------------------------------
+// RpcEndpoint
+// ---------------------------------------------------------------------------
+
+export interface RpcEndpointOptions {
+  /** Sends a message to the remote side. */
+  readonly send: (msg: ChildToParentMessage | ParentToChildMessage) => void;
+  /** Called when an unsolicited event arrives from the child. */
+  readonly onEvent?: (event: ChildEvent) => void;
+  /** Per-request timeout in milliseconds. Defaults to no timeout. */
+  readonly timeoutMs?: number;
+}
+
+interface PendingRequest {
+  readonly resolve: (result: unknown) => void;
+  readonly reject: (err: Error) => void;
+  readonly timeoutHandle?: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Transport-agnostic RPC helper for parent↔child IPC.
+ *
+ * Inject a `send` function pointing at the remote side's input. Call
+ * `handleMessage` whenever a message arrives from the remote side.
+ * Use `request` to send a command and await its correlated response.
+ */
+export class RpcEndpoint {
+  private readonly _send: (msg: ChildToParentMessage | ParentToChildMessage) => void;
+  private readonly _onEvent: ((event: ChildEvent) => void) | undefined;
+  private readonly _timeoutMs: number | undefined;
+  private readonly _pending = new Map<string, PendingRequest>();
+  private _disposed = false;
+
+  public constructor(options: RpcEndpointOptions) {
+    this._send = options.send;
+    this._onEvent = options.onEvent;
+    this._timeoutMs = options.timeoutMs;
+  }
+
+  /**
+   * Send a command and return a Promise that resolves/rejects when the
+   * matching response (same `id`) arrives.
+   */
+  public request<T extends ParentToChildMessage>(
+    command: Omit<T, "kind" | "id"> & { type: T["type"] }
+  ): Promise<CommandResultMap[T["type"]]> {
+    if (this._disposed) {
+      return Promise.reject(new Error("RpcEndpoint has been disposed"));
+    }
+
+    const id = randomUUID();
+    const msg = { ...command, kind: "command" as const, id } as unknown as ParentToChildMessage;
+
+    return new Promise<CommandResultMap[T["type"]]>((resolve, reject) => {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      if (this._timeoutMs !== undefined) {
+        timeoutHandle = setTimeout(() => {
+          if (this._pending.delete(id)) {
+            reject(new Error(`RPC request timed out after ${this._timeoutMs}ms (id=${id}, type=${command.type})`));
+          }
+        }, this._timeoutMs);
+      }
+
+      this._pending.set(id, {
+        resolve: resolve as (result: unknown) => void,
+        reject,
+        timeoutHandle
+      });
+
+      this._send(msg);
+    });
+  }
+
+  /**
+   * Feed an incoming message from the remote side into this endpoint.
+   * Responses are correlated by id; events are forwarded to `onEvent`.
+   */
+  public handleMessage(msg: ChildToParentMessage | ParentToChildMessage): void {
+    if (msg.kind === "response") {
+      const pending = this._pending.get(msg.id);
+      if (pending === undefined) return;
+
+      clearTimeout(pending.timeoutHandle);
+      this._pending.delete(msg.id);
+
+      if (msg.ok) {
+        pending.resolve(msg.result);
+      } else {
+        pending.reject(deserializeError(msg.error));
+      }
+    } else if (msg.kind === "event") {
+      this._onEvent?.(msg);
+    }
+    // "command" messages arriving on this side are ignored by the RpcEndpoint
+    // (the worker side will handle them through a separate dispatch layer).
+  }
+
+  /**
+   * Dispose this endpoint, rejecting all still-pending requests immediately.
+   */
+  public dispose(): void {
+    if (this._disposed) return;
+    this._disposed = true;
+
+    for (const [id, pending] of this._pending) {
+      clearTimeout(pending.timeoutHandle);
+      pending.reject(new Error(`RpcEndpoint disposed with pending request (id=${id})`));
+    }
+    this._pending.clear();
+  }
+}
