@@ -64,11 +64,18 @@ Touched: `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (avatar/membe
 `matrix/ThreemaIncomingTextRouter.ts` and `matrix/MatrixAppServiceRuntime.ts`
 (`MatrixRoomService` avatar + membership), `storage/SqlRemoteUserStore.ts`.
 
-### Phase 2 — Edits, deletes & reactions
+### Phase 2 — Replies, edits, deletes & reactions
 
-Goal: keep bridged conversations faithful over time.
+Goal: keep bridged conversations faithful over time. All of these are message-relationship features
+resolved against the `events` mapping table (counterpart message id ↔ Matrix event id).
 
 Scope:
+- **Quoted replies (found missing in the 2026-06-04 live test; both directions currently unbridged):**
+  Incoming Threema quote → Matrix rich reply (`m.relates_to` → `m.in_reply_to.event_id` plus a
+  fallback formatted body), resolving the quoted Threema message id to its Matrix event via the
+  `events` table. Outgoing Matrix rich reply → Threema quote referencing the original Threema message
+  id. When the quoted original isn't in the mapping (e.g. pre-bridge history), degrade gracefully to a
+  plain message.
 - Incoming Threema message edits → Matrix `m.replace`; deletes → Matrix redactions; reactions →
   `m.annotation`. Add the corresponding new-message/notification handling in the headless runtime and
   new event types through the incoming routers, resolving the original via the `events` mapping table.
@@ -76,6 +83,8 @@ Scope:
   in `AppServiceTextMessageRouter`.
 
 Acceptance:
+- Replying with a quote on either side lands as a quote/rich-reply on the other, threaded to the
+  correct original via the event mapping; an unknown original degrades to a plain message (no error).
 - Editing/deleting/reacting on either side is reflected on the other, matched to the original message
   via the event mapping; no echo loops.
 
