@@ -150,7 +150,7 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
 
 function createLogger(loginId?: string): Logger {
   const base = pino({
-    level: "info",
+    level: process.env.BRIDGE_LOG_LEVEL ?? "info",
     serializers: {
       err: pino.stdSerializers.err
     },
