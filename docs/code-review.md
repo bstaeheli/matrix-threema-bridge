@@ -45,9 +45,11 @@
 - **Impact:** With an omitted/empty allowlist, any (even federated) Matrix account can use the bridge, start a Threema pairing, and create resources/sessions. The example and Ansible configs do set `allowed_users` (e.g. `@*:domain`), but omitting it fails **open silently** instead of closed.
 - **Recommendation:** Fail-closed: an empty/undefined list → **deny all**. An open deployment should require an explicit wildcard (`@*:domain`), never the absence of the setting. Optionally log a warning at startup when a wildcard is active.
 
-### [SEC-02] Global shared key-storage password with empty fallback            Severity: High
+### [SEC-02] Global shared key-storage password with empty fallback            Severity: High — 🟢 mitigation accepted (won't-fix on the per-login part)
 
-> ✅ **Partially resolved** (Tier 1, branch `fix/tier1-hardening`): an empty `THREEMA_KEY_STORAGE_PASSWORD` now causes a fail-fast (start refused). The refactor to a **per-login secret** (instead of a global value) is still outstanding.
+> ✅ **Mitigated** (Tier 1, branch `fix/tier1-hardening`): an empty `THREEMA_KEY_STORAGE_PASSWORD` now causes a fail-fast (start refused), so identities are never written with an empty-derived key.
+>
+> 🟢 **Per-login refactor deliberately not pursued (operator decision, 2026-06-06):** the move to a random per-login secret is **accepted as won't-fix** for this deployment. The residual risk is understood and accepted: a single compromised `THREEMA_KEY_STORAGE_PASSWORD` unlocks **all** users' key storage. This is acceptable for the current single-operator / small-trusted-group model; revisit if the bridge is ever opened to mutually-distrusting tenants.
 
 - **File:** `apps/bridge/src/main.ts:249` and `apps/bridge/src/main.ts:329` — `process.env.THREEMA_KEY_STORAGE_PASSWORD ?? ""`
 - **Finding:** The password for **all** users' Threema key storage comes from a single environment variable; if unset, the **empty string** is used. Deriving via Argon2 over an empty password leaves the key storage effectively unprotected.
@@ -70,13 +72,14 @@
 - **Impact:** Over-claiming: the exclusive claim was not limited to the local HS and could collide with other bridges; unanchored `.*` patterns matched more than intended. In practice Synapse only routes for its own domain, but the registration entry was still too broad and semantically wrong.
 - **✅ Resolved:** Both patterns are now anchored to the homeserver domain and end (`$`): `@threema_.*:<domain>$` (exclusive) and `@<senderLocalpart>:<domain>$` (non-exclusive), with the domain regex-escaped so its dots are literal. The domain is threaded through `MatrixAppServiceRegistrationOptions.homeserverDomain` (fed from `config.homeserver.domain` in `main.ts`), and the Ansible template mirrors it via `matrix_threema_bridge_homeserver_domain | regex_escape`. A focused test asserts the namespaces match local-domain MXIDs but not the same localparts on a foreign homeserver, and that the escaped dot is not a wildcard.
 
-### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium — 🟡 partially addressed
+### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` — among others the blob-URL log `:309`, DGID capture/log `:805-816`, device IDs `:793-799`, various `console.info/debug/warn` in the virtual source
 - **Finding:** The bundled headless runtime uses `console.*` throughout. These outputs do **not** go through the Pino redaction allowlist defined in `main.ts:52-68`. Logged items include the DGID (64-char hex device-group identifier), device IDs, (partially) masked blob URLs, and contact identities.
 - **Impact:** Sensitive identifiers land on stdout regardless of the redaction config; in `format: json` production logs they are persisted and can be aggregated. Weakens the confidentiality of device/identity metadata.
 - **Recommendation:** Route runtime logging through the already-injected logger factory or a redaction-aware sink; do not log DGID/device IDs/URLs at `info`, but at `debug` and/or masked.
-- **🟡 Partially addressed (QUA-03):** Runtime/backend logging no longer bypasses Pino — it now flows through `threema-runtime`/`threema-backend` Pino children, so the central level control and JSON formatting apply uniformly. **Remaining:** Pino `redact` matches structured field *paths*, not free-text message content or the generic `args` array, so DGID/device-ID *values* are still not masked, and some are still emitted at `info`. Closing this needs value-level masking (or demoting those specific lines to `debug`) inside the runtime — tracked as a follow-up.
+- **✅ Step 1 (QUA-03):** Runtime/backend logging no longer bypasses Pino — it flows through `threema-runtime`/`threema-backend` Pino children, so central level control and JSON formatting apply uniformly.
+- **✅ Resolved (value masking):** All runtime *and* vendor logging funnels through a single host-side sink (`HeadlessBackendRuntimeLoader.#createRuntimeLogSink`), which now applies `maskRuntimeLogSecrets()` to both the composed message and every string arg before handing them to Pino. This closes the gap Pino's path-based `redact` can't reach (identifiers embedded in free text): it strips the `deviceId=`/`deviceGroupId=` query params from blob-mirror URLs (the `directBlobDownload: fetching <url>` line logged both in full at `info`) and masks standalone 64-char hex DGIDs (e.g. the vendor `… DGID = <hex>` line), keeping only a short prefix for log correlation. Done host-side in type-checked TS so the bundled runtime stays byte-identical; covered by `test/headless-runtime-log-redaction.test.ts`. *Residual (accepted):* masking targets the documented string-embedded identifiers; secrets buried inside structured object args are not deep-scanned, and 8-char contact identities are not masked (too generic to pattern-match without corrupting ordinary text).
 
 ### [SEC-06] Latent path traversal in profile path resolution            Severity: Low
 
@@ -349,7 +352,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 
 1. ✅ **SEC-01** — `allowed_users` fail-closed (empty/missing list → deny all).
 2. ✅ **SEC-03** — `registration.yaml` `0640` + Synapse group (`matrix_threema_bridge_registration_group`).
-3. 🟡 **SEC-02** — empty key-storage password now refused at start (fail-fast). *Open: switch to a per-login secret.*
+3. 🟢 **SEC-02** — empty key-storage password refused at start (fail-fast). Per-login secret **deliberately not pursued** (operator decision 2026-06-06; shared-password residual risk accepted for the single-operator / small-trusted-group model).
 4. ✅ **SEC-08** — version removed from unauthenticated `/health`.
 
 ### Tier 2 — Lifecycle refactor (fixes the dominant stability defect) — ✅ done (`feat/lifecycle-teardown`)
@@ -374,7 +377,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 14. **ARC-05** — `pg.Pool` with reconnect; optional `transaction(fn)`.
 15. 🟡 **QUA-05 / ARC-02** — ✅ main runtime extracted to a real file (`threema/runtime/headless-backend-runtime.runtime.ts`; loader 1463→457 lines; bundled `.mjs` byte-identical before/after), ✅ vendor commit pinned (submodule @ `4a2bf30`, bumps gated by inventory/contract tests + build guards). *Remaining:* factory runtime still embedded, full vendor type-checking of the extracted file deferred, `main.ts` decomposition untouched.
 16. ~~**QUA-02** — remove or correctly wire the dead export `toMatrixTextMessageEvent`.~~ ✅ removed.
-17. ~~**QUA-03 / SEC-05** — route runtime `console.*` logging through a Pino child (uniform redaction/levels/JSON).~~ ✅ QUA-03 done (logging unified through Pino children); 🟡 SEC-05 value-level masking of DGID/device IDs remains a follow-up.
+17. ~~**QUA-03 / SEC-05** — route runtime `console.*` logging through a Pino child (uniform redaction/levels/JSON).~~ ✅ QUA-03 done (logging unified through Pino children); ✅ SEC-05 done — value-level masking of DGID/device IDs/blob-URL params in the host-side log sink (`maskRuntimeLogSecrets`), tested.
 
 ### Tier 5 — Known limitations / hardening notes (deliberate, as needed)
 

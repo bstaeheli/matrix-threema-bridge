@@ -77,8 +77,12 @@ export class HeadlessBackendRuntimeLoader {
     };
     return (level, args) => {
       const mapped = levelMap[level] ?? "info";
-      const message = args.map((arg) => (typeof arg === "string" ? arg : safeStringify(arg))).join(" ");
-      runtimeLog[mapped]({ args }, message);
+      // All runtime/vendor logging funnels through here, so this is the single point
+      // where we strip sensitive identifiers that Pino's path-based `redact` cannot
+      // reach because they are embedded in free-text messages (SEC-05).
+      const maskedArgs = args.map((arg) => (typeof arg === "string" ? maskRuntimeLogSecrets(arg) : arg));
+      const message = maskedArgs.map((arg) => (typeof arg === "string" ? arg : safeStringify(arg))).join(" ");
+      runtimeLog[mapped]({ args: maskedArgs }, maskRuntimeLogSecrets(message));
     };
   }
 
@@ -418,6 +422,26 @@ function getDesktopAppRoot(upstreamRoot: string): string {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strips sensitive device/identity material from free-text runtime log lines.
+ *
+ * The bundled headless runtime funnels all of its (and the vendor's) logging through the
+ * `onLog` sink, but Pino's `redact` only masks structured field *paths* — it cannot touch
+ * identifiers that the runtime embeds directly in message strings (SEC-05). We mask them
+ * here, before the text reaches Pino:
+ *  - `deviceId=` / `deviceGroupId=` query parameters in blob-mirror URLs (e.g. the
+ *    `directBlobDownload: fetching <url>` line, which logs both in full at `info`);
+ *  - standalone 64-char hex Device Group IDs (DGID), e.g. the vendor's `… DGID = <hex>` line.
+ *
+ * A short prefix of the DGID is kept so log lines can still be correlated without revealing
+ * the full identifier.
+ */
+export function maskRuntimeLogSecrets(text: string): string {
+  return text
+    .replace(/\b(deviceId|deviceGroupId)=[0-9a-fA-F]+/g, "$1=<redacted>")
+    .replace(/\b[0-9a-fA-F]{64}\b/g, (hex) => `${hex.slice(0, 6)}…<redacted>`);
 }
 
 function safeStringify(value: unknown): string {
