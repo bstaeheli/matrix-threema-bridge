@@ -5,6 +5,7 @@ export interface MatrixAppServiceRegistrationOptions {
   readonly homeserverToken: string;
   readonly appserviceToken: string;
   readonly senderLocalpart: string;
+  readonly homeserverDomain: string;
   readonly url: string;
   readonly ghostUserLocalpartPrefix?: string;
   readonly rateLimited?: boolean;
@@ -31,6 +32,7 @@ export function createMatrixAppServiceRegistration(
   options: MatrixAppServiceRegistrationOptions
 ): MatrixAppServiceRegistration {
   const ghostPrefix = options.ghostUserLocalpartPrefix ?? "threema_";
+  const domain = escapeRegex(options.homeserverDomain);
   return {
     id: options.id,
     hs_token: options.homeserverToken,
@@ -39,12 +41,14 @@ export function createMatrixAppServiceRegistration(
     sender_localpart: options.senderLocalpart,
     rate_limited: options.rateLimited ?? false,
     namespaces: {
-      // Ghost users are exclusively owned by the bridge
+      // Ghost users are exclusively owned by the bridge.
       // Bot user is included (non-exclusive) so Synapse forwards events from
-      // management rooms that contain only the bot and real Matrix users
+      // management rooms that contain only the bot and real Matrix users.
+      // Both patterns are anchored to the homeserver domain and end ($) so the
+      // bridge only claims MXIDs on its own homeserver (SEC-04).
       users: [
-        { regex: `@${escapeRegex(ghostPrefix)}.*`, exclusive: true },
-        { regex: `@${escapeRegex(options.senderLocalpart)}:.*`, exclusive: false }
+        { regex: `@${escapeRegex(ghostPrefix)}.*:${domain}$`, exclusive: true },
+        { regex: `@${escapeRegex(options.senderLocalpart)}:${domain}$`, exclusive: false }
       ],
       aliases: [],
       rooms: []

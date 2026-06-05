@@ -12,9 +12,9 @@ sender_localpart: "{{ matrix_threema_bridge_sender_localpart }}"
 rate_limited: false
 namespaces:
   users:
-    - regex: "@{{ matrix_threema_bridge_username_prefix }}.*"
+    - regex: "@{{ matrix_threema_bridge_username_prefix }}.*:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$"
       exclusive: true
-    - regex: "@{{ matrix_threema_bridge_sender_localpart }}:.*"
+    - regex: "@{{ matrix_threema_bridge_sender_localpart }}:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$"
       exclusive: false
   aliases: []
   rooms: []

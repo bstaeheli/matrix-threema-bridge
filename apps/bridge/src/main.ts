@@ -111,6 +111,7 @@ async function main(): Promise<void> {
         homeserverToken: config.appservice.hs_token,
         appserviceToken: config.appservice.as_token,
         senderLocalpart: config.appservice.sender_localpart,
+        homeserverDomain: config.homeserver.domain,
         url: config.appservice.address
       });
       const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);

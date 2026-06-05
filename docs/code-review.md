@@ -63,12 +63,12 @@
 - **Impact:** Any local account on the host can read the AppService tokens. With the `as_token` the bridge can be fully impersonated (send messages as any ghost, read events); the `hs_token` allows forging homeserver→AS transactions.
 - **Recommendation:** Set mode to `0640` (or `0600`), owner = bridge uid (1000), analogous to `config.yaml`.
 
-### [SEC-04] AppService namespace regex too broad / not domain-anchored            Severity: Medium
+### [SEC-04] AppService namespace regex too broad / not domain-anchored            Severity: Medium — ✅ resolved
 
 - **File:** `apps/bridge/src/matrix/MatrixAppServiceRegistration.ts:46-47`; mirrored in `deploy/ansible/roles/matrix-threema-bridge/templates/registration.yaml.j2:15-18`
-- **Finding:** The user namespaces are `@threema_.*` (exclusive) and `@<senderLocalpart>:.*` (non-exclusive). Neither is anchored to the homeserver domain nor at the end (`$` missing). `@threema_.*` thus claims `@threema_*` localparts on **all** domains.
-- **Impact:** Over-claiming: the exclusive claim is not limited to the local HS and can collide with other bridges; unanchored `.*` patterns match more than intended. In practice Synapse only routes for its own domain, but the registration entry is still too broad and semantically wrong.
-- **Recommendation:** Anchor to domain and end, e.g. `@threema_.*:your\.domain$` (escape the domain). Adjust the generator (`createMatrixAppServiceRegistration`) and the Ansible template together; thread the domain through as an option.
+- **Finding:** The user namespaces were `@threema_.*` (exclusive) and `@<senderLocalpart>:.*` (non-exclusive). Neither was anchored to the homeserver domain nor at the end (`$` missing). `@threema_.*` thus claimed `@threema_*` localparts on **all** domains.
+- **Impact:** Over-claiming: the exclusive claim was not limited to the local HS and could collide with other bridges; unanchored `.*` patterns matched more than intended. In practice Synapse only routes for its own domain, but the registration entry was still too broad and semantically wrong.
+- **✅ Resolved:** Both patterns are now anchored to the homeserver domain and end (`$`): `@threema_.*:<domain>$` (exclusive) and `@<senderLocalpart>:<domain>$` (non-exclusive), with the domain regex-escaped so its dots are literal. The domain is threaded through `MatrixAppServiceRegistrationOptions.homeserverDomain` (fed from `config.homeserver.domain` in `main.ts`), and the Ansible template mirrors it via `matrix_threema_bridge_homeserver_domain | regex_escape`. A focused test asserts the namespaces match local-domain MXIDs but not the same localparts on a foreign homeserver, and that the escaped dot is not a wildcard.
 
 ### [SEC-05] Logging in the headless runtime bypasses Pino redaction            Severity: Medium — 🟡 partially addressed
 
@@ -380,7 +380,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 
 18. **ARC-03** — *accepted design* (shared ghost per Threema identity, consistent with mautrix-signal). Optional: prefer the contact's broadcast nickname over a locally assigned name to remove the cosmetic last-writer-wins; per-owner namespacing only for hostile multi-tenant.
 19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
-20. **SEC-04** — anchor the namespace regex to domain/end.
+20. ✅ **SEC-04** — namespace regexes anchored to the homeserver domain + end (`@…:<domain>$`, domain regex-escaped); threaded via `homeserverDomain` option + Ansible `regex_escape`, guarded by a foreign-domain test.
 21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
 22. **SEC-06** — profile-path containment check. *(QUA-04 stricter tsconfig flags ✅ done in the Tier-4 tooling pass; `exactOptionalPropertyTypes` still deferred.)*
 

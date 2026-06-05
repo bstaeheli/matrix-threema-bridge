@@ -601,6 +601,7 @@ void test("creates a Matrix AppService registration template for bridge bot and 
     homeserverToken: "hs-secret",
     appserviceToken: "as-secret",
     senderLocalpart: "threemabridge",
+    homeserverDomain: "example.org",
     url: "http://bridge:29335",
     ghostUserLocalpartPrefix: "threema_"
   });
@@ -614,14 +615,32 @@ void test("creates a Matrix AppService registration template for bridge bot and 
     rate_limited: false,
     namespaces: {
       users: [
-        { regex: "@threema_.*", exclusive: true },
-        { regex: "@threemabridge:.*", exclusive: false }
+        // Anchored to the homeserver domain and end ($) so the bridge only
+        // claims MXIDs on its own homeserver, with the domain dots escaped (SEC-04).
+        { regex: "@threema_.*:example\\.org$", exclusive: true },
+        { regex: "@threemabridge:example\\.org$", exclusive: false }
       ],
       aliases: [],
       rooms: []
     }
   });
   assert.match(createMatrixAppServiceRegistrationYaml(registrationFromOptions()), /sender_localpart: threemabridge/);
+});
+
+void test("anchors the AppService namespaces to the homeserver domain (SEC-04)", () => {
+  const registration = createMatrixAppServiceRegistration(registrationFromOptions());
+  const [ghostNamespace, botNamespace] = registration.namespaces.users;
+  const ghost = new RegExp(ghostNamespace.regex);
+  const bot = new RegExp(botNamespace.regex);
+
+  // Claims ghosts/bot only on its own homeserver…
+  assert.ok(ghost.test("@threema_abcd1234:example.org"));
+  assert.ok(bot.test("@threemabridge:example.org"));
+  // …and not the same localparts on a foreign homeserver.
+  assert.ok(!ghost.test("@threema_abcd1234:evil.example"));
+  assert.ok(!bot.test("@threemabridge:evil.example"));
+  // The domain dot is escaped, so it is not a wildcard.
+  assert.ok(!ghost.test("@threema_abcd1234:exampleXorg"));
 });
 
 void test("adapts matrix-appservice-bridge events into the runtime controller", async () => {
@@ -680,6 +699,7 @@ function registrationFromOptions() {
     homeserverToken: "hs-secret",
     appserviceToken: "as-secret",
     senderLocalpart: "threemabridge",
+    homeserverDomain: "example.org",
     url: "http://bridge:29335"
   };
 }
