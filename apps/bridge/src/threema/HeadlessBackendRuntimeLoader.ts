@@ -329,6 +329,18 @@ function createVirtualRuntimeSource(): string {
       console[level](...args);
     }
 
+    // De-duplicates inbound dispatches across the notification hook and the message-store
+    // observer (a direct message fires both). Per process; one backend per process.
+    const __dispatchedInboundIds = new Set();
+    function __dispatchInbound(options, payload) {
+      const id = payload?.messageId;
+      if (id !== undefined && id !== null) {
+        if (__dispatchedInboundIds.has(id)) return;
+        __dispatchedInboundIds.add(id);
+      }
+      options.onIncomingMessage(payload);
+    }
+
     ${createHeadlessDesktopFactoryVirtualSource()}
 
     let wasmPackagesInitialized = false;
@@ -693,12 +705,102 @@ function createVirtualRuntimeSource(): string {
       return results;
     }
 
+    // Observe the message store for NEW inbound messages. Unlike the notification hook (which
+    // only fires for messages received directly while this device is the connection leader),
+    // this catches REFLECTED messages too (synced from the phone-leader), which is the normal
+    // case for a secondary-device bridge.
+    //
+    // Implemented by POLLING the message store (the same .get() enumeration backfill uses) rather
+    // than reactive .delta subscriptions. Reason (proven in the vendor): getAllMessages() returns
+    // a FRESH LocalSetBasedSetStore per call that keeps its source subscription alive only while
+    // the store object is strongly referenced — it registers with a FinalizationRegistry and tears
+    // that subscription down once the store is garbage-collected (common/utils/store/set-store.ts).
+    // Subscribing to .delta without retaining the store object let it be GC'd, silently stopping
+    // updates (no error). Polling sidesteps that ownership subtlety. A seen-set avoids
+    // re-dispatching, and a receivedAt floor avoids re-bridging the post-connect reflection sync of
+    // history (offline history is handled separately by backfill).
+    function startInboundMessageObserver(handle, options, startedAt) {
+      if (!options?.onIncomingMessage) return () => {};
+      const GRACE_MS = 10000;
+      const POLL_MS = 1500;
+      const seen = new Set();
+      let disposed = false;
+
+      async function handleNewMessage(conversationTag, receiver, receiverType, msgStore) {
+        let msg;
+        try { msg = msgStore.get(); } catch { return; }
+        if (msg?.view?.direction === 1) return; // outbound — never echo our own sends
+        const receivedAt = msg?.view?.receivedAt;
+        // Skip historical messages dragged in by the post-connect reflection sync.
+        if (!receivedAt || receivedAt.getTime() < startedAt - GRACE_MS) return;
+        const messageId = msg.view.id.toString();
+        let senderIdentity, senderName, groupName, body, media;
+        if (receiverType === 0) {
+          senderIdentity = receiver.view.identity;
+          senderName = receiver.view.displayName;
+        } else {
+          groupName = receiver.view.displayName;
+          try {
+            const sender = msg.controller.sender().get();
+            senderIdentity = sender.view.identity;
+            senderName = sender.view.displayName;
+          } catch { return; }
+        }
+        const type = msg.type;
+        if (type === "text") {
+          body = msg.view.text;
+        } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
+          media = await waitForBlobAndFetch(msgStore, 15000);
+          if (!media) { hlog("warn", "[headless] observer: media not available, skipping", messageId); return; }
+        } else {
+          return; // unsupported message type
+        }
+        hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
+        __dispatchInbound(options, { senderIdentity, senderName, groupName, body, media, conversationTag, messageId });
+      }
+
+      function scan(seedOnly) {
+        let convs;
+        try { convs = handle.model.conversations.getAll().get(); } catch (err) {
+          hlog("warn", "[headless] observer: failed to read conversations:", err?.message ?? err);
+          return;
+        }
+        for (const convStore of convs) {
+          let conv, receiver, receiverType, conversationTag, messages;
+          try {
+            conv = convStore.get();
+            receiver = conv.controller.receiver().get();
+            receiverType = receiver.type; // 0=CONTACT, 2=GROUP
+            if (receiverType !== 0 && receiverType !== 2) continue;
+            conversationTag = receiver.controller.notificationTag;
+            if (!conversationTag) continue;
+            messages = conv.controller.getAllMessages().get();
+          } catch { continue; }
+          for (const msgStore of messages) {
+            let id;
+            try { id = msgStore.get().view.id.toString(); } catch { continue; }
+            if (seen.has(id)) continue;
+            seen.add(id);
+            if (seedOnly) continue;
+            void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
+              .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
+          }
+        }
+      }
+
+      scan(true); // seed existing message ids so only new arrivals are dispatched
+      const timer = setInterval(() => { if (!disposed) scan(false); }, POLL_MS);
+      if (timer.unref) timer.unref();
+      hlog("info", "[headless] inbound message-store observer started (polling)");
+      return () => { disposed = true; clearInterval(timer); };
+    }
+
     function createNotificationCreator(options, getHandle) {
       return {
         [TRANSFER_HANDLER]: PROXY_HANDLER,
         async create(notification) {
           hlog("debug", "[headless] notification.create:", notification.type, notification.options?.tag, notification.identifier);
-          if (notification.type === "new-message" && options?.onIncomingMessage) {
+          if (notification.type === "new-message" && options?.onIncomingMessage && !process.env.BRIDGE_DISABLE_NOTIFICATION_HOOK) {
             const tag = notification.options?.tag ?? "";
             // tag is "contact-XXXXXXXX" for 1:1 or "group-CREATOR-HEXID" for groups
             const body = notification.options?.body;
@@ -748,7 +850,7 @@ function createVirtualRuntimeSource(): string {
             }
 
             hlog("debug", "[headless] dispatching onIncomingMessage:", tag, "media:", media !== undefined, "body:", body !== undefined);
-            options.onIncomingMessage({
+            __dispatchInbound(options, {
               senderIdentity,
               senderName,
               groupName,
@@ -935,6 +1037,17 @@ function createVirtualRuntimeSource(): string {
       // Restore original
       endpoint.exposeProxy = origExposeProxy;
 
+      // Start the message-store observer so REFLECTED inbound messages (the normal case when the
+      // user's phone is the connection leader) are bridged too, not just leader-direct messages.
+      let stopInboundObserver = () => {};
+      if (capturedHandle) {
+        try {
+          stopInboundObserver = startInboundMessageObserver(capturedHandle, options, Date.now());
+        } catch (err) {
+          hlog("warn", "[headless] failed to start inbound message observer:", err?.message ?? err);
+        }
+      }
+
       // Catch connection errors (e.g. DESK-487 / code=4112 Duplicate connection) to prevent
       // unhandled rejection from crashing the process via WASM abort. Hoisted to the function
       // scope so disconnect() can deregister it; otherwise every loadExistingIdentity leaks a
@@ -960,6 +1073,7 @@ function createVirtualRuntimeSource(): string {
       // backend does not immediately reconnect and trigger a fresh 'Duplicate connection'),
       // then deregister the connection-error listener registered above.
       async function disconnect() {
+        try { stopInboundObserver(); } catch {}
         if (connectionErrorHandler) {
           process.off('unhandledRejection', connectionErrorHandler);
           connectionErrorHandler = undefined;
