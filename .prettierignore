@@ -1,5 +1,6 @@
 dist
 node_modules
+.pnpm-store
 vendor
 pnpm-lock.yaml
 

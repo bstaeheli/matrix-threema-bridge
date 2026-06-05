@@ -4,8 +4,19 @@ import eslintConfigPrettier from "eslint-config-prettier";
 
 export default tseslint.config(
   {
-    // Generated output, third-party sources, and generated JS are never linted.
-    ignores: ["dist/", "**/dist/", "node_modules/", "**/node_modules/", "vendor/", "apps/bridge/dist/"]
+    // Generated output, third-party sources, the package store, and generated JS are never linted.
+    // ".pnpm-store/" matters in CI, where pnpm's store lands inside the workspace and its package
+    // extraction temp dirs (e.g. better-sqlite3 test files) would otherwise be linted by `eslint .`.
+    ignores: [
+      "dist/",
+      "**/dist/",
+      "node_modules/",
+      "**/node_modules/",
+      ".pnpm-store/",
+      "**/.pnpm-store/",
+      "vendor/",
+      "apps/bridge/dist/"
+    ]
   },
   js.configs.recommended,
   {
