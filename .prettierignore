@@ -4,5 +4,9 @@ node_modules
 vendor
 pnpm-lock.yaml
 
+# Headless runtime source text — extracted vendor glue fed to esbuild, kept verbatim
+# (formatting it would diverge the bundled runtime). See the file header.
+apps/bridge/src/threema/runtime/
+
 # Prose/docs are authored by hand; don't let the formatter churn them.
 **/*.md

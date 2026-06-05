@@ -15,7 +15,10 @@ export default tseslint.config(
       ".pnpm-store/",
       "**/.pnpm-store/",
       "vendor/",
-      "apps/bridge/dist/"
+      "apps/bridge/dist/",
+      // Headless runtime *source text* (vendor "~/common/*" imports, bundled by esbuild — not
+      // part of the bridge TS program, so typed linting cannot resolve it). See its file header.
+      "apps/bridge/src/threema/runtime/"
     ]
   },
   js.configs.recommended,

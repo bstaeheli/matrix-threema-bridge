@@ -7,7 +7,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-runtime-source.mjs",
     "dev": "tsx src/main.ts",
     "start": "node dist/main.js",
     "test": "tsx --test \"test/**/*.test.ts\""

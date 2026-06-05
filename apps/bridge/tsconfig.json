@@ -6,5 +6,8 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["dist", "node_modules"]
+  // src/threema/runtime/** is the headless runtime *source text* (it imports the vendor
+  // "~/common/*" graph and only resolves inside the esbuild bundle). It is not part of the
+  // bridge TS program: read as text and bundled by esbuild, then copied into dist by the build.
+  "exclude": ["dist", "node_modules", "src/threema/runtime"]
 }
