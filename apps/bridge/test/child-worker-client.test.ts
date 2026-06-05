@@ -491,12 +491,17 @@ void test("startPairing: rejected while a session child is already running", asy
   });
 });
 
-void test("resolveWorkerForkTarget: synthetic .ts URL falls back to the bare tsx specifier", () => {
-  // tsx is not resolvable from a synthetic path, so the loader resolution falls
-  // back to the bare "tsx" specifier.
+void test("resolveWorkerForkTarget: .ts URL targets worker.ts and imports a tsx loader", () => {
+  // For a .ts entry the child must load TypeScript via tsx. execArgv[1] is either an absolute
+  // file:// loader path (when tsx resolves from the given location) or the bare "tsx" fallback
+  // (when it does not). Which one depends on the environment — e.g. from this synthetic path tsx
+  // is unresolvable locally but resolvable on CI — so accept both. The production absolute-path
+  // case is asserted strictly in the next test.
   const result = resolveWorkerForkTarget("file:///some/project/src/worker/ChildWorkerClient.ts");
   assert.ok(result.modulePath.endsWith("worker.ts"), `expected worker.ts, got ${result.modulePath}`);
-  assert.deepEqual(result.execArgv, ["--import", "tsx"]);
+  assert.equal(result.execArgv[0], "--import");
+  const loader = result.execArgv[1] ?? "";
+  assert.ok(loader === "tsx" || /^file:\/\/.*tsx.*\.mjs$/.test(loader), `unexpected tsx loader: ${loader}`);
 });
 
 void test("resolveWorkerForkTarget: real .ts module URL resolves tsx to an absolute loader path", () => {
