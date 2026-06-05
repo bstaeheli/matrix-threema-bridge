@@ -710,20 +710,23 @@ function createVirtualRuntimeSource(): string {
     // this catches REFLECTED messages too (synced from the phone-leader), which is the normal
     // case for a secondary-device bridge.
     //
-    // Implemented by POLLING the message store (the same .get() enumeration backfill uses) rather
-    // than reactive .delta subscriptions. Reason (proven in the vendor): getAllMessages() returns
-    // a FRESH LocalSetBasedSetStore per call that keeps its source subscription alive only while
-    // the store object is strongly referenced — it registers with a FinalizationRegistry and tears
-    // that subscription down once the store is garbage-collected (common/utils/store/set-store.ts).
-    // Subscribing to .delta without retaining the store object let it be GC'd, silently stopping
-    // updates (no error). Polling sidesteps that ownership subtlety. A seen-set avoids
-    // re-dispatching, and a receivedAt floor avoids re-bridging the post-connect reflection sync of
-    // history (offline history is handled separately by backfill).
+    // Reactive: subscribes to each conversation's getAllMessages().delta (ADDED), and to the
+    // conversations-set delta for conversations created later. CRITICAL OWNERSHIP DETAIL:
+    // getAllMessages() returns a fresh LocalSetBasedSetStore that keeps its own source subscription
+    // alive only while strongly referenced — it tears it down via a FinalizationRegistry on GC
+    // (common/utils/store/set-store.ts:127-146). So every such store is retained in retainedStores
+    // for the session lifetime; dropping the reference would silently stop updates. Released on
+    // disconnect. No full-history scan: delta only delivers new additions, and the offline gap is
+    // handled separately by backfill (which anchors on the last bridged event in the bridge DB). A
+    // receivedAt floor drops the post-connect reflection sync of older history; cross-process dedup
+    // is the bridge event store, intra-process dedup is __dispatchInbound.
     function startInboundMessageObserver(handle, options, startedAt) {
       if (!options?.onIncomingMessage) return () => {};
+      const DELTA_ADDED = 0; // DeltaUpdateType.ADDED
       const GRACE_MS = 10000;
-      const POLL_MS = 1500;
-      const seen = new Set();
+      const retainedStores = []; // strong refs so the set stores are not GC'd (see above)
+      const unsubscribers = [];
+      const subscribedConvTags = new Set();
       let disposed = false;
 
       async function handleNewMessage(conversationTag, receiver, receiverType, msgStore) {
@@ -759,40 +762,65 @@ function createVirtualRuntimeSource(): string {
         __dispatchInbound(options, { senderIdentity, senderName, groupName, body, media, conversationTag, messageId });
       }
 
-      function scan(seedOnly) {
-        let convs;
-        try { convs = handle.model.conversations.getAll().get(); } catch (err) {
-          hlog("warn", "[headless] observer: failed to read conversations:", err?.message ?? err);
-          return;
+      function subscribeConversation(convStore) {
+        if (disposed) return;
+        let conv, receiver, receiverType, conversationTag, messagesSet;
+        try {
+          conv = convStore.get();
+          receiver = conv.controller.receiver().get();
+          receiverType = receiver.type; // 0=CONTACT, 2=GROUP
+          if (receiverType !== 0 && receiverType !== 2) return;
+          conversationTag = receiver.controller.notificationTag;
+          if (!conversationTag || subscribedConvTags.has(conversationTag)) return;
+          messagesSet = conv.controller.getAllMessages();
+        } catch { return; }
+        subscribedConvTags.add(conversationTag);
+        retainedStores.push(messagesSet); // retain — see ownership note above
+        try {
+          const unsub = messagesSet.delta.subscribe((delta) => {
+            if (disposed || !delta || delta[0] !== DELTA_ADDED) return;
+            for (const msgStore of (delta[1] ?? [])) {
+              void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
+                .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
+            }
+          });
+          unsubscribers.push(unsub);
+        } catch (err) {
+          hlog("warn", "[headless] observer: failed to subscribe conversation", conversationTag, err?.message ?? err);
         }
-        for (const convStore of convs) {
-          let conv, receiver, receiverType, conversationTag, messages;
-          try {
-            conv = convStore.get();
-            receiver = conv.controller.receiver().get();
-            receiverType = receiver.type; // 0=CONTACT, 2=GROUP
-            if (receiverType !== 0 && receiverType !== 2) continue;
-            conversationTag = receiver.controller.notificationTag;
-            if (!conversationTag) continue;
-            messages = conv.controller.getAllMessages().get();
-          } catch { continue; }
-          for (const msgStore of messages) {
-            let id;
-            try { id = msgStore.get().view.id.toString(); } catch { continue; }
-            if (seen.has(id)) continue;
-            seen.add(id);
-            if (seedOnly) continue;
-            void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
-              .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
+        // One-time scan of current messages to catch any added between conversation creation and
+        // this subscription (e.g. a brand-new conversation's first message). The receivedAt floor
+        // and __dispatchInbound dedup keep this from re-bridging history or double-dispatching.
+        try {
+          for (const msgStore of messagesSet.get()) {
+            void handleNewMessage(conversationTag, receiver, receiverType, msgStore).catch(() => {});
           }
-        }
+        } catch {}
       }
 
-      scan(true); // seed existing message ids so only new arrivals are dispatched
-      const timer = setInterval(() => { if (!disposed) scan(false); }, POLL_MS);
-      if (timer.unref) timer.unref();
-      hlog("info", "[headless] inbound message-store observer started (polling)");
-      return () => { disposed = true; clearInterval(timer); };
+      let convSet;
+      try { convSet = handle.model.conversations.getAll(); } catch (err) {
+        hlog("warn", "[headless] observer: no conversations store:", err?.message ?? err);
+        return () => {};
+      }
+      retainedStores.push(convSet); // retain the conversations set too
+      try { for (const convStore of convSet.get()) subscribeConversation(convStore); } catch {}
+      try {
+        const convUnsub = convSet.delta.subscribe((delta) => {
+          if (disposed || !delta || delta[0] !== DELTA_ADDED) return;
+          for (const convStore of (delta[1] ?? [])) subscribeConversation(convStore);
+        });
+        unsubscribers.push(convUnsub);
+      } catch (err) {
+        hlog("warn", "[headless] observer: failed to subscribe conversations delta:", err?.message ?? err);
+      }
+
+      hlog("info", "[headless] inbound message-store observer started (reactive)");
+      return () => {
+        disposed = true;
+        for (const unsub of unsubscribers) { try { unsub(); } catch {} }
+        retainedStores.length = 0; // release strong refs
+      };
     }
 
     function createNotificationCreator(options, getHandle) {
