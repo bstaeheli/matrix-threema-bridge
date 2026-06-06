@@ -61,6 +61,8 @@ threema:
   # Use "sandbox" for development with Threema Sandbox app/account.
   # Use "live" for real Threema pairing (requires normal Threema app).
   environment: sandbox
+  # SPKI certificate pinning for Threema servers (defaults to true). Kill-switch only.
+  # tls_pinning: true
 
 # Directory where per-user Threema Desktop profiles (key storage) are stored.
 # Each user login gets an isolated subdirectory.

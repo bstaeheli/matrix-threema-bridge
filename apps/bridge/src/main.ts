@@ -188,6 +188,7 @@ async function main(): Promise<void> {
         loginId: login.loginId,
         profileDir: login.profileDir,
         environment: config.threema.environment,
+        tlsPinning: config.threema.tls_pinning,
         logger,
         onIncomingMessage: (message) => {
           if (message.senderIdentity === undefined) {

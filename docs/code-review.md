@@ -105,12 +105,12 @@
 - **Impact:** Unauthenticated version disclosure facilitates targeted attacks against known weaknesses of a version. Low impact.
 - **Recommendation:** Return only `{ ok: true }` in the unauthenticated response; put the version behind auth or omit it entirely.
 
-### [SEC-09] Direct blob-download fallback uses default TLS without pinning            Severity: Info
+### [SEC-09] Direct blob-download fallback uses default TLS without pinning            Severity: Info — ✅ resolved
 
-- **File:** `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts:280-370` (`directBlobDownload`, `httpsGet` `:315`)
+- **File:** `apps/bridge/src/threema/runtime/headless-backend-runtime.runtime.ts` (`directBlobDownload`, `httpsGet`)
 - **Finding:** When the internal blob download hangs in headless mode, a fallback fetches the encrypted blob directly from the Threema blob mirror via `https.get` (system CA, no pinning) and decrypts it in-memory via `tweetnacl.secretbox` (24-byte nonce, last byte `1`).
 - **Impact:** Low: the payload is end-to-end NaCl-encrypted — a MITM at the TLS layer would only get ciphertext; the key comes from the (already decrypted) message view. Positive: media is processed **in-memory**, no temp files. Timeouts (30s/5s/15s) are set.
-- **Recommendation:** Document as a deliberate fallback; acceptable. Optionally consider gating the fallback behind a config flag.
+- **✅ Resolved (as a consequence of ARC-06):** the blob fallback uses `node:https`, which goes through the now-patched `tls.connect`, so the blob-mirror host (`*.threema.ch` / `*.test.threema.ch`) is SPKI-pinned like every other Threema connection. The payload was already E2E-encrypted; transport is now pinned too.
 
 ### Positives / strengths (Security)
 
@@ -308,12 +308,13 @@
 - **✅ Resolved:** `PostgresBridgeDatabase` now runs over a `pg.Pool`, so a dropped connection is discarded and the next query transparently runs on a fresh one (no restart). Idle-client pool errors are surfaced via the injected Pino logger instead of crashing the process. The per-connection `search_path` is set once for every connection (incl. reconnects) via the libpq `options` startup parameter rather than a one-shot `SET`. `SqlExecutor` gains an optional `transaction(fn)`: Postgres checks out a single pool client and runs `BEGIN`/the callback/`COMMIT`-or-`ROLLBACK` on that **pinned** connection (releasing it in `finally`); SQLite drives `BEGIN`/`COMMIT`/`ROLLBACK` on its one handle. Migrations were moved onto the same pinned-connection mechanism (previously they relied on the single-`Client` assumption — see the updated `migrations.ts` note). Verified against a live Postgres 16: connect/`CREATE SCHEMA`/`search_path`, pinned migrations, CRUD across a close→reopen reconnect, `ON CONFLICT` dedup, and `transaction(fn)` commit/rollback all pass. *Note:* the existing check-then-insert paths (`createPortal`, `recordEvent`) are already guarded by the COR-04 per-conversation mutex and the COR-05/06 partial-unique indexes, so `transaction(fn)` is provided as infrastructure for future multi-step writes rather than retrofitted onto them.
 - *Side fix:* the `BRIDGE_DB_URI`-gated Postgres persistence test never passed a `dialect` to `SqlBridgeEventStore`, so it emitted SQLite `INSERT OR IGNORE` against PG and had evidently never actually been run against a real Postgres; the test now threads the dialect (production wiring in `main.ts` was already correct).
 
-### [ARC-06] TLS cert pinning disabled in the headless build            Severity: Medium
+### [ARC-06] TLS cert pinning disabled in the headless build            Severity: Medium — ✅ resolved
 
-- **File:** `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:65` — `TLS_CERTIFICATE_PINS: []`
-- **Finding:** The headless wiring blanks the pin list that upstream Threema Desktop ships. The CSP chat layer does keep its static `CHAT_SERVER_KEY` (`:105-110`/`:122-127`, E2E authentication independent of TLS), but directory/blob/safe/rendezvous traffic over HTTPS/WSS now relies only on system-CA TLS.
+- **File:** `apps/bridge/src/threema/DesktopBackendBuildWiring.ts:65` (`TLS_CERTIFICATE_PINS: []`); resolved in `apps/bridge/src/threema/tls-pinning.ts`
+- **Finding:** The headless wiring blanks the pin list that upstream Threema Desktop ships. The CSP chat layer does keep its static `CHAT_SERVER_KEY` (`:105-110`/`:122-127`, E2E authentication independent of TLS), but directory/blob/safe/rendezvous traffic over HTTPS/WSS relied only on system-CA TLS.
 - **Impact:** A TLS MITM (rogue CA) could observe/redirect non-CSP traffic (directory lookups, blob fetches); chat payloads remain end-to-end encrypted and server-authenticated. Net: weakened transport hardening vs. upstream, mostly metadata exposure. Cross-reference **SEC-09**.
-- **Recommendation:** Adopt the public upstream pins into the headless wiring — or document the de-pinning as a deliberate trade-off.
+- **Key constraint found:** upstream's `TLS_CERTIFICATE_PINS` is enforced **only in the Electron main process** (`electron-utils.ts` / `electron-main.ts` via `setCertificateVerifyProc`); nothing reads it outside `/electron/`. In the headless Node build there is no Electron, so merely *populating* the array would be inert. Real pinning therefore had to be re-implemented at the Node TLS layer.
+- **✅ Resolved:** `installThreemaTlsPinning()` (new `tls-pinning.ts`) patches `tls.connect` to add an SPKI (HPKP-style) check on top of normal certificate validation, scoped to the Threema server domains via `selectThreemaPinSet`. Because all Threema traffic funnels through `tls.connect` (undici `WebSocket`/`fetch` for mediator/directory, `node:https` for the blob fallback), this one hook covers every connection the runtime makes; non-Threema hosts (Matrix, Postgres) fall through to default validation untouched. The pins are the public upstream sha256/base64 SPKIs (`*.threema.ch`, `*.test.threema.ch`, `*.sfu.threema.ch`, `*.threema.com`), matching any certificate in the presented chain (the pins are CA SPKIs, so leaf rotation is tolerated). Installed once at worker startup; an operator kill-switch (`threema.tls_pinning: false` → `BRIDGE_THREEMA_TLS_PINNING=off`) exists in case Threema rotates to an unpinned key. **Verified live:** real `ds-apip.threema.ch` and `ds-apip.test.threema.ch` chains match the pins; a foreign valid certificate (example.com) is rejected for a Threema host; pinned hosts still connect end-to-end and non-pinned hosts are unaffected. Pure logic covered by `test/tls-pinning.test.ts`.
 
 ### [ARC-07] Group rooms with incomplete membership            Severity: Low
 
@@ -385,7 +386,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 18. **ARC-03** — *accepted design* (shared ghost per Threema identity, consistent with mautrix-signal). Optional: prefer the contact's broadcast nickname over a locally assigned name to remove the cosmetic last-writer-wins; per-owner namespacing only for hostile multi-tenant.
 19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
 20. ✅ **SEC-04** — namespace regexes anchored to the homeserver domain + end (`@…:<domain>$`, domain regex-escaped); threaded via `homeserverDomain` option + Ansible `regex_escape`, guarded by a foreign-domain test.
-21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
+21. ✅ **ARC-06 / SEC-09** — real SPKI pinning re-implemented at the Node TLS layer (`tls-pinning.ts`, `tls.connect` hook scoped to Threema domains; upstream pins were Electron-only and inert headless). Kill-switch `threema.tls_pinning`. Verified live against `ds-apip.threema.ch`/`.test.threema.ch` incl. foreign-cert rejection; SEC-09 blob fallback pinned as a consequence.
 22. ✅ **SEC-06** — profile-path resolver now charset-validates the login id (`^[A-Za-z0-9_-]+$`) and enforces post-resolve containment (`path.relative`), fail-closed + tested. *(QUA-04 stricter tsconfig flags ✅ done in the Tier-4 tooling pass; `exactOptionalPropertyTypes` still deferred.)*
 
 ### Cross-check against `PROJECTPLAN.md` (known issues)

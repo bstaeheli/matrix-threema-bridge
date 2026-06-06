@@ -33,7 +33,10 @@ const configSchema = z.object({
     })
   }),
   threema: z.object({
-    environment: z.enum(["sandbox", "live"])
+    environment: z.enum(["sandbox", "live"]),
+    // SPKI certificate pinning for Threema servers (ARC-06). On by default; set false only as a
+    // kill-switch if Threema rotates to a certificate whose public key is not yet pinned.
+    tls_pinning: z.boolean().default(true)
   }),
   profiles_dir: z.string().min(1),
   logging: z.object({

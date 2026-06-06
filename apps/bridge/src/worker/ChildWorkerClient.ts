@@ -120,6 +120,8 @@ export interface ChildWorkerClientOptions {
   readonly loginId: string;
   readonly profileDir: string;
   readonly environment?: "sandbox" | "live";
+  /** SPKI certificate pinning for Threema servers (ARC-06). Defaults to enabled. */
+  readonly tlsPinning?: boolean;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly logger?: pino.Logger;
@@ -179,6 +181,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #loginId: string;
   readonly #profileDir: string;
   readonly #environment: "sandbox" | "live";
+  readonly #tlsPinning: boolean;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #logger: pino.Logger | undefined;
@@ -200,6 +203,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#loginId = options.loginId;
     this.#profileDir = options.profileDir;
     this.#environment = options.environment ?? "sandbox";
+    this.#tlsPinning = options.tlsPinning ?? true;
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onConnectionError = options.onConnectionError;
     this.#logger = options.logger;
@@ -244,7 +248,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       THREEMA_KEY_STORAGE_PASSWORD: options.keyStoragePassword,
       BRIDGE_LOGIN_ID: this.#loginId,
       BRIDGE_PROFILE_DIR: this.#profileDir,
-      BRIDGE_THREEMA_ENV: this.#environment
+      BRIDGE_THREEMA_ENV: this.#environment,
+      BRIDGE_THREEMA_TLS_PINNING: this.#tlsPinning ? "on" : "off"
     };
 
     const { modulePath } = resolveWorkerForkTarget(import.meta.url);
@@ -490,6 +495,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       BRIDGE_LOGIN_ID: this.#loginId,
       BRIDGE_PROFILE_DIR: this.#profileDir,
       BRIDGE_THREEMA_ENV: this.#environment,
+      BRIDGE_THREEMA_TLS_PINNING: this.#tlsPinning ? "on" : "off",
       BRIDGE_WORKER_MODE: "pair"
     };
 

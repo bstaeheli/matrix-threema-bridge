@@ -13,6 +13,7 @@ import type {
 } from "./ipc-protocol.js";
 import { HeadlessThreemaBackendHost } from "../threema/HeadlessThreemaBackendHost.js";
 import { ThreemaDesktopAdapter } from "../threema/ThreemaDesktopAdapter.js";
+import { installThreemaTlsPinning } from "../threema/tls-pinning.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -204,6 +205,15 @@ async function bootstrap(): Promise<void> {
       "THREEMA_KEY_STORAGE_PASSWORD is not set. Refusing to start: an empty key-storage password leaves Threema identities unencrypted at rest."
     );
     return;
+  }
+
+  // Pin the Threema server certificates' public keys before any connection is opened (ARC-06).
+  // Enabled by default; `BRIDGE_THREEMA_TLS_PINNING=off` is an operator kill-switch in case
+  // Threema rotates to a certificate whose SPKI is not yet in the pinned set.
+  if (process.env.BRIDGE_THREEMA_TLS_PINNING !== "off") {
+    installThreemaTlsPinning(logger);
+  } else {
+    logger.warn("Threema TLS certificate pinning is DISABLED (BRIDGE_THREEMA_TLS_PINNING=off)");
   }
 
   process.on("uncaughtException", (err: Error) => {
