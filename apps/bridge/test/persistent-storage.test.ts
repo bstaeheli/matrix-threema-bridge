@@ -10,6 +10,7 @@ import { SqlPortalStore } from "../src/storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "../src/storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "../src/storage/SqlUserLoginStore.js";
 import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
+import type { DatabaseDialect } from "../src/storage/schema.js";
 import type { SqlExecutor } from "../src/storage/sql.js";
 import { DuplicateUserLoginError, UserLoginNotFoundError, createLoginId } from "../src/storage/user-logins.js";
 
@@ -26,6 +27,7 @@ void test("persists bridge mapping stores across SQLite database reopen", async 
   try {
     await exercisePersistentMappingStores({
       profileRoot,
+      dialect: "sqlite",
       openDatabase: () => SqliteBridgeDatabase.open(databasePath)
     });
   } finally {
@@ -45,6 +47,7 @@ void test(
     try {
       await exercisePersistentMappingStores({
         profileRoot: path.join(tempDir, "profiles"),
+        dialect: "postgres",
         openDatabase: () => PostgresBridgeDatabase.connect({ connectionString, schema })
       });
     } finally {
@@ -74,6 +77,7 @@ void test("SQL user login store preserves explicit duplicate and missing-login e
 
 async function exercisePersistentMappingStores(options: {
   readonly profileRoot: string;
+  readonly dialect: DatabaseDialect;
   readonly openDatabase: () => Promise<PersistentTestDatabase>;
 }): Promise<void> {
   let currentTime = new Date("2026-05-30T10:00:00.000Z");
@@ -91,7 +95,11 @@ async function exercisePersistentMappingStores(options: {
     now: () => currentTime
   });
   const firstPortals = new SqlPortalStore({ executor: firstDatabase, now: () => currentTime });
-  const firstEvents = new SqlBridgeEventStore({ executor: firstDatabase, now: () => currentTime });
+  const firstEvents = new SqlBridgeEventStore({
+    executor: firstDatabase,
+    dialect: options.dialect,
+    now: () => currentTime
+  });
 
   const alice = await firstLogins.createUserLogin({ ownerMatrixUserId: "@alice:localhost" });
   currentTime = new Date("2026-05-30T10:01:00.000Z");
@@ -123,7 +131,7 @@ async function exercisePersistentMappingStores(options: {
   const secondLogins = new SqlUserLoginStore({ executor: secondDatabase, profileRoot: options.profileRoot });
   const secondRemoteUsers = new SqlRemoteUserStore({ executor: secondDatabase, homeserverDomain: "localhost" });
   const secondPortals = new SqlPortalStore({ executor: secondDatabase });
-  const secondEvents = new SqlBridgeEventStore({ executor: secondDatabase });
+  const secondEvents = new SqlBridgeEventStore({ executor: secondDatabase, dialect: options.dialect });
 
   assert.equal((await secondLogins.getDefaultLogin("@alice:localhost"))?.status, "paired");
   assert.equal(

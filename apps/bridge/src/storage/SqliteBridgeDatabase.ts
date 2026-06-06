@@ -32,6 +32,27 @@ export class SqliteBridgeDatabase implements SqlExecutor {
     await new MigrationRunner({ executor: this, dialect: "sqlite", transaction }).run();
   }
 
+  /**
+   * Runs `fn` inside a single transaction. SQLite uses one connection, so the `tx` executor is
+   * this same instance; statements issued through it commit together or roll back together if
+   * `fn` throws. Not re-entrant — SQLite does not support nested `BEGIN`.
+   */
+  public async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    this.#database.exec("BEGIN");
+    try {
+      const result = await fn(this);
+      this.#database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.#database.exec("ROLLBACK");
+      } catch {
+        // ignore — surface the original error below
+      }
+      throw error;
+    }
+  }
+
   public async run(sql: string, parameters: readonly SqlValue[] = []): Promise<{ readonly changes: number }> {
     const info = this.#database.prepare(sql).run(...parameters);
     return { changes: Number(info.changes) };

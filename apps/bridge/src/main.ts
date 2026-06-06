@@ -2,7 +2,7 @@ import { access, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import pino from "pino";
+import pino, { type Logger } from "pino";
 import { ZodError } from "zod";
 import { createAllowedUserMatcher, loadConfig, type BridgeConfig } from "./config.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
@@ -88,12 +88,13 @@ function hasArgument(name: string): boolean {
 }
 
 async function openDatabase(
-  config: BridgeConfig
+  config: BridgeConfig,
+  logger: Logger
 ): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
   if (config.database.type === "sqlite") {
     return await SqliteBridgeDatabase.open(config.database.uri);
   }
-  return await PostgresBridgeDatabase.connect({ connectionString: config.database.uri });
+  return await PostgresBridgeDatabase.connect({ connectionString: config.database.uri, logger });
 }
 
 async function main(): Promise<void> {
@@ -147,7 +148,7 @@ async function main(): Promise<void> {
     }
 
     // --- Database ---
-    const database = await openDatabase(config);
+    const database = await openDatabase(config, logger);
     await database.migrate();
     logger.info("Database migrated");
 

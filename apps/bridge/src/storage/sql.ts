@@ -5,6 +5,12 @@ export interface SqlExecutor {
   run(sql: string, parameters?: readonly SqlValue[]): Promise<{ readonly changes: number }>;
   get<Row extends SqlRow>(sql: string, parameters?: readonly SqlValue[]): Promise<Row | undefined>;
   all<Row extends SqlRow>(sql: string, parameters?: readonly SqlValue[]): Promise<readonly Row[]>;
+  /**
+   * Optionally run `fn` atomically: all statements issued through the `tx` executor handed to
+   * `fn` commit together, or roll back together if `fn` throws. The concrete database backends
+   * implement this; lightweight test doubles may omit it. Not re-entrant — do not nest.
+   */
+  transaction?<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
 }
 
 export function requireString(row: SqlRow, key: string): string {

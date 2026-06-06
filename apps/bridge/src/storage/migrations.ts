@@ -24,11 +24,12 @@ export interface Migration {
  * leave a half-applied step with (or without) a recorded version:
  *
  * - SQLite (`node:sqlite` `DatabaseSync`) runs `BEGIN`/`COMMIT`/`ROLLBACK` on its one handle.
- * - PostgreSQL runs on a single `pg.Client` (review finding ARC-05), so `BEGIN`/`COMMIT`/
- *   `ROLLBACK` issued as plain statements apply to that same connection. There is no
- *   connection pool to confuse the transaction with — which is exactly why the simple
- *   `run("BEGIN")` / `run("COMMIT")` approach is safe here today. If ARC-05 later
- *   introduces a `pg.Pool`, this boundary must move to a pinned/checked-out connection.
+ * - PostgreSQL now runs on a `pg.Pool` (ARC-05 resolved): because successive pool queries may
+ *   land on different connections, `PostgresBridgeDatabase.migrate()` checks out a single
+ *   client and injects a {@link MigrationTransaction} plus an executor that both run on *that*
+ *   pinned connection, so the step's statements and its `BEGIN`/`COMMIT`/`ROLLBACK` stay
+ *   together. The default {@link executorTransaction} below is therefore only safe for a
+ *   single-connection backend (SQLite); pooled backends must inject a pinned transaction.
  */
 export interface MigrationTransaction {
   begin(): Promise<void>;
