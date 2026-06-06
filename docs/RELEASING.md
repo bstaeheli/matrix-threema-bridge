@@ -68,7 +68,7 @@ auto-generated notes. Check progress under **Actions** and the result under **Re
 - **Registry auth — no secret needed by default.** The workflow pushes with the
   automatic Actions job token (`github.token`) and `permissions: packages: write`.
   Only if your instance restricts package push via the auto token do you need a
-  fallback: create a Forgejo access token with scope `write:package`
+  fallback: create a Codeberg access token with scope `write:package`
   (https://codeberg.org/user/settings/applications) and add it as the repo secret
   `REGISTRY_TOKEN` (https://codeberg.org/bstaeheli/matrix-threema-bridge/settings/actions/secrets).
   Optionally set `REGISTRY_USER` (defaults to the pushing user).

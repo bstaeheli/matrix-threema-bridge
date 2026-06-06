@@ -46,7 +46,7 @@ Do the following:
      `curl -s -o /dev/null -w '%{http_code}' https://codeberg.org/api/v1/repos/bstaeheli/matrix-threema-bridge/releases/tags/vX.Y.Z`
      until it returns `200` (give it a couple of minutes; the slow Docker job is separate and need
      not finish first).
-   - Then set the title and body with the forgejo MCP tool `mcp__forgejo__edit_release`
+   - Then set the title and body with the forgejo MCP tool `mcp__forgejo-codeberg__edit_release`
      (owner `bstaeheli`, repo `matrix-threema-bridge`, the release `id` from the GET above; pass
      `name` = your title and `body` = your notes). This is the "last write" so it won't be clobbered
      by CI's auto-notes step (which already ran).

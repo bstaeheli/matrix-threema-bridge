@@ -44,7 +44,7 @@ openssl rand -hex 32   # database password
 
 ## 3. Add variables to your host's `vars.yml`
 
-`inventory/host_vars/matrix.example.org/vars.yml` (encrypt secrets with
+`inventory/host_vars/matrix.<your-domain>/vars.yml` (encrypt secrets with
 `ansible-vault`):
 
 ```yaml
@@ -94,7 +94,7 @@ matrix_synapse_container_additional_volumes:
 ## 4. Log in to the image registry on the server (private image)
 
 ```bash
-ssh matrix.example.org "docker login codeberg.org"   # then: docker pull <image>
+ssh matrix.<your-domain> "docker login codeberg.org"   # then: docker pull <image>
 ```
 
 ## 5. Deploy
@@ -113,19 +113,19 @@ ansible-playbook -i inventory/hosts \
 ## 6. Verify
 
 ```bash
-ssh matrix.example.org "systemctl status matrix-threema-bridge --no-pager"
-ssh matrix.example.org "journalctl -u matrix-threema-bridge -n 50 --no-pager"
+ssh matrix.<your-domain> "systemctl status matrix-threema-bridge --no-pager"
+ssh matrix.<your-domain> "journalctl -u matrix-threema-bridge -n 50 --no-pager"
 # Both Docker networks attached:
-ssh matrix.example.org "docker inspect matrix-threema-bridge \
+ssh matrix.<your-domain> "docker inspect matrix-threema-bridge \
   --format '{{json .NetworkSettings.Networks}}'"
 # Health (from the homeserver network):
-ssh matrix.example.org "docker run --rm --network=matrix-homeserver curlimages/curl \
+ssh matrix.<your-domain> "docker run --rm --network=matrix-homeserver curlimages/curl \
   -s http://matrix-threema-bridge:9000/health"
 ```
 
 ## 7. Pair Threema
 
-Start a DM with `@threemabot:example.org`, send `!threema pair`, then scan the QR
+Start a DM with `@threemabot:<your-domain>`, send `!threema pair`, then scan the QR
 in Threema → Settings → Linked Devices.
 
 ## Variables
