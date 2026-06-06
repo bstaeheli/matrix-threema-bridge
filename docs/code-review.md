@@ -81,12 +81,12 @@
 - **✅ Step 1 (QUA-03):** Runtime/backend logging no longer bypasses Pino — it flows through `threema-runtime`/`threema-backend` Pino children, so central level control and JSON formatting apply uniformly.
 - **✅ Resolved (value masking):** All runtime *and* vendor logging funnels through a single host-side sink (`HeadlessBackendRuntimeLoader.#createRuntimeLogSink`), which now applies `maskRuntimeLogSecrets()` to both the composed message and every string arg before handing them to Pino. This closes the gap Pino's path-based `redact` can't reach (identifiers embedded in free text): it strips the `deviceId=`/`deviceGroupId=` query params from blob-mirror URLs (the `directBlobDownload: fetching <url>` line logged both in full at `info`) and masks standalone 64-char hex DGIDs (e.g. the vendor `… DGID = <hex>` line), keeping only a short prefix for log correlation. Done host-side in type-checked TS so the bundled runtime stays byte-identical; covered by `test/headless-runtime-log-redaction.test.ts`. *Residual (accepted):* masking targets the documented string-embedded identifiers; secrets buried inside structured object args are not deep-scanned, and 8-char contact identities are not masked (too generic to pattern-match without corrupting ordinary text).
 
-### [SEC-06] Latent path traversal in profile path resolution            Severity: Low
+### [SEC-06] Latent path traversal in profile path resolution            Severity: Low — ✅ resolved
 
-- **File:** `apps/bridge/src/storage/profile-paths.ts:9` (`path.resolve(profileRoot, loginId)` without a containment check); ingestion of a caller-supplied `loginId` in `apps/bridge/src/storage/SqlUserLoginStore.ts:75`
-- **Finding:** The resolver joins `profileRoot` with `loginId` without verifying the result stays inside `profileRoot`. `createUserLogin` accepts an optional, externally supplied `loginId`.
-- **Impact:** Currently **not reachable**: in production `loginId` is generated via `createLoginId` as `sha256/base64url` (22 chars) (`user-logins.ts:42-44`) — the charset `[A-Za-z0-9_-]` contains neither `.` nor `/`. If an attacker-influenced `loginId` ever reached the resolver, `../` would escape `profileRoot`.
-- **Recommendation:** Validate the `loginId` charset and, after `path.resolve`, enforce containment via a `path.relative(profileRoot, resolved)` check (no `..` segments, no absolute re-root).
+- **File:** `apps/bridge/src/storage/profile-paths.ts` (`createProfileResolver`); ingestion of a caller-supplied `loginId` in `apps/bridge/src/storage/SqlUserLoginStore.ts:75`
+- **Finding:** The resolver joined `profileRoot` with `loginId` without verifying the result stayed inside `profileRoot`. `createUserLogin` accepts an optional, externally supplied `loginId`.
+- **Impact:** Was **not reachable**: in production `loginId` is generated via `createLoginId` as `sha256/base64url` (22 chars) (`user-logins.ts:42-44`) — the charset `[A-Za-z0-9_-]` contains neither `.` nor `/`. If an attacker-influenced `loginId` had ever reached the resolver, `../` would have escaped `profileRoot`.
+- **✅ Resolved:** `createProfileResolver` now defends in two layers (fail-closed, throws): the `loginId` must match `^[A-Za-z0-9_-]+$` (the production `createLoginId` charset — no separators, no `.`), and after `path.resolve` the result is re-checked for strict containment via `path.relative(root, resolved)` (rejects empty, `..` segments, and absolute re-roots). The containment check is belt-and-suspenders so the guarantee survives a future charset loosening. Covered by `test/profile-paths.test.ts` (valid ids resolve under the root; `..`, separators, `.`, empty, and absolute paths are rejected). Existing login ids (`createLoginId` output, hyphenated test ids) all satisfy the charset, so no behaviour change for valid input.
 
 ### [SEC-07] Dedup keyed only by Threema message ID, not scoped per user/login            Severity: Low — ✅ resolved
 
@@ -386,7 +386,7 @@ Recommended ordering (review-only — implementation is a separate step). Groupe
 19. **ARC-07** — sync group membership. *(Known limitation, roadmap.)*
 20. ✅ **SEC-04** — namespace regexes anchored to the homeserver domain + end (`@…:<domain>$`, domain regex-escaped); threaded via `homeserverDomain` option + Ansible `regex_escape`, guarded by a foreign-domain test.
 21. **ARC-06 / SEC-09** — adopt TLS pins into the headless wiring or document the de-pinning.
-22. **SEC-06** — profile-path containment check. *(QUA-04 stricter tsconfig flags ✅ done in the Tier-4 tooling pass; `exactOptionalPropertyTypes` still deferred.)*
+22. ✅ **SEC-06** — profile-path resolver now charset-validates the login id (`^[A-Za-z0-9_-]+$`) and enforces post-resolve containment (`path.relative`), fail-closed + tested. *(QUA-04 stricter tsconfig flags ✅ done in the Tier-4 tooling pass; `exactOptionalPropertyTypes` still deferred.)*
 
 ### Cross-check against `PROJECTPLAN.md` (known issues)
 
