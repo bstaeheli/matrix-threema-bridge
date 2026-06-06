@@ -20,6 +20,7 @@ import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { GracefulShutdown } from "./session/GracefulShutdown.js";
 import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
+import { SqlReactionStore } from "./storage/SqlReactionStore.js";
 import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
 import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
@@ -113,7 +114,9 @@ async function main(): Promise<void> {
         appserviceToken: config.appservice.as_token,
         senderLocalpart: config.appservice.sender_localpart,
         homeserverDomain: config.homeserver.domain,
-        url: config.appservice.address
+        url: config.appservice.address,
+        // Enable ephemeral m.receipt delivery so Matrix read receipts can reach Threema.
+        pushEphemeral: config.bridge.features.read_receipts
       });
       const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
       await writeFile(registrationPath, registrationYaml, "utf8");
@@ -163,6 +166,7 @@ async function main(): Promise<void> {
       homeserverDomain: config.homeserver.domain
     });
     const eventStore = new SqlBridgeEventStore({ executor: database, dialect: config.database.type });
+    const reactionStore = new SqlReactionStore({ executor: database, dialect: config.database.type });
 
     // --- Session Manager ---
     // The Threema backend runs in a forked child process per login (one backend
@@ -306,6 +310,52 @@ async function main(): Promise<void> {
             );
           }
         },
+        onIncomingReaction: config.bridge.features.reactions
+          ? (reaction) => {
+              logger.info(
+                {
+                  loginId: login.loginId,
+                  from: reaction.senderIdentity,
+                  tag: reaction.conversationTag,
+                  action: reaction.action
+                },
+                "Routing incoming Threema reaction to Matrix"
+              );
+              void incomingText
+                .routeIncomingReaction({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: reaction.conversationTag,
+                  senderThreemaIdentity: reaction.senderIdentity,
+                  targetThreemaMessageId: reaction.targetMessageId,
+                  emoji: reaction.emoji,
+                  action: reaction.action
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to route incoming Threema reaction to Matrix"
+                  );
+                });
+            }
+          : undefined,
+        onIncomingReadReceipt: config.bridge.features.read_receipts
+          ? (receipt) => {
+              void incomingText
+                .routeIncomingReadReceipt({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: receipt.conversationTag,
+                  threemaMessageId: receipt.messageId
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to route incoming Threema read receipt to Matrix"
+                  );
+                });
+            }
+          : undefined,
         onConnectionError: (error) => {
           logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — scheduling reconnect");
           reconnectSupervisor.notifyConnectionLost({
@@ -377,6 +427,14 @@ async function main(): Promise<void> {
           async setRoomName(roomId: string, name: string) {
             await intent.ensureRegistered();
             await intent.sendStateEvent(roomId, "m.room.name", "", { name });
+          },
+          async redactEvent(roomId: string, eventId: string) {
+            await intent.ensureRegistered();
+            await intent.botSdkIntent.underlyingClient.redactEvent(roomId, eventId);
+          },
+          async sendReadReceipt(roomId: string, eventId: string) {
+            await intent.ensureRegistered();
+            await intent.sendReadReceipt(roomId, eventId);
           }
         };
       }
@@ -394,6 +452,7 @@ async function main(): Promise<void> {
       remoteUsers: remoteUserStore,
       matrixRooms: roomService,
       events: eventStore,
+      reactions: reactionStore,
       displaynameTemplate: config.bridge.displayname_template
     });
 
@@ -494,6 +553,7 @@ async function main(): Promise<void> {
       portals: portalStore,
       clients: sessionManager,
       events: eventStore,
+      reactions: reactionStore,
       downloadMatrixContent: async (mxcUrl) => {
         if (bridgeInstance === undefined) {
           throw new Error("Matrix bridge is not running yet");
@@ -511,7 +571,11 @@ async function main(): Promise<void> {
       isGhostUser,
       managementCommands,
       outgoingText,
-      failureMessenger: messenger
+      failureMessenger: messenger,
+      features: {
+        reactions: config.bridge.features.reactions,
+        readReceipts: config.bridge.features.read_receipts
+      }
     });
 
     // --- Start AppService Bridge ---

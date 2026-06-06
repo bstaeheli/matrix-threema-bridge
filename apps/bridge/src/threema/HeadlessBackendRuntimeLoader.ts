@@ -98,6 +98,8 @@ export class HeadlessBackendRuntimeLoader {
       keyStoragePassword: input.keyStoragePassword,
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage,
+      onIncomingReaction: input.onIncomingReaction,
+      onIncomingReadReceipt: input.onIncomingReadReceipt,
       onConnectionError: input.onConnectionError,
       ...(onLog ? { onLog } : {})
     })) as {
@@ -123,6 +125,13 @@ export class HeadlessBackendRuntimeLoader {
           readonly bytes: Buffer;
         }
       ) => Promise<{ messageId: string }>;
+      sendReaction?: (
+        conversationTag: string,
+        targetMessageId: string,
+        emoji: string,
+        action: "apply" | "withdraw"
+      ) => Promise<void>;
+      markConversationRead?: (conversationTag: string) => Promise<void>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
       disconnect?: () => Promise<void>;
     };
@@ -134,6 +143,8 @@ export class HeadlessBackendRuntimeLoader {
       sendMediaMessage: result.sendMediaMessage,
       sendGroupTextMessage: result.sendGroupTextMessage,
       sendGroupMediaMessage: result.sendGroupMediaMessage,
+      sendReaction: result.sendReaction,
+      markConversationRead: result.markConversationRead,
       backfillMessagesSince: result.backfillMessagesSince
         ? async (sinceMs: number, maxMessages?: number) =>
             (await result.backfillMessagesSince!(sinceMs, maxMessages)) as readonly BackfillMessage[]

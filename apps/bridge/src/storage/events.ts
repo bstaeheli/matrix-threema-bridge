@@ -30,6 +30,24 @@ export interface BridgeEventStore {
   getLatestEventTimestamp(ownerMatrixUserId: string, loginId: string): Promise<Date | undefined>;
   hasEventForThreemaMessage(ownerMatrixUserId: string, loginId: string, threemaMessageId: string): Promise<boolean>;
   hasEventForMatrixMessage(ownerMatrixUserId: string, loginId: string, matrixEventId: string): Promise<boolean>;
+  /**
+   * Resolve the Threema message id a bridged Matrix event maps to (for targeting an outgoing
+   * reaction/redaction at the original Threema message). Returns undefined when unmapped.
+   */
+  getThreemaMessageIdForMatrixEvent(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<string | undefined>;
+  /**
+   * Resolve the Matrix event id a bridged Threema message maps to (for targeting an incoming
+   * reaction/read receipt at the mirrored Matrix event). Returns undefined when unmapped.
+   */
+  getMatrixEventIdForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<string | undefined>;
   /** Attach the Threema message id to a previously recorded outbound claim. */
   attachThreemaMessageId(
     ownerMatrixUserId: string,
@@ -103,6 +121,34 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
         e.matrixEventId === matrixEventId &&
         e.direction === "matrix-to-threema"
     );
+  }
+
+  public async getThreemaMessageIdForMatrixEvent(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<string | undefined> {
+    return this.#events.find(
+      (e) =>
+        e.ownerMatrixUserId === ownerMatrixUserId &&
+        e.loginId === loginId &&
+        e.matrixEventId === matrixEventId &&
+        e.threemaMessageId !== undefined
+    )?.threemaMessageId;
+  }
+
+  public async getMatrixEventIdForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<string | undefined> {
+    return this.#events.find(
+      (e) =>
+        e.ownerMatrixUserId === ownerMatrixUserId &&
+        e.loginId === loginId &&
+        e.threemaMessageId === threemaMessageId &&
+        e.matrixEventId !== undefined
+    )?.matrixEventId;
   }
 
   public async attachThreemaMessageId(

@@ -118,6 +118,37 @@ export const MIGRATIONS: readonly Migration[] = [
          WHERE matrix_event_id IS NOT NULL`
       );
     }
+  },
+  {
+    version: 3,
+    name: "reactions-table",
+    async up(executor) {
+      // Maps Threema message reactions to their Matrix counterpart for both directions, and
+      // dedups across observer re-fires / restart. Unique per (owner, login, target message,
+      // reactor identity, emoji): the same person cannot apply the same emoji twice.
+      await executor.run(
+        `CREATE TABLE IF NOT EXISTS reactions (
+          id TEXT PRIMARY KEY,
+          owner_matrix_user_id TEXT NOT NULL,
+          login_id TEXT NOT NULL,
+          target_threema_message_id TEXT NOT NULL,
+          sender_identity TEXT NOT NULL,
+          emoji TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          matrix_reaction_event_id TEXT,
+          timestamp TEXT NOT NULL
+        )`
+      );
+      await executor.run(
+        `CREATE UNIQUE INDEX IF NOT EXISTS reactions_content_idx
+         ON reactions (owner_matrix_user_id, login_id, target_threema_message_id, sender_identity, emoji)`
+      );
+      await executor.run(
+        `CREATE INDEX IF NOT EXISTS reactions_matrix_event_idx
+         ON reactions (owner_matrix_user_id, login_id, matrix_reaction_event_id)
+         WHERE matrix_reaction_event_id IS NOT NULL`
+      );
+    }
   }
 ];
 

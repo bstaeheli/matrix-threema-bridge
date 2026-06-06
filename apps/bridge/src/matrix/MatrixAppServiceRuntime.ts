@@ -8,7 +8,10 @@ import type {
   EnsureDirectRoomOptions,
   EnsureGroupRoomOptions,
   MatrixRoomService,
+  RedactEventAsGhostOptions,
   SendMediaAsGhostOptions,
+  SendReactionAsGhostOptions,
+  SendReadReceiptAsGhostOptions,
   SendTextAsGhostOptions,
   ThreemaIncomingTextEvent,
   ThreemaIncomingTextRouter
@@ -30,7 +33,20 @@ export interface MatrixAppServiceMessageEvent {
       readonly w?: number;
       readonly h?: number;
     };
+    readonly relatesTo?: {
+      readonly rel_type?: string;
+      readonly event_id?: string;
+      readonly key?: string;
+    };
   };
+  /** Present on `m.room.redaction` events: the event id being redacted. */
+  readonly redacts?: string;
+}
+
+/** A Matrix read receipt (m.read) extracted from an ephemeral `m.receipt` event. */
+export interface MatrixAppServiceReadReceipt {
+  readonly roomId: string;
+  readonly sender: string;
 }
 
 export type MatrixAppServiceRuntimeResult =
@@ -41,6 +57,13 @@ export type MatrixAppServiceRuntimeResult =
   | { readonly kind: "management-command" }
   | { readonly kind: "matrix-to-threema" };
 
+export interface MatrixAppServiceFeatureFlags {
+  /** Bridge Matrix reactions/redactions to Threema (default on). */
+  readonly reactions: boolean;
+  /** Bridge Matrix read receipts to Threema (default on; opt-out). */
+  readonly readReceipts: boolean;
+}
+
 export interface MatrixAppServiceRuntimeOptions {
   readonly botUserId: string;
   readonly isAllowedUser?: (matrixUserId: string) => boolean | Promise<boolean>;
@@ -48,6 +71,8 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly managementCommands: ManagementCommandHandler;
   readonly outgoingText: AppServiceTextMessageRouter;
   readonly failureMessenger?: ManagementMessenger;
+  /** Feature toggles. Both default to enabled when omitted. */
+  readonly features?: MatrixAppServiceFeatureFlags;
 }
 
 export class MatrixAppServiceRuntime {
@@ -57,6 +82,9 @@ export class MatrixAppServiceRuntime {
   readonly #managementCommands: ManagementCommandHandler;
   readonly #outgoingText: AppServiceTextMessageRouter;
   readonly #failureMessenger: ManagementMessenger | undefined;
+  readonly #features: MatrixAppServiceFeatureFlags;
+  /** Per-room debounce of outgoing read receipts (m.receipt fires frequently). */
+  readonly #lastReadReceiptAt = new Map<string, number>();
 
   public constructor(options: MatrixAppServiceRuntimeOptions) {
     this.#botUserId = options.botUserId;
@@ -65,10 +93,11 @@ export class MatrixAppServiceRuntime {
     this.#managementCommands = options.managementCommands;
     this.#outgoingText = options.outgoingText;
     this.#failureMessenger = options.failureMessenger;
+    this.#features = options.features ?? { reactions: true, readReceipts: true };
   }
 
   public async handleMatrixEvent(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
-    if (event.type !== "m.room.message") {
+    if (event.type !== "m.room.message" && event.type !== "m.reaction" && event.type !== "m.room.redaction") {
       return { kind: "ignored", reason: "unsupported-event" };
     }
     if (event.sender === this.#botUserId) {
@@ -80,6 +109,13 @@ export class MatrixAppServiceRuntime {
     if (!(await this.#isAllowedUser(event.sender))) {
       await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
       return { kind: "ignored", reason: "unauthorized-user" };
+    }
+
+    if (event.type === "m.reaction") {
+      return await this.#handleReaction(event);
+    }
+    if (event.type === "m.room.redaction") {
+      return await this.#handleRedaction(event);
     }
 
     const body = event.content.body;
@@ -130,7 +166,95 @@ export class MatrixAppServiceRuntime {
     }
     return { kind: "matrix-to-threema" };
   }
+
+  async #handleReaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+    if (!this.#features.reactions) {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+    const relatesTo = event.content.relatesTo;
+    if (
+      relatesTo?.rel_type !== "m.annotation" ||
+      typeof relatesTo.event_id !== "string" ||
+      typeof relatesTo.key !== "string"
+    ) {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+
+    let routed;
+    try {
+      routed = await this.#outgoingText.routeMatrixReaction({
+        eventId: event.eventId,
+        roomId: event.roomId,
+        sender: event.sender,
+        targetEventId: relatesTo.event_id,
+        emoji: relatesTo.key
+      });
+    } catch (error) {
+      await this.#failureMessenger?.sendNotice(event.roomId, `Threema reaction failed: ${errorMessage(error)}`);
+      throw error;
+    }
+    if (routed.deduplicated === true) {
+      return { kind: "ignored", reason: "duplicate-event" };
+    }
+    return { kind: "matrix-to-threema" };
+  }
+
+  async #handleRedaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+    if (!this.#features.reactions || typeof event.redacts !== "string") {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+
+    let routed;
+    try {
+      routed = await this.#outgoingText.routeMatrixRedaction({
+        eventId: event.eventId,
+        roomId: event.roomId,
+        sender: event.sender,
+        redactsEventId: event.redacts
+      });
+    } catch (error) {
+      await this.#failureMessenger?.sendNotice(event.roomId, `Threema redaction failed: ${errorMessage(error)}`);
+      throw error;
+    }
+    return routed.handled ? { kind: "matrix-to-threema" } : { kind: "ignored", reason: "unsupported-event" };
+  }
+
+  /**
+   * Handle a Matrix read receipt (from an ephemeral `m.receipt`). Marks the Threema conversation read
+   * when read receipts are enabled. Debounced per room since m.receipt fires often.
+   */
+  public async handleReadReceipt(event: MatrixAppServiceReadReceipt): Promise<MatrixAppServiceRuntimeResult> {
+    if (!this.#features.readReceipts) {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+    if (event.sender === this.#botUserId || this.#isGhostUser(event.sender)) {
+      // Our own ghosts/bot emit read receipts too — never bounce those back to Threema.
+      return { kind: "ignored", reason: this.#isGhostUser(event.sender) ? "ghost-sender" : "bridge-sender" };
+    }
+    if (!(await this.#isAllowedUser(event.sender))) {
+      return { kind: "ignored", reason: "unauthorized-user" };
+    }
+
+    const now = Date.now();
+    const debounceKey = `${event.roomId}|${event.sender}`;
+    const last = this.#lastReadReceiptAt.get(debounceKey);
+    if (last !== undefined && now - last < READ_RECEIPT_DEBOUNCE_MS) {
+      return { kind: "ignored", reason: "duplicate-event" };
+    }
+    this.#lastReadReceiptAt.set(debounceKey, now);
+
+    let routed;
+    try {
+      routed = await this.#outgoingText.routeMatrixReadReceipt({ roomId: event.roomId, sender: event.sender });
+    } catch {
+      // Read receipts are best-effort; do not surface a notice or rethrow.
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+    return routed.handled ? { kind: "matrix-to-threema" } : { kind: "ignored", reason: "unsupported-event" };
+  }
 }
+
+const READ_RECEIPT_DEBOUNCE_MS = 1500;
 
 export interface MatrixAppServiceIntentProvider {
   getIntent(matrixUserId?: string): MatrixAppServiceIntent;
@@ -142,6 +266,8 @@ export interface MatrixAppServiceIntent {
   uploadContent?(data: string | Buffer, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }>;
   setDisplayName?(displayName: string): Promise<void>;
   setRoomName?(roomId: string, name: string): Promise<void>;
+  redactEvent?(roomId: string, eventId: string): Promise<void>;
+  sendReadReceipt?(roomId: string, eventId: string): Promise<void>;
 }
 
 export type MatrixEventContent = Readonly<Record<string, unknown>>;
@@ -281,6 +407,30 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     const sent = await intent.sendEvent(roomId, "m.room.message", content);
 
     return { matrixEventId: sent.event_id };
+  }
+
+  public async sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    const sent = await this.#intents.getIntent(options.ghostMatrixUserId).sendEvent(options.roomId, "m.reaction", {
+      "m.relates_to": {
+        rel_type: "m.annotation",
+        event_id: options.targetEventId,
+        key: options.emoji
+      }
+    });
+    return { matrixEventId: sent.event_id };
+  }
+
+  public async redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void> {
+    const intent = this.#intents.getIntent(options.ghostMatrixUserId);
+    if (intent.redactEvent === undefined) {
+      throw new Error("Matrix AppService intent does not support event redaction");
+    }
+    await intent.redactEvent(options.roomId, options.eventId);
+  }
+
+  public async sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void> {
+    const intent = this.#intents.getIntent(options.ghostMatrixUserId);
+    await intent.sendReadReceipt?.(options.roomId, options.eventId);
   }
 
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {

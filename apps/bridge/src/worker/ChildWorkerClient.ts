@@ -7,11 +7,15 @@ import type pino from "pino";
 import type {
   BackfillMessage,
   IncomingThreemaMessageEvent,
+  IncomingThreemaReactionEvent,
+  IncomingThreemaReadReceiptEvent,
   LoadedThreemaIdentity,
   LoadExistingIdentityOptions,
+  MarkReadOptions,
   PairingResult,
   PairingState,
   SendMediaMessageOptions,
+  SendReactionOptions,
   SendTextMessageOptions,
   SentThreemaMessage,
   StartPairingOptions,
@@ -22,8 +26,10 @@ import type {
   ChildEvent,
   ChildToParentMessage,
   DisconnectCommand,
+  MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
+  SendReactionCommand,
   SendTextCommand,
   StartPairingCommand
 } from "./ipc-protocol.js";
@@ -123,6 +129,8 @@ export interface ChildWorkerClientOptions {
   /** SPKI certificate pinning for Threema servers (ARC-06). Defaults to enabled. */
   readonly tlsPinning?: boolean;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
+  readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
@@ -183,6 +191,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #environment: "sandbox" | "live";
   readonly #tlsPinning: boolean;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
@@ -205,6 +215,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#environment = options.environment ?? "sandbox";
     this.#tlsPinning = options.tlsPinning ?? true;
     this.#onIncomingMessage = options.onIncomingMessage;
+    this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
     this.#onConnectionError = options.onConnectionError;
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
@@ -308,6 +320,14 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               void this.#onIncomingMessage?.(event.event);
               break;
 
+            case "incomingReaction":
+              void this.#onIncomingReaction?.(event.event);
+              break;
+
+            case "incomingReadReceipt":
+              void this.#onIncomingReadReceipt?.(event.event);
+              break;
+
             case "connectionError": {
               const err = new Error(event.error.message);
               if (event.error.name !== undefined) {
@@ -391,6 +411,26 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       return Promise.reject(this.#notLoadedError());
     }
     return endpoint.request<SendMediaCommand>({ type: "sendMedia", options });
+  }
+
+  // ---------------------------------------------------------------------------
+  // sendReaction / markRead
+  // ---------------------------------------------------------------------------
+
+  public sendReaction(options: SendReactionOptions): Promise<void> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<SendReactionCommand>({ type: "sendReaction", options });
+  }
+
+  public markRead(options: MarkReadOptions): Promise<void> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<MarkReadCommand>({ type: "markRead", options });
   }
 
   // ---------------------------------------------------------------------------

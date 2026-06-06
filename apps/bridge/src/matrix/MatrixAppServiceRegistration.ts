@@ -9,6 +9,11 @@ export interface MatrixAppServiceRegistrationOptions {
   readonly url: string;
   readonly ghostUserLocalpartPrefix?: string;
   readonly rateLimited?: boolean;
+  /**
+   * Request ephemeral event delivery (read receipts/typing/presence) via MSC2409. Needed to bridge
+   * Matrix read receipts to Threema. Defaults to enabled (read receipts are opt-out).
+   */
+  readonly pushEphemeral?: boolean;
 }
 
 export interface MatrixAppServiceRegistration {
@@ -18,6 +23,7 @@ export interface MatrixAppServiceRegistration {
   readonly url: string;
   readonly sender_localpart: string;
   readonly rate_limited: boolean;
+  readonly "de.sorunome.msc2409.push_ephemeral": boolean;
   readonly namespaces: {
     readonly users: readonly [
       { readonly regex: string; readonly exclusive: true },
@@ -40,6 +46,7 @@ export function createMatrixAppServiceRegistration(
     url: options.url,
     sender_localpart: options.senderLocalpart,
     rate_limited: options.rateLimited ?? false,
+    "de.sorunome.msc2409.push_ephemeral": options.pushEphemeral ?? true,
     namespaces: {
       // Ghost users are exclusively owned by the bridge.
       // Bot user is included (non-exclusive) so Synapse forwards events from

@@ -6,11 +6,15 @@ import {
   type EnsureDirectRoomOptions,
   type EnsureGroupRoomOptions,
   type MatrixRoomService,
+  type RedactEventAsGhostOptions,
   type SendMediaAsGhostOptions,
+  type SendReactionAsGhostOptions,
+  type SendReadReceiptAsGhostOptions,
   type SendTextAsGhostOptions
 } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 
 class FakeMatrixRoomService implements MatrixRoomService {
@@ -41,6 +45,10 @@ class FakeMatrixRoomService implements MatrixRoomService {
     return Promise.resolve({ matrixEventId: `$media-${this.sentMedia.length}` });
   }
 
+  public readonly sentReactions: SendReactionAsGhostOptions[] = [];
+  public readonly redactedEvents: RedactEventAsGhostOptions[] = [];
+  public readonly sentReadReceipts: SendReadReceiptAsGhostOptions[] = [];
+
   public ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     this.ensuredProfiles.push({ ghostUserId, displayName });
     return Promise.resolve();
@@ -48,6 +56,21 @@ class FakeMatrixRoomService implements MatrixRoomService {
 
   public setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
     this.renamedRooms.push({ roomId, ghostMatrixUserId, name });
+    return Promise.resolve();
+  }
+
+  public sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    this.sentReactions.push(options);
+    return Promise.resolve({ matrixEventId: `$reaction-${this.sentReactions.length}` });
+  }
+
+  public redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void> {
+    this.redactedEvents.push(options);
+    return Promise.resolve();
+  }
+
+  public sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void> {
+    this.sentReadReceipts.push(options);
     return Promise.resolve();
   }
 }
@@ -623,4 +646,157 @@ void test("does not suppress non-M_FORBIDDEN errors during send", async () => {
       }),
     /Internal Server Error/
   );
+});
+
+// --- Incoming reaction routing (Threema → Matrix) ---
+
+interface ReactionFixture {
+  router: ThreemaIncomingTextRouter;
+  matrixRooms: FakeMatrixRoomService;
+  reactions: InMemoryReactionStore;
+}
+
+async function reactionFixture(conversationId = "contact-ECHOECHO"): Promise<ReactionFixture> {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const reactions = new InMemoryReactionStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers, reactions });
+
+  // Seed a bridged message: Threema "tmid-1" ↔ Matrix "$orig-1", plus its portal.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$orig-1",
+    threemaMessageId: "tmid-1"
+  });
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: conversationId,
+    matrixRoomId: "!room-1:localhost",
+    conversationType: conversationId.startsWith("group-") ? "group" : "direct"
+  });
+
+  return { router, matrixRooms, reactions };
+}
+
+void test("incoming reaction is mirrored as an m.reaction from the reactor ghost", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+
+  await router.routeIncomingReaction({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply"
+  });
+
+  assert.deepEqual(matrixRooms.sentReactions, [
+    {
+      roomId: "!room-1:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
+      targetEventId: "$orig-1",
+      emoji: "👍"
+    }
+  ]);
+});
+
+void test("incoming reaction is deduped across observer re-fires", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+  const event = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply" as const
+  };
+
+  await router.routeIncomingReaction(event);
+  await router.routeIncomingReaction(event);
+
+  assert.equal(matrixRooms.sentReactions.length, 1, "reaction mirrored exactly once");
+});
+
+void test("incoming reaction on an unmapped message is dropped (no-op)", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+
+  await router.routeIncomingReaction({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: "unknown-tmid",
+    emoji: "👍",
+    action: "apply"
+  });
+
+  assert.equal(matrixRooms.sentReactions.length, 0, "no reaction sent for unknown target");
+});
+
+void test("incoming reaction withdraw redacts the mirrored reaction event", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍"
+  };
+
+  await router.routeIncomingReaction({ ...base, action: "apply" });
+  await router.routeIncomingReaction({ ...base, action: "withdraw" });
+
+  assert.deepEqual(matrixRooms.redactedEvents, [
+    {
+      roomId: "!room-1:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
+      eventId: "$reaction-1"
+    }
+  ]);
+
+  // After withdrawal a fresh apply of the same emoji is mirrored again (dedup row cleared).
+  await router.routeIncomingReaction({ ...base, action: "apply" });
+  assert.equal(matrixRooms.sentReactions.length, 2, "re-applied after withdrawal");
+});
+
+// --- Incoming read receipt routing (Threema → Matrix) ---
+
+void test("incoming read receipt advances the contact ghost's read marker", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+
+  await router.routeIncomingReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "tmid-1"
+  });
+
+  assert.deepEqual(matrixRooms.sentReadReceipts, [
+    {
+      roomId: "!room-1:localhost",
+      ghostMatrixUserId: "@threema_echoecho:localhost",
+      eventId: "$orig-1"
+    }
+  ]);
+});
+
+void test("incoming read receipt on an unmapped message is dropped", async () => {
+  const { router, matrixRooms } = await reactionFixture();
+
+  await router.routeIncomingReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "unknown-tmid"
+  });
+
+  assert.equal(matrixRooms.sentReadReceipts.length, 0);
 });

@@ -441,13 +441,96 @@
     // receivedAt floor drops the post-connect reflection sync of older history; cross-process dedup
     // is the bridge event store, intra-process dedup is __dispatchInbound.
     function startInboundMessageObserver(handle, options, startedAt) {
-      if (!options?.onIncomingMessage) return () => {};
+      const wantsMessages = !!options?.onIncomingMessage;
+      const wantsReactions = !!options?.onIncomingReaction;
+      const wantsReadReceipts = !!options?.onIncomingReadReceipt;
+      if (!wantsMessages && !wantsReactions && !wantsReadReceipts) return () => {};
       const DELTA_ADDED = 0; // DeltaUpdateType.ADDED
       const GRACE_MS = 10000;
-      const retainedStores = []; // strong refs so the set stores are not GC'd (see above)
+      // Only watch reactions/read-state on reasonably recent messages so we don't subscribe to the
+      // entire message history of every conversation. Reactions/reads on older messages won't bridge
+      // (documented v1 limitation).
+      const WATCH_WINDOW_MS = 7 * 24 * 3600 * 1000;
+      const retainedStores = []; // strong refs so the set/message stores are not GC'd (see above)
       const unsubscribers = [];
       const subscribedConvTags = new Set();
       let disposed = false;
+
+      // Own Threema identity — used to drop self-reactions (made by the bridge user on phone or via
+      // the bridge itself), which also prevents the Matrix→Threema reaction echo.
+      let ownIdentity;
+      try { ownIdentity = handle.model.user.identity; } catch {}
+
+      // Per-message dedup state for reaction/read observation.
+      const watchedMessageIds = new Set();            // messageId -> subscribed
+      const seenReactionKeys = new Map();             // messageId -> Set("senderIdentity|emoji")
+      const reportedReadMessageIds = new Set();       // outbound messageIds already reported read
+
+      // Subscribe to a single message store to observe reaction additions/removals and (for outbound
+      // messages) the readAt transition. The first subscriber callback is treated as a baseline that
+      // seeds current state without emitting, so existing reactions/reads are not re-bridged on
+      // (re)start; only subsequent changes are emitted.
+      function watchMessage(conversationTag, receiverType, msgStore) {
+        if (disposed || (!wantsReactions && !wantsReadReceipts)) return;
+        let msg;
+        try { msg = msgStore.get(); } catch { return; }
+        const messageId = msg?.view?.id?.toString();
+        if (!messageId || watchedMessageIds.has(messageId)) return;
+        const ts = msg.view.createdAt?.getTime?.() ?? msg.view.receivedAt?.getTime?.() ?? 0;
+        if (ts < startedAt - WATCH_WINDOW_MS) return; // too old — skip to cap subscriptions
+        watchedMessageIds.add(messageId);
+        retainedStores.push(msgStore); // retain — see ownership note above
+        let initialized = false;
+        try {
+          const unsub = msgStore.subscribe((m) => {
+            try { handleMessageStateChange(conversationTag, receiverType, m, messageId, !initialized); }
+            catch (err) { hlog("warn", "[headless] reaction/read observe error:", err?.message ?? err); }
+            finally { initialized = true; }
+          });
+          unsubscribers.push(unsub);
+        } catch (err) {
+          hlog("warn", "[headless] failed to watch message", messageId, err?.message ?? err);
+        }
+      }
+
+      function handleMessageStateChange(conversationTag, receiverType, m, messageId, isBaseline) {
+        const view = m?.view;
+        if (!view) return;
+        // --- Reactions ---
+        if (wantsReactions) {
+          const currentKeys = new Set();
+          for (const r of (view.reactions ?? [])) {
+            if (r?.senderIdentity && r?.reaction) currentKeys.add(`${r.senderIdentity}|${r.reaction}`);
+          }
+          const prevKeys = seenReactionKeys.get(messageId) ?? new Set();
+          if (!isBaseline) {
+            for (const key of currentKeys) {
+              if (!prevKeys.has(key)) emitReaction(conversationTag, messageId, key, "apply");
+            }
+            for (const key of prevKeys) {
+              if (!currentKeys.has(key)) emitReaction(conversationTag, messageId, key, "withdraw");
+            }
+          }
+          seenReactionKeys.set(messageId, currentKeys);
+        }
+        // --- Outbound read receipt (remote read a message we sent) — 1:1 only ---
+        if (wantsReadReceipts && view.direction === 1 && receiverType === 0) {
+          if (view.readAt !== undefined && !reportedReadMessageIds.has(messageId)) {
+            reportedReadMessageIds.add(messageId);
+            if (!isBaseline) {
+              options.onIncomingReadReceipt({ conversationTag, messageId });
+            }
+          }
+        }
+      }
+
+      function emitReaction(conversationTag, messageId, key, action) {
+        const sep = key.indexOf("|");
+        const senderIdentity = key.slice(0, sep);
+        const emoji = key.slice(sep + 1);
+        if (senderIdentity === ownIdentity) return; // drop self-reactions (echo prevention)
+        options.onIncomingReaction({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
+      }
 
       async function handleNewMessage(conversationTag, receiver, receiverType, msgStore) {
         let msg;
@@ -500,8 +583,11 @@
           const unsub = messagesSet.delta.subscribe((delta) => {
             if (disposed || !delta || delta[0] !== DELTA_ADDED) return;
             for (const msgStore of (delta[1] ?? [])) {
-              void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
-                .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
+              if (wantsMessages) {
+                void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
+                  .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
+              }
+              watchMessage(conversationTag, receiverType, msgStore);
             }
           });
           unsubscribers.push(unsub);
@@ -510,10 +596,14 @@
         }
         // One-time scan of current messages to catch any added between conversation creation and
         // this subscription (e.g. a brand-new conversation's first message). The receivedAt floor
-        // and __dispatchInbound dedup keep this from re-bridging history or double-dispatching.
+        // and __dispatchInbound dedup keep this from re-bridging history or double-dispatching;
+        // watchMessage seeds reaction/read baselines for recent messages without re-emitting.
         try {
           for (const msgStore of messagesSet.get()) {
-            void handleNewMessage(conversationTag, receiver, receiverType, msgStore).catch(() => {});
+            if (wantsMessages) {
+              void handleNewMessage(conversationTag, receiver, receiverType, msgStore).catch(() => {});
+            }
+            watchMessage(conversationTag, receiverType, msgStore);
           }
         } catch {}
       }
@@ -1009,12 +1099,59 @@
         return { messageId: newestMessage.view.id.toString() };
       }
 
+      // Resolve a conversation store from a bridge conversation tag (contact-XXXXXXXX or
+      // group-CREATOR-HEXID), reusing the contact/group resolution used by the send paths.
+      function getConversationByTag(conversationTag) {
+        if (!capturedHandle) {
+          throw new Error("Backend handle not captured - cannot resolve conversation");
+        }
+        if (conversationTag.startsWith("group-")) {
+          return getGroupConversation(conversationTag).conversation;
+        }
+        const identity = conversationTag.startsWith("contact-") ? conversationTag.slice(8) : conversationTag;
+        const contact = capturedHandle.model.contacts.getByIdentity(identity);
+        if (!contact) {
+          throw new Error(`Contact not found: ${identity}`);
+        }
+        const conversation = capturedHandle.model.conversations.getForReceiver({ type: contact.type, uid: contact.ctx });
+        if (!conversation) {
+          throw new Error(`Conversation not found: ${conversationTag}`);
+        }
+        return conversation;
+      }
+
+      async function sendReaction(conversationTag, targetMessageId, emoji, action) {
+        // EmojiReaction is a branded string (single grapheme, ≤ 64 UTF-8 bytes). The brand is
+        // erased at runtime, so a validated plain string is accepted by the model. Reject anything
+        // too large rather than importing the vendor validator (keeps the runtime's ~/-import graph
+        // minimal for the alias bundler).
+        if (typeof emoji !== "string" || new TextEncoder().encode(emoji).byteLength > 64) {
+          throw new Error(`Invalid emoji reaction: ${emoji}`);
+        }
+        const conversation = getConversationByTag(conversationTag);
+        const messageStore = conversation.get().controller.getMessage(BigInt(targetMessageId));
+        if (!messageStore) {
+          throw new Error(`Message not found for reaction: ${conversationTag}/${targetMessageId}`);
+        }
+        const message = messageStore.get();
+        if (action === "withdraw") {
+          await message.controller.withdrawReaction.fromLocal(emoji);
+        } else {
+          await message.controller.addReaction.fromLocal(emoji, new Date());
+        }
+      }
+
+      async function markConversationRead(conversationTag) {
+        const conversation = getConversationByTag(conversationTag);
+        await conversation.get().controller.read.fromLocal(new Date());
+      }
+
       async function backfillMessagesSince(sinceMs, maxMessages = 500) {
         if (!capturedHandle) return [];
         return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, backfillMessagesSince };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, markConversationRead, backfillMessagesSince };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

@@ -9,8 +9,10 @@ const BASELINE_TABLES = ["user_logins", "remote_users", "portals", "events", "br
 const BASELINE_INDEXES = ["user_logins_owner_idx", "portals_matrix_room_id_idx"] as const;
 /** Indexes introduced by the v2 `events-idempotency-indexes` migration. */
 const V2_INDEXES = ["events_threema_dedup_idx", "events_matrix_dedup_idx"] as const;
+/** Table introduced by the v3 `reactions-table` migration. */
+const V3_TABLES = ["reactions"] as const;
 /** The full set of production migration versions currently expected after migrate(). */
-const ALL_VERSIONS = [1, 2] as const;
+const ALL_VERSIONS = [1, 2, 3] as const;
 
 async function tableNames(database: SqlExecutor): Promise<Set<string>> {
   const rows = await database.all<{ readonly name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'");
@@ -35,7 +37,7 @@ void test("fresh install applies the baseline schema and records version 1", asy
     await database.migrate();
 
     const tables = await tableNames(database);
-    for (const tableName of BASELINE_TABLES) {
+    for (const tableName of [...BASELINE_TABLES, ...V3_TABLES]) {
       assert.ok(tables.has(tableName), `expected table ${tableName} to exist`);
     }
     assert.ok(tables.has("schema_migrations"), "expected schema_migrations bookkeeping table");

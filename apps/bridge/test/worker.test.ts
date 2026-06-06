@@ -27,6 +27,8 @@ function makeFakeClient(overrides: Partial<ThreemaBridgeClient> = {}): ThreemaBr
     sendMediaMessage: async (_options: SendMediaMessageOptions): Promise<SentThreemaMessage> => ({
       threemaMessageId: "default-media-id"
     }),
+    sendReaction: async () => undefined,
+    markRead: async () => undefined,
     backfillMessagesSince: async (_sinceMs: number, _maxMessages?: number): Promise<readonly BackfillMessage[]> => [],
     disconnect: async () => undefined,
     ...overrides
@@ -294,6 +296,63 @@ void test("startPairing command returns an error response (not supported in load
   if (response.kind === "response" && !response.ok) {
     assert.match(response.error.message, /pairing not supported/);
   }
+});
+
+void test("sendReaction command calls client.sendReaction and returns ok with no result", async () => {
+  const { sent, send } = collectSends();
+  let receivedOptions: unknown;
+  const client = makeFakeClient({
+    sendReaction: async (opts) => {
+      receivedOptions = opts;
+    }
+  });
+
+  const dispatcher = createWorkerDispatcher({ client, send });
+  await dispatcher.handleCommand(
+    makeCommand<ParentToChildMessage>({
+      kind: "command",
+      type: "sendReaction",
+      id: "req-react",
+      options: { conversationId: "contact-TESTID01", targetMessageId: "tmid-1", emoji: "👍", action: "apply" }
+    })
+  );
+
+  assert.deepEqual(receivedOptions, {
+    conversationId: "contact-TESTID01",
+    targetMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply"
+  });
+  assert.equal(sent.length, 1);
+  const response = sent[0]!;
+  assert.equal(response.kind, "response");
+  assert.equal(response.id, "req-react");
+  assert.equal(response.ok, true);
+});
+
+void test("markRead command calls client.markRead and returns ok", async () => {
+  const { sent, send } = collectSends();
+  let receivedOptions: unknown;
+  const client = makeFakeClient({
+    markRead: async (opts) => {
+      receivedOptions = opts;
+    }
+  });
+
+  const dispatcher = createWorkerDispatcher({ client, send });
+  await dispatcher.handleCommand(
+    makeCommand<ParentToChildMessage>({
+      kind: "command",
+      type: "markRead",
+      id: "req-read",
+      options: { conversationId: "contact-TESTID01" }
+    })
+  );
+
+  assert.deepEqual(receivedOptions, { conversationId: "contact-TESTID01" });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.id, "req-read");
+  assert.equal(sent[0]!.ok, true);
 });
 
 void test("incoming-message event: send is called with kind=event type=incomingMessage when callback fires", async () => {

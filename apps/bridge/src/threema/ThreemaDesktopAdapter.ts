@@ -3,10 +3,14 @@ import path from "node:path";
 import {
   type BackfillMessage,
   type IncomingThreemaMessageEvent,
+  type IncomingThreemaReactionEvent,
+  type IncomingThreemaReadReceiptEvent,
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
+  type MarkReadOptions,
   NoThreemaIdentityError,
   type SendMediaMessageOptions,
+  type SendReactionOptions,
   type SendTextMessageOptions,
   type SentThreemaMessage,
   type StartPairingOptions,
@@ -25,6 +29,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #profileDir: string;
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
 
@@ -32,6 +38,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     this.#profileDir = options.profileDir;
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
     this.#onIncomingMessage = options.onIncomingMessage;
+    this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
     this.#onConnectionError = options.onConnectionError;
   }
 
@@ -54,6 +62,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       ...options,
       profileDir: this.#profileDir,
       onIncomingMessage: this.#onIncomingMessage,
+      onIncomingReaction: this.#onIncomingReaction,
+      onIncomingReadReceipt: this.#onIncomingReadReceipt,
       onConnectionError: this.#onConnectionError
     });
     this.#loadedIdentity = identity;
@@ -113,6 +123,26 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
     const result = await sendFn(recipientIdentity, options.media);
     return { threemaMessageId: result.messageId };
+  }
+
+  public async sendReaction(options: SendReactionOptions): Promise<void> {
+    const sendFn = this.#loadedIdentity?.sendReaction;
+    if (sendFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot send reaction: Threema identity not loaded or sendReaction not available"
+      );
+    }
+    await sendFn(options.conversationId, options.targetMessageId, options.emoji, options.action);
+  }
+
+  public async markRead(options: MarkReadOptions): Promise<void> {
+    const markFn = this.#loadedIdentity?.markConversationRead;
+    if (markFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot mark read: Threema identity not loaded or markConversationRead not available"
+      );
+    }
+    await markFn(options.conversationId);
   }
 
   public async backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]> {

@@ -1,5 +1,6 @@
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
+import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
 import type { BackfillMessageMedia, SentThreemaMessage, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 
 export interface MatrixTextMessageEvent {
@@ -28,6 +29,8 @@ export interface AppServiceTextMessageRouterOptions {
   readonly portals: PortalStore;
   readonly clients: ThreemaClientRegistry;
   readonly events: BridgeEventStore;
+  /** Reaction mapping/dedup store. Defaults to an in-memory store (suitable for tests). */
+  readonly reactions?: ReactionStore;
   readonly downloadMatrixContent?: (mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>;
 }
 
@@ -37,6 +40,36 @@ export interface RoutedMatrixTextMessage {
   readonly sentMessage?: SentThreemaMessage;
   /** True when this event was a redelivery and was skipped without sending to Threema. */
   readonly deduplicated?: true;
+}
+
+export interface MatrixReactionEvent {
+  readonly eventId: string;
+  readonly roomId: string;
+  readonly sender: string;
+  /** The Matrix event id the reaction annotates. */
+  readonly targetEventId: string;
+  readonly emoji: string;
+}
+
+export interface RoutedMatrixReaction {
+  readonly portal: Portal;
+  /** True when this reaction event was a redelivery and was skipped. */
+  readonly deduplicated?: true;
+  /** True when the annotated message has no Threema counterpart and was dropped (no-op). */
+  readonly unknownTarget?: true;
+}
+
+export interface MatrixRedactionEvent {
+  readonly eventId: string;
+  readonly roomId: string;
+  readonly sender: string;
+  /** The Matrix event id being redacted. */
+  readonly redactsEventId: string;
+}
+
+export interface MatrixReadReceipt {
+  readonly roomId: string;
+  readonly sender: string;
 }
 
 export class MatrixPortalNotFoundError extends Error {
@@ -78,6 +111,7 @@ export class AppServiceTextMessageRouter {
   readonly #portals: PortalStore;
   readonly #clients: ThreemaClientRegistry;
   readonly #events: BridgeEventStore;
+  readonly #reactions: ReactionStore;
   readonly #downloadMatrixContent:
     | ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>)
     | undefined;
@@ -86,6 +120,7 @@ export class AppServiceTextMessageRouter {
     this.#portals = options.portals;
     this.#clients = options.clients;
     this.#events = options.events;
+    this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#downloadMatrixContent = options.downloadMatrixContent;
   }
 
@@ -131,6 +166,114 @@ export class AppServiceTextMessageRouter {
     );
 
     return { portal, sentMessage };
+  }
+
+  /**
+   * Apply a Matrix `m.reaction` on the annotated message's Threema counterpart. Dedups redelivery
+   * via the events claim; degrades to a no-op when the annotated message has no Threema mapping.
+   */
+  public async routeMatrixReaction(event: MatrixReactionEvent): Promise<RoutedMatrixReaction> {
+    const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
+    if (portal === undefined) {
+      throw new MatrixPortalNotFoundError(event.roomId);
+    }
+    if (event.sender !== portal.ownerMatrixUserId) {
+      throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
+    }
+
+    // Claim the reaction event before sending, to dedup homeserver redelivery.
+    const { inserted } = await this.#events.recordEvent({
+      ownerMatrixUserId: portal.ownerMatrixUserId,
+      loginId: portal.loginId,
+      direction: "matrix-to-threema",
+      matrixEventId: event.eventId
+    });
+    if (!inserted) {
+      return { portal, deduplicated: true };
+    }
+
+    const targetThreemaMessageId = await this.#events.getThreemaMessageIdForMatrixEvent(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.targetEventId
+    );
+    if (targetThreemaMessageId === undefined) {
+      // Annotated message predates the bridge / isn't mapped: nothing to react to. Keep the claim
+      // (the event is fully processed) and report it as a no-op.
+      return { portal, unknownTarget: true };
+    }
+
+    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+    try {
+      await client.sendReaction({
+        conversationId: portal.threemaConversationId,
+        targetMessageId: targetThreemaMessageId,
+        emoji: event.emoji,
+        action: "apply"
+      });
+    } catch (error) {
+      await this.#events.releaseEvent(portal.ownerMatrixUserId, portal.loginId, { matrixEventId: event.eventId });
+      throw error;
+    }
+
+    // Remember the mapping so a later redaction of this reaction can withdraw it on Threema.
+    await this.#reactions.recordReaction({
+      ownerMatrixUserId: portal.ownerMatrixUserId,
+      loginId: portal.loginId,
+      targetThreemaMessageId,
+      senderIdentity: MATRIX_SELF_REACTOR,
+      emoji: event.emoji,
+      direction: "matrix-to-threema",
+      matrixReactionEventId: event.eventId
+    });
+
+    return { portal };
+  }
+
+  /**
+   * Handle a Matrix `m.room.redaction`. Only acts when it redacts a reaction the bridge previously
+   * applied on Threema (withdraws it). Message deletion is out of scope. Returns `handled: false`
+   * when the redaction targets something the bridge does not own.
+   */
+  public async routeMatrixRedaction(event: MatrixRedactionEvent): Promise<{ readonly handled: boolean }> {
+    const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
+    if (portal === undefined) return { handled: false };
+    if (event.sender !== portal.ownerMatrixUserId) return { handled: false };
+
+    const reaction = await this.#reactions.findByMatrixReactionEventId(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.redactsEventId
+    );
+    if (reaction === undefined || reaction.direction !== "matrix-to-threema") {
+      return { handled: false };
+    }
+
+    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+    await client.sendReaction({
+      conversationId: portal.threemaConversationId,
+      targetMessageId: reaction.targetThreemaMessageId,
+      emoji: reaction.emoji,
+      action: "withdraw"
+    });
+    await this.#reactions.deleteByContent(reaction);
+    return { handled: true };
+  }
+
+  /**
+   * Mark the Threema conversation behind a portal as read in response to a Matrix read receipt from
+   * the portal owner. Receipts from ghosts/other users are ignored (so mirrored Threema→Matrix read
+   * receipts do not loop back). Threema's own read-receipt privacy policy still gates what the
+   * contact sees.
+   */
+  public async routeMatrixReadReceipt(event: MatrixReadReceipt): Promise<{ readonly handled: boolean }> {
+    const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
+    if (portal === undefined) return { handled: false };
+    if (event.sender !== portal.ownerMatrixUserId) return { handled: false };
+
+    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+    await client.markRead({ conversationId: portal.threemaConversationId });
+    return { handled: true };
   }
 
   async #routeMessage(

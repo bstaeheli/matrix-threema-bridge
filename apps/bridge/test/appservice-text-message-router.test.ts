@@ -9,9 +9,12 @@ import {
 } from "../src/matrix/AppServiceTextMessageRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import type {
+  MarkReadOptions,
   SendMediaMessageOptions,
   LoadedThreemaIdentity,
+  SendReactionOptions,
   SendTextMessageOptions,
   ThreemaBridgeClient
 } from "../src/threema/ThreemaBridgeClient.js";
@@ -19,6 +22,8 @@ import type {
 class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
   public readonly sentMedia: SendMediaMessageOptions[] = [];
+  public readonly sentReactions: SendReactionOptions[] = [];
+  public readonly markedRead: MarkReadOptions[] = [];
 
   public hasIdentity(): Promise<boolean> {
     return Promise.resolve(true);
@@ -40,6 +45,16 @@ class FakeTextClient implements ThreemaBridgeClient {
   public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
     return Promise.resolve({ threemaMessageId: `threema-media-${this.sentMedia.length}` });
+  }
+
+  public sendReaction(options: SendReactionOptions) {
+    this.sentReactions.push(options);
+    return Promise.resolve();
+  }
+
+  public markRead(options: MarkReadOptions) {
+    this.markedRead.push(options);
+    return Promise.resolve();
   }
 }
 
@@ -592,4 +607,169 @@ void test("a send failure releases the claim so a subsequent delivery re-sends",
   assert.equal(retried.deduplicated, undefined);
   assert.equal(retried.sentMessage?.threemaMessageId, "threema-retry");
   assert.equal((await events.listEvents()).length, 1, "successful retry recorded once");
+});
+
+// --- Outgoing reactions / redactions / read receipts (Matrix → Threema) ---
+
+interface OutgoingReactionFixture {
+  router: AppServiceTextMessageRouter;
+  client: FakeTextClient;
+  reactions: InMemoryReactionStore;
+  events: InMemoryBridgeEventStore;
+}
+
+async function outgoingReactionFixture(): Promise<OutgoingReactionFixture> {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const reactions = new InMemoryReactionStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  // Seed a bridged message so the annotated event resolves to a Threema message.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "matrix-to-threema",
+    matrixEventId: "$orig-1",
+    threemaMessageId: "tmid-1"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals, reactions });
+  return { router, client, reactions, events };
+}
+
+void test("routes a Matrix reaction to a Threema apply on the annotated message", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixReaction({
+    eventId: "$reaction-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$orig-1",
+    emoji: "👍"
+  });
+
+  assert.equal(routed.deduplicated, undefined);
+  assert.equal(routed.unknownTarget, undefined);
+  assert.deepEqual(client.sentReactions, [
+    { conversationId: "ECHOECHO", targetMessageId: "tmid-1", emoji: "👍", action: "apply" }
+  ]);
+});
+
+void test("a redelivered Matrix reaction is deduplicated", async () => {
+  const { router, client } = await outgoingReactionFixture();
+  const event = {
+    eventId: "$reaction-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$orig-1",
+    emoji: "👍"
+  };
+
+  await router.routeMatrixReaction(event);
+  const second = await router.routeMatrixReaction(event);
+
+  assert.equal(second.deduplicated, true);
+  assert.equal(client.sentReactions.length, 1, "Threema reaction applied exactly once");
+});
+
+void test("a Matrix reaction on an unmapped message is a no-op", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixReaction({
+    eventId: "$reaction-x",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$unmapped",
+    emoji: "👍"
+  });
+
+  assert.equal(routed.unknownTarget, true);
+  assert.equal(client.sentReactions.length, 0);
+});
+
+void test("a cross-user Matrix reaction is rejected", async () => {
+  const { router } = await outgoingReactionFixture();
+
+  await assert.rejects(
+    router.routeMatrixReaction({
+      eventId: "$reaction-1",
+      roomId: "!alice-threema:localhost",
+      sender: "@mallory:localhost",
+      targetEventId: "$orig-1",
+      emoji: "👍"
+    }),
+    MatrixEventOwnershipError
+  );
+});
+
+void test("redacting a bridged Matrix reaction withdraws it on Threema", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  await router.routeMatrixReaction({
+    eventId: "$reaction-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$orig-1",
+    emoji: "👍"
+  });
+
+  const routed = await router.routeMatrixRedaction({
+    eventId: "$redact-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    redactsEventId: "$reaction-1"
+  });
+
+  assert.equal(routed.handled, true);
+  assert.deepEqual(client.sentReactions[1], {
+    conversationId: "ECHOECHO",
+    targetMessageId: "tmid-1",
+    emoji: "👍",
+    action: "withdraw"
+  });
+});
+
+void test("redacting an unrelated event is not handled", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixRedaction({
+    eventId: "$redact-x",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    redactsEventId: "$some-message"
+  });
+
+  assert.equal(routed.handled, false);
+  assert.equal(client.sentReactions.length, 0);
+});
+
+void test("a Matrix read receipt from the owner marks the Threema conversation read", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixReadReceipt({
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost"
+  });
+
+  assert.equal(routed.handled, true);
+  assert.deepEqual(client.markedRead, [{ conversationId: "ECHOECHO" }]);
+});
+
+void test("a read receipt from a non-owner (e.g. a ghost) does not mark Threema read", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixReadReceipt({
+    roomId: "!alice-threema:localhost",
+    sender: "@threema_echoecho:localhost"
+  });
+
+  assert.equal(routed.handled, false);
+  assert.equal(client.markedRead.length, 0);
 });

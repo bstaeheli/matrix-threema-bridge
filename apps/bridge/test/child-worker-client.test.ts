@@ -3,6 +3,8 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import type {
   IncomingThreemaMessageEvent,
+  IncomingThreemaReactionEvent,
+  IncomingThreemaReadReceiptEvent,
   PairingState,
   SentThreemaMessage
 } from "../src/threema/ThreemaBridgeClient.js";
@@ -66,6 +68,16 @@ class FakeChild extends EventEmitter implements ChildHandle {
     this.emit("message", msg);
   }
 
+  /** Simulate an incoming Threema reaction event. */
+  public emitIncomingReaction(event: IncomingThreemaReactionEvent): void {
+    this.emit("message", { kind: "event", type: "incomingReaction", event } satisfies ChildToParentMessage);
+  }
+
+  /** Simulate an incoming Threema read receipt event. */
+  public emitIncomingReadReceipt(event: IncomingThreemaReadReceiptEvent): void {
+    this.emit("message", { kind: "event", type: "incomingReadReceipt", event } satisfies ChildToParentMessage);
+  }
+
   /** Simulate a connection error event. */
   public emitConnectionError(message: string, name?: string): void {
     const msg: ChildToParentMessage = {
@@ -114,6 +126,8 @@ function makeClient(
   overrides: Partial<
     ConstructorParameters<typeof ChildWorkerClient>[0] & {
       onIncomingMessage?: (msg: IncomingThreemaMessageEvent) => void;
+      onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void;
+      onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void;
       onConnectionError?: (err: Error) => void;
     }
   > = {}
@@ -251,6 +265,73 @@ void test("incomingMessage event invokes onIncomingMessage callback with the eve
 
   assert.equal(received.length, 1);
   assert.deepEqual(received[0], incoming);
+});
+
+void test("sendReaction: sends sendReaction command and resolves on ok response", async () => {
+  const { client, fakeChild } = makeClient();
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const sendPromise = client.sendReaction({
+    conversationId: "contact-TESTID01",
+    targetMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply"
+  });
+  const sentCmd = fakeChild.sentMessages.at(-1) as ParentToChildMessage | undefined;
+  assert.ok(sentCmd !== undefined && sentCmd.kind === "command" && sentCmd.type === "sendReaction");
+  if (sentCmd.kind === "command" && sentCmd.type === "sendReaction") {
+    assert.deepEqual(sentCmd.options, {
+      conversationId: "contact-TESTID01",
+      targetMessageId: "tmid-1",
+      emoji: "👍",
+      action: "apply"
+    });
+  }
+  fakeChild.replyOk(lastSentId(fakeChild), undefined);
+  await sendPromise;
+});
+
+void test("markRead: sends markRead command and resolves on ok response", async () => {
+  const { client, fakeChild } = makeClient();
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const readPromise = client.markRead({ conversationId: "contact-TESTID01" });
+  const sentCmd = fakeChild.sentMessages.at(-1) as ParentToChildMessage | undefined;
+  assert.ok(sentCmd !== undefined && sentCmd.kind === "command" && sentCmd.type === "markRead");
+  fakeChild.replyOk(lastSentId(fakeChild), undefined);
+  await readPromise;
+});
+
+void test("incomingReaction/incomingReadReceipt events invoke their callbacks", async () => {
+  const reactions: IncomingThreemaReactionEvent[] = [];
+  const receipts: IncomingThreemaReadReceiptEvent[] = [];
+  const { client, fakeChild } = makeClient({
+    onIncomingReaction: (r) => reactions.push(r),
+    onIncomingReadReceipt: (r) => receipts.push(r)
+  });
+
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const reaction: IncomingThreemaReactionEvent = {
+    conversationTag: "contact-SENDER01",
+    targetMessageId: "tmid-1",
+    senderIdentity: "SENDER01",
+    emoji: "👍",
+    action: "apply"
+  };
+  const receipt: IncomingThreemaReadReceiptEvent = { conversationTag: "contact-SENDER01", messageId: "tmid-1" };
+  fakeChild.emitIncomingReaction(reaction);
+  fakeChild.emitIncomingReadReceipt(receipt);
+  await Promise.resolve();
+
+  assert.deepEqual(reactions, [reaction]);
+  assert.deepEqual(receipts, [receipt]);
 });
 
 void test("connectionError event invokes onConnectionError with a reconstructed Error", async () => {

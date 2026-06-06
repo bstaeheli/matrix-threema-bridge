@@ -6,8 +6,10 @@ import type {
   DisconnectCommand,
   HasIdentityCommand,
   LoadCommand,
+  MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
+  SendReactionCommand,
   SendTextCommand,
   StartPairingCommand
 } from "./ipc-protocol.js";
@@ -85,6 +87,16 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result });
   }
 
+  async function handleSendReaction(command: SendReactionCommand): Promise<void> {
+    await client.sendReaction(command.options);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  async function handleMarkRead(command: MarkReadCommand): Promise<void> {
+    await client.markRead(command.options);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
   async function handleBackfill(command: BackfillCommand): Promise<void> {
     const result = await client.backfillMessagesSince(command.sinceMs, command.maxMessages);
     send({ kind: "response", id: command.id, ok: true, result });
@@ -121,6 +133,12 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
             break;
           case "sendMedia":
             await handleSendMedia(command);
+            break;
+          case "sendReaction":
+            await handleSendReaction(command);
+            break;
+          case "markRead":
+            await handleMarkRead(command);
             break;
           case "backfill":
             await handleBackfill(command);
@@ -242,6 +260,12 @@ async function bootstrap(): Promise<void> {
     backendHost,
     onIncomingMessage: (msg) => {
       send({ kind: "event", type: "incomingMessage", event: msg });
+    },
+    onIncomingReaction: (reaction) => {
+      send({ kind: "event", type: "incomingReaction", event: reaction });
+    },
+    onIncomingReadReceipt: (receipt) => {
+      send({ kind: "event", type: "incomingReadReceipt", event: receipt });
     },
     onConnectionError: (err) => {
       send({ kind: "event", type: "connectionError", error: { message: err.message, name: err.name } });

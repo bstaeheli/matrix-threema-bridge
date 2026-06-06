@@ -110,6 +110,36 @@ export class SqlBridgeEventStore implements BridgeEventStore {
     return (row?.cnt ?? 0) > 0;
   }
 
+  public async getThreemaMessageIdForMatrixEvent(
+    ownerMatrixUserId: string,
+    loginId: string,
+    matrixEventId: string
+  ): Promise<string | undefined> {
+    const row = await this.#executor.get<{ readonly threema_message_id: string | null }>(
+      `SELECT threema_message_id FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?
+         AND threema_message_id IS NOT NULL
+       LIMIT 1`,
+      [ownerMatrixUserId, loginId, matrixEventId]
+    );
+    return row?.threema_message_id ?? undefined;
+  }
+
+  public async getMatrixEventIdForThreemaMessage(
+    ownerMatrixUserId: string,
+    loginId: string,
+    threemaMessageId: string
+  ): Promise<string | undefined> {
+    const row = await this.#executor.get<{ readonly matrix_event_id: string | null }>(
+      `SELECT matrix_event_id FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND threema_message_id = ?
+         AND matrix_event_id IS NOT NULL
+       LIMIT 1`,
+      [ownerMatrixUserId, loginId, threemaMessageId]
+    );
+    return row?.matrix_event_id ?? undefined;
+  }
+
   public async attachThreemaMessageId(
     ownerMatrixUserId: string,
     loginId: string,

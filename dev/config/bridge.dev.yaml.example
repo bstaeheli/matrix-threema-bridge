@@ -56,6 +56,15 @@ bridge:
     - "@*:localhost"
   management_room_text:
     welcome: "Hello! I'm the Threema bridge bot. Send !threema help to get started."
+  # Optional feature toggles (all default to true).
+  features:
+    # Bridge reactions both directions (Matrix m.reaction <-> Threema emoji/thumbs reaction).
+    reactions: true
+    # Bridge read receipts both directions ("Lesebestätigung"). Threema's own read-receipt
+    # privacy policy still gates what the contact sees. Toggling this requires regenerating the
+    # AppService registration (--generate-registration) and restarting Synapse, because it enables
+    # ephemeral m.receipt delivery to the bridge.
+    read_receipts: true
 
 threema:
   # Use "sandbox" for development with Threema Sandbox app/account.

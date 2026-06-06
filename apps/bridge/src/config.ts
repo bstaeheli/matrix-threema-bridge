@@ -30,7 +30,17 @@ const configSchema = z.object({
     allowed_users: z.array(z.string().min(1)).optional(),
     management_room_text: z.object({
       welcome: z.string().min(1)
-    })
+    }),
+    // Feature toggles. Reactions are on by default. Read receipts ("Lesebestätigung") are also on
+    // by default (opt-out): Threema's own read-receipt privacy policy still gates what the contact
+    // sees, so on-by-default stays privacy-safe. Toggling read receipts requires regenerating the
+    // AppService registration (it enables ephemeral m.receipt delivery) and restarting Synapse.
+    features: z
+      .object({
+        reactions: z.boolean().default(true),
+        read_receipts: z.boolean().default(true)
+      })
+      .default({ reactions: true, read_receipts: true })
   }),
   threema: z.object({
     environment: z.enum(["sandbox", "live"]),

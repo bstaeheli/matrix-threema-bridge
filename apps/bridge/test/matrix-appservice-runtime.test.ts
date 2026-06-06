@@ -22,10 +22,13 @@ import {
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type {
   LoadedThreemaIdentity,
+  MarkReadOptions,
   SendMediaMessageOptions,
+  SendReactionOptions,
   SendTextMessageOptions,
   StartPairingOptions,
   ThreemaBridgeClient
@@ -120,6 +123,19 @@ class FakeTextClient implements ThreemaBridgeClient {
   public sendMediaMessage(options: SendMediaMessageOptions) {
     this.sentMedia.push(options);
     return Promise.resolve({ threemaMessageId: `threema-media-${this.sentMedia.length}` });
+  }
+
+  public readonly sentReactions: SendReactionOptions[] = [];
+  public readonly markedRead: MarkReadOptions[] = [];
+
+  public sendReaction(options: SendReactionOptions) {
+    this.sentReactions.push(options);
+    return Promise.resolve();
+  }
+
+  public markRead(options: MarkReadOptions) {
+    this.markedRead.push(options);
+    return Promise.resolve();
   }
 }
 
@@ -613,6 +629,7 @@ void test("creates a Matrix AppService registration template for bridge bot and 
     url: "http://bridge:29335",
     sender_localpart: "threemabridge",
     rate_limited: false,
+    "de.sorunome.msc2409.push_ephemeral": true,
     namespaces: {
       users: [
         // Anchored to the homeserver domain and end ($) so the bridge only
@@ -703,3 +720,105 @@ function registrationFromOptions() {
     url: "http://bridge:29335"
   };
 }
+
+// --- Reaction / read-receipt routing + feature gating at the runtime level ---
+
+async function makeReactionRuntime(features?: {
+  reactions: boolean;
+  readReceipts: boolean;
+}): Promise<{ runtime: MatrixAppServiceRuntime; client: FakeTextClient }> {
+  const intents = new RecordingIntentProvider();
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const reactions = new InMemoryReactionStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.setClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "contact-ECHOECHO",
+    conversationType: "direct"
+  });
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "matrix-to-threema",
+    matrixEventId: "$orig-1",
+    threemaMessageId: "tmid-1"
+  });
+  const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
+  const runtime = new MatrixAppServiceRuntime({
+    botUserId: "@bridgebot:localhost",
+    isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
+    managementCommands: new ManagementCommandHandler({
+      clientForUser: () => Promise.resolve(client),
+      commandPrefix: "!threema",
+      messenger
+    }),
+    outgoingText: new AppServiceTextMessageRouter({ clients, events, portals, reactions }),
+    ...(features !== undefined ? { features } : {})
+  });
+  return { runtime, client };
+}
+
+void test("runtime routes an m.reaction to Threema when reactions are enabled", async () => {
+  const { runtime, client } = await makeReactionRuntime();
+
+  const result = await runtime.handleMatrixEvent({
+    eventId: "$reaction-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    type: "m.reaction",
+    content: { relatesTo: { rel_type: "m.annotation", event_id: "$orig-1", key: "👍" } }
+  });
+
+  assert.deepEqual(result, { kind: "matrix-to-threema" });
+  assert.deepEqual(client.sentReactions, [
+    { conversationId: "contact-ECHOECHO", targetMessageId: "tmid-1", emoji: "👍", action: "apply" }
+  ]);
+});
+
+void test("runtime ignores m.reaction when reactions are disabled", async () => {
+  const { runtime, client } = await makeReactionRuntime({ reactions: false, readReceipts: true });
+
+  const result = await runtime.handleMatrixEvent({
+    eventId: "$reaction-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    type: "m.reaction",
+    content: { relatesTo: { rel_type: "m.annotation", event_id: "$orig-1", key: "👍" } }
+  });
+
+  assert.deepEqual(result, { kind: "ignored", reason: "unsupported-event" });
+  assert.equal(client.sentReactions.length, 0);
+});
+
+void test("runtime read receipt: owner marks read; ghost is ignored; disabled is ignored", async () => {
+  const enabled = await makeReactionRuntime();
+  const ownerResult = await enabled.runtime.handleReadReceipt({
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost"
+  });
+  assert.deepEqual(ownerResult, { kind: "matrix-to-threema" });
+  assert.deepEqual(enabled.client.markedRead, [{ conversationId: "contact-ECHOECHO" }]);
+
+  // A ghost's own read receipt must never bounce back to Threema.
+  const ghost = await makeReactionRuntime();
+  const ghostResult = await ghost.runtime.handleReadReceipt({
+    roomId: "!alice-threema:localhost",
+    sender: "@threema_echoecho:localhost"
+  });
+  assert.deepEqual(ghostResult, { kind: "ignored", reason: "ghost-sender" });
+  assert.equal(ghost.client.markedRead.length, 0);
+
+  // Disabled feature: ignored before doing anything.
+  const disabled = await makeReactionRuntime({ reactions: true, readReceipts: false });
+  const disabledResult = await disabled.runtime.handleReadReceipt({
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost"
+  });
+  assert.deepEqual(disabledResult, { kind: "ignored", reason: "unsupported-event" });
+  assert.equal(disabled.client.markedRead.length, 0);
+});

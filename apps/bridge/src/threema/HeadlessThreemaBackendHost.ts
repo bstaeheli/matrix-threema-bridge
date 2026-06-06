@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Logger } from "pino";
 import {
+  type IncomingThreemaReactionEvent,
+  type IncomingThreemaReadReceiptEvent,
   type LoadedThreemaIdentity,
   type LoadExistingIdentityOptions,
   type PairingResult,
@@ -117,6 +119,8 @@ export interface IncomingThreemaMessage {
 export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly profileDir: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessage) => void | Promise<void>;
+  readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
 }
 

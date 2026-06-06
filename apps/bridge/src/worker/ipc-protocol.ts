@@ -2,9 +2,13 @@ import { randomUUID } from "node:crypto";
 import type {
   BackfillMessage,
   IncomingThreemaMessageEvent,
+  IncomingThreemaReactionEvent,
+  IncomingThreemaReadReceiptEvent,
   LoadExistingIdentityOptions,
+  MarkReadOptions,
   PairingState,
   SendMediaMessageOptions,
+  SendReactionOptions,
   SendTextMessageOptions,
   SentThreemaMessage
 } from "../threema/ThreemaBridgeClient.js";
@@ -40,6 +44,20 @@ export interface SendMediaCommand {
   readonly options: SendMediaMessageOptions;
 }
 
+export interface SendReactionCommand {
+  readonly kind: "command";
+  readonly type: "sendReaction";
+  readonly id: string;
+  readonly options: SendReactionOptions;
+}
+
+export interface MarkReadCommand {
+  readonly kind: "command";
+  readonly type: "markRead";
+  readonly id: string;
+  readonly options: MarkReadOptions;
+}
+
 export interface BackfillCommand {
   readonly kind: "command";
   readonly type: "backfill";
@@ -66,6 +84,8 @@ export type ParentToChildMessage =
   | HasIdentityCommand
   | SendTextCommand
   | SendMediaCommand
+  | SendReactionCommand
+  | MarkReadCommand
   | BackfillCommand
   | DisconnectCommand
   | StartPairingCommand;
@@ -79,6 +99,8 @@ export type CommandResultMap = {
   hasIdentity: boolean;
   sendText: SentThreemaMessage;
   sendMedia: SentThreemaMessage;
+  sendReaction: void;
+  markRead: void;
   backfill: readonly BackfillMessage[];
   disconnect: void;
   startPairing: void;
@@ -121,6 +143,18 @@ export interface IncomingMessageEvent {
   readonly event: IncomingThreemaMessageEvent;
 }
 
+export interface IncomingReactionEvent {
+  readonly kind: "event";
+  readonly type: "incomingReaction";
+  readonly event: IncomingThreemaReactionEvent;
+}
+
+export interface IncomingReadReceiptEvent {
+  readonly kind: "event";
+  readonly type: "incomingReadReceipt";
+  readonly event: IncomingThreemaReadReceiptEvent;
+}
+
 export interface ConnectionErrorEvent {
   readonly kind: "event";
   readonly type: "connectionError";
@@ -139,7 +173,14 @@ export interface FatalEvent {
   readonly error: { readonly message: string };
 }
 
-export type ChildEvent = ReadyEvent | IncomingMessageEvent | ConnectionErrorEvent | PairingStateEvent | FatalEvent;
+export type ChildEvent =
+  | ReadyEvent
+  | IncomingMessageEvent
+  | IncomingReactionEvent
+  | IncomingReadReceiptEvent
+  | ConnectionErrorEvent
+  | PairingStateEvent
+  | FatalEvent;
 
 // ---------------------------------------------------------------------------
 // Combined child → parent message union

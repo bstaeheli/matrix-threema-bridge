@@ -146,6 +146,37 @@ for (const impl of implementations) {
     }
   });
 
+  void test(`${impl.name}: counterpart lookups resolve a bridged message both directions`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      // A bridged outbound message: one row carries both ids after attach.
+      await store.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice-login",
+        direction: "matrix-to-threema",
+        matrixEventId: "$evt-1"
+      });
+      await store.attachThreemaMessageId("@alice:localhost", "alice-login", "$evt-1", "tmid-1");
+
+      assert.equal(
+        await store.getThreemaMessageIdForMatrixEvent("@alice:localhost", "alice-login", "$evt-1"),
+        "tmid-1"
+      );
+      assert.equal(
+        await store.getMatrixEventIdForThreemaMessage("@alice:localhost", "alice-login", "tmid-1"),
+        "$evt-1"
+      );
+      // Scoping + unknown ids return undefined.
+      assert.equal(await store.getThreemaMessageIdForMatrixEvent("@bob:localhost", "alice-login", "$evt-1"), undefined);
+      assert.equal(
+        await store.getMatrixEventIdForThreemaMessage("@alice:localhost", "alice-login", "unknown"),
+        undefined
+      );
+    } finally {
+      await close();
+    }
+  });
+
   void test(`${impl.name}: listEvents filters by owner`, async () => {
     const { store, close } = await impl.make();
     try {

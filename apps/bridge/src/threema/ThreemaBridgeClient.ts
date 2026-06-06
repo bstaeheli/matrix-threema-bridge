@@ -1,9 +1,15 @@
+export type ReactionAction = "apply" | "withdraw";
+
 export interface ThreemaBridgeClient {
   hasIdentity(): Promise<boolean>;
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
   startPairing(options: StartPairingOptions): Promise<PairingResult>;
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
   sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
+  /** Apply or withdraw an emoji reaction on an existing Threema message. */
+  sendReaction(options: SendReactionOptions): Promise<void>;
+  /** Mark a Threema conversation as read (sends a read receipt subject to Threema's privacy policy). */
+  markRead(options: MarkReadOptions): Promise<void>;
   backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
   /**
    * Tear the Threema session down: close the connection and disable auto-reconnect. Safe to
@@ -42,17 +48,39 @@ export interface IncomingThreemaMessageEvent {
   readonly messageId: string;
 }
 
+/** A reaction observed on a Threema message (a remote party reacted to a bridged message). */
+export interface IncomingThreemaReactionEvent {
+  readonly conversationTag: string;
+  /** The Threema message id the reaction targets. */
+  readonly targetMessageId: string;
+  /** Threema identity of the reactor. */
+  readonly senderIdentity: string;
+  readonly emoji: string;
+  readonly action: ReactionAction;
+}
+
+/** Observed when the remote party read a message the bridge sent (outbound `readAt` set). */
+export interface IncomingThreemaReadReceiptEvent {
+  readonly conversationTag: string;
+  /** The Threema message id that was read by the remote party. */
+  readonly messageId: string;
+}
+
 export interface ThreemaDesktopAdapterOptions {
   readonly profileDir: string;
   readonly ownerMatrixUserId?: string;
   readonly loginId?: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
+  readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly backendHost?: {
     loadExistingIdentity(
       options: LoadExistingIdentityOptions & {
         readonly profileDir: string;
         readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
+        readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+        readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
         readonly onConnectionError?: (error: Error) => void;
       }
     ): Promise<LoadedThreemaIdentity>;
@@ -78,6 +106,13 @@ export interface LoadedThreemaIdentity {
     conversationTag: string,
     media: BackfillMessageMedia
   ) => Promise<{ messageId: string }>;
+  readonly sendReaction?: (
+    conversationTag: string,
+    targetMessageId: string,
+    emoji: string,
+    action: ReactionAction
+  ) => Promise<void>;
+  readonly markConversationRead?: (conversationTag: string) => Promise<void>;
   readonly backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly BackfillMessage[]>;
 }
 
@@ -89,6 +124,18 @@ export interface SendTextMessageOptions {
 export interface SendMediaMessageOptions {
   readonly conversationId: string;
   readonly media: BackfillMessageMedia;
+}
+
+export interface SendReactionOptions {
+  readonly conversationId: string;
+  /** The Threema message id to react to. */
+  readonly targetMessageId: string;
+  readonly emoji: string;
+  readonly action: ReactionAction;
+}
+
+export interface MarkReadOptions {
+  readonly conversationId: string;
 }
 
 export interface SentThreemaMessage {

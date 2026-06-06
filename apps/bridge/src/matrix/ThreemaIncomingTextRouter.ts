@@ -2,6 +2,8 @@ import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBack
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { DuplicatePortalError } from "../storage/portals.js";
+import type { ReactionAction } from "../threema/ThreemaBridgeClient.js";
+import { InMemoryReactionStore, type ReactionStore } from "../storage/reactions.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
 
 export interface ThreemaIncomingTextEvent {
@@ -55,6 +57,31 @@ export interface MatrixRoomService {
   ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
   /** Update a room's name. Called by the ghost user (room creator/admin). Non-fatal if it fails. */
   setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void>;
+  /** Send an `m.reaction` (annotation) from a ghost, relating to an existing event. */
+  sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
+  /** Redact an event previously sent by a ghost (used to withdraw a reaction). */
+  redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void>;
+  /** Advance a ghost's read receipt to an event (Threema read → Matrix read marker). */
+  sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void>;
+}
+
+export interface SendReactionAsGhostOptions {
+  readonly roomId: string;
+  readonly ghostMatrixUserId: string;
+  readonly targetEventId: string;
+  readonly emoji: string;
+}
+
+export interface RedactEventAsGhostOptions {
+  readonly roomId: string;
+  readonly ghostMatrixUserId: string;
+  readonly eventId: string;
+}
+
+export interface SendReadReceiptAsGhostOptions {
+  readonly roomId: string;
+  readonly ghostMatrixUserId: string;
+  readonly eventId: string;
 }
 
 export interface EnsureDirectRoomOptions {
@@ -81,11 +108,36 @@ export interface SendMediaAsGhostOptions {
   readonly media: IncomingThreemaMediaContent;
 }
 
+/** Incoming Threema reaction targeting a previously bridged message (Threema → Matrix). */
+export interface ThreemaIncomingReactionEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** Threema identity of the reactor (their ghost mirrors the reaction). */
+  readonly senderThreemaIdentity: string;
+  readonly senderName?: string;
+  /** The Threema message id the reaction targets. */
+  readonly targetThreemaMessageId: string;
+  readonly emoji: string;
+  readonly action: ReactionAction;
+}
+
+/** Incoming Threema read receipt: the remote party read a message the bridge sent (1:1 only). */
+export interface ThreemaIncomingReadReceiptEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** The Threema message id that was read. */
+  readonly threemaMessageId: string;
+}
+
 export interface ThreemaIncomingTextRouterOptions {
   readonly portals: PortalStore;
   readonly remoteUsers: RemoteUserStore;
   readonly matrixRooms: MatrixRoomService;
   readonly events: BridgeEventStore;
+  /** Reaction mapping/dedup store. Defaults to an in-memory store (suitable for tests). */
+  readonly reactions?: ReactionStore;
   /** Go-style template string, e.g. "{{.Name}} (Threema)". Defaults to "{{.Name}}". */
   readonly displaynameTemplate?: string;
 }
@@ -129,6 +181,7 @@ export class ThreemaIncomingTextRouter {
   readonly #remoteUsers: RemoteUserStore;
   readonly #matrixRooms: MatrixRoomService;
   readonly #events: BridgeEventStore;
+  readonly #reactions: ReactionStore;
   readonly #displaynameTemplate: string;
   /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
   readonly #knownDisplayNames = new Map<string, string>();
@@ -144,6 +197,7 @@ export class ThreemaIncomingTextRouter {
     this.#remoteUsers = options.remoteUsers;
     this.#matrixRooms = options.matrixRooms;
     this.#events = options.events;
+    this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
   }
 
@@ -261,6 +315,112 @@ export class ThreemaIncomingTextRouter {
     });
 
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+  }
+
+  /**
+   * Mirror a Threema reaction into Matrix as an `m.reaction` from the reactor's ghost. Self-reactions
+   * are already dropped upstream in the runtime, so anything reaching here is from a remote party.
+   * Degrades gracefully (no-op) when the target message or portal is unknown.
+   */
+  public async routeIncomingReaction(event: ThreemaIncomingReactionEvent): Promise<void> {
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.targetThreemaMessageId
+    );
+    if (targetEventId === undefined) return; // unknown original — drop
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      threemaIdentity: event.senderThreemaIdentity,
+      displayName: event.senderName
+    });
+    const key = {
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      targetThreemaMessageId: event.targetThreemaMessageId,
+      senderIdentity: event.senderThreemaIdentity,
+      emoji: event.emoji
+    };
+
+    if (event.action === "withdraw") {
+      const existing = await this.#reactions.findByContent(key);
+      if (existing?.matrixReactionEventId !== undefined) {
+        await this.#matrixRooms
+          .redactEventAsGhost({
+            roomId: portal.matrixRoomId,
+            ghostMatrixUserId: remoteUser.matrixUserId,
+            eventId: existing.matrixReactionEventId
+          })
+          .catch(() => {});
+      }
+      await this.#reactions.deleteByContent(key);
+      return;
+    }
+
+    const { inserted } = await this.#reactions.recordReaction({ ...key, direction: "threema-to-matrix" });
+    if (!inserted) return; // already mirrored (observer re-fire / restart)
+
+    const formattedDisplayName = formatGhostDisplayName(
+      this.#displaynameTemplate,
+      remoteUser.displayName,
+      event.senderThreemaIdentity
+    );
+    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
+    try {
+      const sent = await this.#matrixRooms.sendReactionAsGhost({
+        roomId: portal.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        targetEventId,
+        emoji: event.emoji
+      });
+      await this.#reactions.setMatrixReactionEventId(key, sent.matrixEventId);
+    } catch (error) {
+      // Roll back the dedup row so a later retry can re-send.
+      await this.#reactions.deleteByContent(key);
+      throw error;
+    }
+  }
+
+  /**
+   * Mirror a Threema read receipt (remote read a message the bridge sent) into a Matrix read receipt
+   * from the contact's ghost. 1:1 only — the conversation tag identifies the reader. Idempotent.
+   */
+  public async routeIncomingReadReceipt(event: ThreemaIncomingReadReceiptEvent): Promise<void> {
+    if (!event.threemaConversationId.startsWith("contact-")) return; // groups not supported (v1)
+    const readerIdentity = event.threemaConversationId.slice("contact-".length);
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaMessageId
+    );
+    if (targetEventId === undefined) return;
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      threemaIdentity: readerIdentity
+    });
+    await this.#matrixRooms
+      .sendReadReceiptAsGhost({
+        roomId: portal.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        eventId: targetEventId
+      })
+      .catch(() => {});
   }
 
   /**
