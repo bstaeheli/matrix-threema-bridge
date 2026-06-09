@@ -19,7 +19,7 @@ The bridge is past MVP and runs against live Threema. Implemented and verified e
 - **Sessions** — one runtime session per Matrix-owned login, restored on startup, with reconnect and
   ordered graceful shutdown (`BridgeSessionManager`).
 - **Messaging, both directions** — 1:1 **and** group; text **and** media (image / video / audio /
-  file) with captions; echo-loop prevention for bridge-originated messages.
+  file) with captions; reactions; read receipts; echo-loop prevention for bridge-originated messages.
 - **Backfill** — messages missed while offline are fetched on startup (`backfillMessagesSince`).
 - **Ghosts & portals** — `@threema_<identity>` ghosts, per-owner portal rooms (`direct`/`group`),
   configurable `displayname_template`, stale-portal recovery, `repair-rooms`.
@@ -64,7 +64,7 @@ Touched: `apps/bridge/src/threema/HeadlessBackendRuntimeLoader.ts` (avatar/membe
 `matrix/ThreemaIncomingTextRouter.ts` and `matrix/MatrixAppServiceRuntime.ts`
 (`MatrixRoomService` avatar + membership), `storage/SqlRemoteUserStore.ts`.
 
-### Phase 2 — Replies, edits, deletes & reactions
+### Phase 2 — Quoted replies, edits & deletes
 
 Goal: keep bridged conversations faithful over time. All of these are message-relationship features
 resolved against the `events` mapping table (counterpart message id ↔ Matrix event id).
@@ -76,36 +76,33 @@ Scope:
   `events` table. Outgoing Matrix rich reply → Threema quote referencing the original Threema message
   id. When the quoted original isn't in the mapping (e.g. pre-bridge history), degrade gracefully to a
   plain message.
-- Incoming Threema message edits → Matrix `m.replace`; deletes → Matrix redactions; reactions →
-  `m.annotation`. Add the corresponding new-message/notification handling in the headless runtime and
-  new event types through the incoming routers, resolving the original via the `events` mapping table.
-- Outgoing Matrix `m.replace` / `m.room.redaction` / `m.reaction` → corresponding Threema operations
-  in `AppServiceTextMessageRouter`.
+- Incoming Threema message edits → Matrix `m.replace`; deletes → Matrix redactions. Add the
+  corresponding event types through the incoming routers, resolving the original via the `events`
+  mapping table.
+- Outgoing Matrix `m.replace` / `m.room.redaction` → corresponding Threema operations in
+  `AppServiceTextMessageRouter`.
 
 Acceptance:
 - Replying with a quote on either side lands as a quote/rich-reply on the other, threaded to the
   correct original via the event mapping; an unknown original degrades to a plain message (no error).
-- Editing/deleting/reacting on either side is reflected on the other, matched to the original message
-  via the event mapping; no echo loops.
+- Editing/deleting on either side is reflected on the other, matched to the original message via the
+  event mapping; no echo loops.
 
 Touched: `HeadlessBackendRuntimeLoader.ts`, `matrix/ThreemaIncomingTextRouter.ts`,
 `matrix/AppServiceTextMessageRouter.ts`, `storage/SqlBridgeEventStore.ts` (lookup by counterpart id).
 
-### Phase 3 — Receipts & typing
+### Phase 3 — Typing notifications
 
-Goal: presence-level fidelity (comfort features).
+Goal: surface typing presence in both directions (comfort feature).
 
 Scope:
-- Threema delivery/read receipts → Matrix read markers/receipts; Matrix read receipts → Threema read
-  receipts (respecting privacy settings).
-- Typing notifications both directions.
+- Typing notifications both directions: Threema typing → Matrix typing; Matrix typing → Threema
+  typing.
 
 Acceptance:
-- Reading a message on one side advances the read marker on the other; typing shows through. Behavior
-  is configurable and off by default if it risks privacy leaks.
+- Typing on either side shows through on the other. Configurable; off by default.
 
-Touched: headless runtime (receipt/typing events), incoming routers, a new outgoing receipt/typing
-path; `config.ts` for toggles.
+Touched: headless runtime (typing events), incoming/outgoing routers; `config.ts` for a toggle.
 
 ### Phase 4 — Double puppeting & E2EE
 
@@ -192,3 +189,14 @@ Touched: `management/ManagementCommandHandler.ts`, `main.ts` (wiring),
   from the live Threema connection, so it can read `running` while the mediator link is down. Print the
   version in both branches and surface a real connection state (the runtime already logs
   `loadingState 'ready'` / `connection.*` transitions).
+- **In-flight backfill not bounded on shutdown**: the startup backfill IIFEs are not explicitly
+  awaited or cancelled with a bounded timeout; they run to completion or are abandoned on process exit.
+- **Factory runtime still an embedded string**: the small factory-runtime source
+  (`createHeadlessDesktopFactoryVirtualSource`, ~130 lines) in `HeadlessBackendRuntimeLoader.ts` is
+  still an inline string literal — not type-checked or linted. The main runtime is extracted to a real
+  file (`threema/runtime/headless-backend-runtime.runtime.ts`). The factory string can be extracted
+  as a follow-up.
+- **`main.ts` decomposition deferred**: `main.ts` still mixes config wiring, live dispatch, backfill,
+  and shutdown in one ~600-line file.
+- **`exactOptionalPropertyTypes` tsconfig flag deferred**: the `?:` + `?? undefined` patterns in the
+  codebase need a dedicated pass before this strict flag can be enabled in `tsconfig.base.json`.
