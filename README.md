@@ -51,8 +51,11 @@ pnpm run start:bridge -- --generate-registration
 Questions, feedback, or just curious? Join the discussion room on Matrix:
 [#matrix-threema-bridge:matrix.org](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
 
+Issues and pull requests are very welcome!
+
 This project was inspired by [Threematrix](https://github.com/bitbetterde/Threematrix), an earlier
-Threema–Matrix bridge built on the Threema Gateway API.
+Threema–Matrix bridge built on the Threema Gateway API, and by the
+[mautrix bridges](https://github.com/mautrix).
 
 ## Documentation
 
