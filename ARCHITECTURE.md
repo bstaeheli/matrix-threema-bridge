@@ -365,7 +365,8 @@ Matrix-side double puppeting means using a real Matrix user's access token so th
 Matrix actions as that user. This is common in some mautrix bridges, especially for better UX and
 encrypted-room support.
 
-Double puppeting is **not implemented**. It is an optional future feature (see `PROJECTPLAN.md`).
+Double puppeting is **not implemented**. It is an optional future feature (tracked in the
+[Codeberg issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues)).
 
 Why the bridge works without it:
 
@@ -657,3 +658,29 @@ pnpm install
 pnpm run build:bridge
 pnpm run test:bridge
 ```
+
+## Risks and Accepted Limitations
+
+Critical risks and the standing mitigations:
+
+| Risk | Impact | Mitigation |
+|---|---:|---|
+| Upstream Threema internal APIs change | High | Keep all internal usage behind `ThreemaDesktopAdapter`; pin the `vendor/threema-desktop` submodule and merge deliberately |
+| Multi-user state leaks between users | High | `owner_matrix_user_id` + `login_id` in every user-specific record; ownership checks before any Threema send |
+| Upstream merge conflicts grow over time | Medium | Keep bridge code in `apps/bridge`; touch upstream only via small exports/build hooks |
+| AGPL obligations | High | Keep the whole project AGPL-compatible; preserve upstream notices |
+| Double puppeting / E2EE token handling | High | Treat as opt-in; isolate secret handling; never log tokens |
+
+Accepted limitations (deliberate design decisions, not bugs; actionable follow-ups live in the
+[Codeberg issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues)):
+
+- **All Threema logins share one key-storage password** — the operator's
+  `THREEMA_KEY_STORAGE_PASSWORD` (`main.ts` `keyStoragePasswordForLogin`). Each user's profile/key
+  storage lives in its own directory (`profiles_dir/<loginId>`) and is separately encrypted, but
+  with the same secret. Acceptable for the first multi-user cut (it is an operator secret, not an
+  end-user one); per-user passwords are tracked as future hardening.
+- **Ghost IDs are not namespaced per owner**, so two Matrix owners sharing a Threema contact share
+  one ghost (portals still isolate conversations). Per-owner ghost namespacing is tracked as future
+  hardening.
+- **`stop-pairing` provides management UX only**; real cancellation depends on the underlying
+  Threema pairing operation exposing a cancellable handle.
