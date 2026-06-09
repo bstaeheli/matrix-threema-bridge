@@ -573,7 +573,7 @@ torn down (the pairing process exits) before the session connects. See
 
 ## Validation and Testing Strategy
 
-The bridge is covered by 105 automated tests across these layers:
+The bridge is covered by an automated test suite (`pnpm test:bridge`) across these layers:
 
 ```text
 Unit tests

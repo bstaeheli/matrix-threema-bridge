@@ -33,20 +33,12 @@ The roadmap lives in the
 [milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) and
 [issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues) on Codeberg.
 
-## Commands
+## Development
 
-```sh
-pnpm run build:bridge   # compile TypeScript
-pnpm run test:bridge    # run the test suite
-pnpm run dev:bridge     # run the bridge from source
-pnpm run start:bridge   # run the compiled bridge
-
-pnpm run check:threema-upstream-deps    # verify the vendored Desktop dependency context
-pnpm run install:threema-upstream-deps  # controlled install of upstream native/WASM deps
-
-# Generate the AppService registration file and exit:
-pnpm run start:bridge -- --generate-registration
-```
+Development happens in a VS Code devcontainer that bundles Synapse and PostgreSQL. Setup,
+dev services, and the day-to-day commands are described in
+[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md); the standing project rules (architecture,
+storage, migrations, security) live in [AGENTS.md](./AGENTS.md).
 
 ## Community
 
@@ -61,8 +53,10 @@ Threema–Matrix bridge built on the Threema Gateway API, and by the
 
 ## Documentation
 
-- [Architecture](./ARCHITECTURE.md)
+- [Architecture](./docs/ARCHITECTURE.md)
 - [Roadmap (milestones & issues)](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones)
+- [Development](./docs/DEVELOPMENT.md)
+- [Project guidelines](./AGENTS.md)
 - [Deployment](./docs/DEPLOYMENT.md)
 - [Releasing](./docs/RELEASING.md)
 - [License](./LICENSE.md)
