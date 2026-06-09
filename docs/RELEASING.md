@@ -27,8 +27,10 @@ rewritten:
 4. At runtime `main.ts` reads `process.env.BRIDGE_VERSION` (fallback `"dev"`) and
    surfaces it in:
    - the startup log line (`"Matrix-Threema bridge starting"`),
-   - the `GET /health` response (`{ "ok": true, "version": "X.Y.Z" }`),
    - the `!threema status` command output (`Bridge version: X.Y.Z`).
+
+   `GET /health` is an unauthenticated liveness probe and intentionally does **not**
+   expose the version.
 
 ## What the pipeline creates on a tag push
 

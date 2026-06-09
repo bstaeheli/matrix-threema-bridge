@@ -1,7 +1,7 @@
 # License
 
-This project is intended to be licensed under the GNU Affero General Public License, version 3 or
-later (`AGPL-3.0-or-later`).
+This project is licensed under the GNU Affero General Public License, version 3 or later
+(`AGPL-3.0-or-later`). The full license text is in [`LICENSE`](./LICENSE) at the repository root.
 
 ## Rationale
 
@@ -37,11 +37,6 @@ The upstream license text is available in the Threema Desktop repository:
 ```text
 https://github.com/threema-ch/threema-desktop/blob/stable/LICENSE.txt
 ```
-
-## Project License Text
-
-The repository should include the full AGPLv3 license text before the first public release. Until
-then, this file documents the intended license and the licensing constraints that guide the project.
 
 ## Disclaimer
 
