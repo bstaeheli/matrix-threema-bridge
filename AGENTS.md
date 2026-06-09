@@ -10,7 +10,9 @@ Read these documents before implementation work:
 
 - `README.md`
 - `ARCHITECTURE.md`
-- `PROJECTPLAN.md`
+
+The roadmap is tracked as issues and milestones on
+[Codeberg](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues).
 
 ## Architecture Rules
 
@@ -31,7 +33,7 @@ Read these documents before implementation work:
 - Never route one user's Matrix events through another user's Threema identity or profile.
 - Use Matrix Application Service ghost users for Threema contacts.
 - Matrix-side double puppeting is not implemented. It remains an optional future feature
-  (see `PROJECTPLAN.md`); keep it possible, but the bridge must keep working without it.
+  (tracked as a Codeberg issue); keep it possible, but the bridge must keep working without it.
 
 ## Storage and Database Rules
 
@@ -110,14 +112,16 @@ constraints are lifted. Implemented and verified end-to-end:
 - Matrix management commands: `pair`, `help`, `status`, `stop-pairing`, `unpair`, `repair-rooms`.
 - 1:1 **and** group chats, both directions.
 - **Media** messages both directions: images, video, audio, files (with captions).
+- Reactions and read receipts, both directions.
 - Backfill of messages missed while the bridge was offline.
 - Configurable ghost display-name template.
 - Persistent user, login, portal, ghost, and event mappings (PostgreSQL + SQLite).
 - Production Docker image and a Forgejo CI pipeline.
 
-Not yet implemented (see `PROJECTPLAN.md` for the prioritized roadmap): avatar sync, full group
-membership sync, message edits/deletions, reactions, delivery/read receipts, typing notifications,
-Matrix end-to-bridge encryption, Matrix-side double puppeting.
+Not yet implemented (see the [Codeberg issues and
+milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) for the prioritized
+roadmap): avatar sync, full group membership sync, quoted replies, message edits/deletes, typing
+notifications, Matrix end-to-bridge encryption, Matrix-side double puppeting.
 
 > Historical note: the project was bootstrapped through Go/No-Go gates G1–G9 (headless start,
 > headless identity load, real pairing, restart persistence, multi-user isolation, AppService

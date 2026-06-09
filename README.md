@@ -27,7 +27,9 @@ Implemented and verified end-to-end:
 
 Not yet implemented: avatar sync, full group membership sync, quoted replies, message edits/deletes,
 typing notifications, Matrix end-to-bridge encryption, Matrix-side double puppeting.
-See [`PROJECTPLAN.md`](./PROJECTPLAN.md) for the roadmap.
+The roadmap lives in the
+[milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) and
+[issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues) on Codeberg.
 
 ## Commands
 
@@ -47,7 +49,7 @@ pnpm run start:bridge -- --generate-registration
 ## Documentation
 
 - [Architecture](./ARCHITECTURE.md)
-- [Project Plan](./PROJECTPLAN.md)
+- [Roadmap (milestones & issues)](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones)
 - [Deployment](./docs/DEPLOYMENT.md)
 - [Releasing](./docs/RELEASING.md)
 - [License](./LICENSE.md)
