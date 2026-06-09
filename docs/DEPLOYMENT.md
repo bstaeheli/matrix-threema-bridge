@@ -63,7 +63,7 @@ Generate four secrets (`openssl rand -hex 32` each) and add the following to
 ```yaml
 # ── Matrix-Threema Bridge ───────────────────────────────────────────────────
 matrix_threema_bridge_enabled: true
-matrix_threema_bridge_container_image: "codeberg.org/bstaeheli/matrix-threema-bridge:0.1.0"
+matrix_threema_bridge_container_image: "codeberg.org/bstaeheli/matrix-threema-bridge:latest"
 
 matrix_threema_bridge_as_token: "<as_token>"
 matrix_threema_bridge_hs_token: "<hs_token>"
@@ -211,20 +211,20 @@ does not expose the version.)
 ## Architecture Notes
 
 ```
-┌────────────────────────────────────────────────────────────┐
+┌─────────────────────────────────────────────────────────────┐
 │  Docker networks: matrix-homeserver + matrix-postgres       │
 │                                                             │
-│  ┌──────────────┐     ┌─────────────────────────────────┐  │
+│  ┌───────────────┐     ┌─────────────────────────────────┐  │
 │  │ matrix-synapse│◄────│ matrix-threema-bridge (:9000)   │  │
-│  │    (:8008)    │────►│  ┌─────────────────────────┐    │  │
-│  └──────────────┘     │  │ Threema headless backend │    │  │
-│         │              │  └─────────────────────────┘    │  │
+│  │    (:8008)    │────►│  ┌──────────────────────────┐   │  │
+│  └───────────────┘     │  │ Threema headless backend │   │  │
+│         │              │  └──────────────────────────┘   │  │
 │         ▼              └─────────────────────────────────┘  │
 │  ┌──────────────┐                    │                      │
-│  │matrix-postgres│◄───────────────────┘                      │
+│  │matrix-postgres│◄──────────────────┘                      │
 │  │   (:5432)    │                                           │
 │  └──────────────┘                                           │
-└────────────────────────────────────────────────────────────┘
+└─────────────────────────────────────────────────────────────┘
                            │
                            ▼  (Threema CSP/D2M protocol)
                     ┌──────────────┐
