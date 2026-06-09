@@ -1,5 +1,7 @@
 # Matrix Threema Bridge
 
+[![Matrix](https://img.shields.io/matrix/matrix-threema-bridge%3Amatrix.org?label=Chat%20on%20Matrix&style=social)](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
+
 A headless, multi-user Matrix Application Service bridge for Threema, built on top of the official
 [`threema-desktop`](https://github.com/threema-ch/threema-desktop) codebase.
 
@@ -45,6 +47,17 @@ pnpm run install:threema-upstream-deps  # controlled install of upstream native/
 # Generate the AppService registration file and exit:
 pnpm run start:bridge -- --generate-registration
 ```
+
+## Community
+
+Questions, feedback, or just curious? Join the discussion room on Matrix:
+[#matrix-threema-bridge:matrix.org](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
+
+Issues and pull requests are very welcome!
+
+This project was inspired by [Threematrix](https://github.com/bitbetterde/Threematrix), an earlier
+Threema–Matrix bridge built on the Threema Gateway API, and by the
+[mautrix bridges](https://github.com/mautrix).
 
 ## Documentation
 
