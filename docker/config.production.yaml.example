@@ -1,18 +1,19 @@
 # Matrix-Threema Bridge — Production Configuration
 #
-# This file is designed for deployment with matrix-docker-ansible-deploy.
-# Adjust the values below to match your environment.
+# Works with any AppService-capable homeserver (Synapse, Conduit, Continuwuity,
+# Tuwunel, …). Adjust the values below to match your environment; see
+# docs/DEPLOYMENT.md (standalone) or docs/DEPLOYMENT-MDAD.md (Ansible).
 
 homeserver:
   # Your Matrix server_name (the part after : in @user:example.com)
   domain: example.com
-  # Internal URL where the bridge can reach Synapse.
-  # With matrix-docker-ansible-deploy, Synapse is on the same Docker network.
+  # URL where the bridge can reach your homeserver — adjust to your setup
+  # (on a shared Docker network, use the homeserver's container name).
   address: http://matrix-synapse:8008
 
 appservice:
-  # URL that Synapse will use to push events to the bridge.
-  # Must be reachable from the Synapse container.
+  # URL that the homeserver will use to push events to the bridge.
+  # Must be reachable from the homeserver.
   address: http://matrix-threema-bridge:9000
   hostname: 0.0.0.0
   port: 9000
@@ -27,10 +28,11 @@ appservice:
   id: matrix-threema-bridge
 
 database:
-  # PostgreSQL connection string.
-  # With matrix-docker-ansible-deploy's integrated Postgres:
+  # PostgreSQL connection string. Host "postgres" is the bundled Postgres in
+  # docker-compose.production.yml; point it at your own Postgres if you prefer.
+  # Replace CHANGE_ME with the same value as POSTGRES_PASSWORD in .env.
   type: postgres
-  uri: postgresql://matrix_threema_bridge:CHANGE_ME@matrix-postgres:5432/matrix_threema_bridge
+  uri: postgresql://matrix_threema_bridge:CHANGE_ME@postgres:5432/matrix_threema_bridge
 
 bridge:
   # Template for ghost user Matrix IDs (Threema contacts).
