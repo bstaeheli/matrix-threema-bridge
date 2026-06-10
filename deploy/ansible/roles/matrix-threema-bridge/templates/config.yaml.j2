@@ -32,6 +32,9 @@ bridge:
 {% endif %}
   management_room_text:
     welcome: "{{ matrix_threema_bridge_welcome_text }}"
+  features:
+    reactions: {{ matrix_threema_bridge_features_reactions | to_json }}
+    read_receipts: {{ matrix_threema_bridge_features_read_receipts | to_json }}
 
 threema:
   environment: {{ matrix_threema_bridge_threema_environment }}

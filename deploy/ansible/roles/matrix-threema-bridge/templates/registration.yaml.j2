@@ -10,6 +10,10 @@ as_token: "{{ matrix_threema_bridge_as_token }}"
 hs_token: "{{ matrix_threema_bridge_hs_token }}"
 sender_localpart: "{{ matrix_threema_bridge_sender_localpart }}"
 rate_limited: false
+# MSC2409: have the homeserver deliver ephemeral events (m.receipt) to the
+# bridge — required for Matrix → Threema read receipts. Follows the
+# read-receipts feature toggle, exactly like --generate-registration does.
+de.sorunome.msc2409.push_ephemeral: {{ matrix_threema_bridge_features_read_receipts | to_json }}
 namespaces:
   users:
     - regex: "@{{ matrix_threema_bridge_username_prefix }}.*:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$"
