@@ -2,61 +2,43 @@
 
 [![Matrix](https://img.shields.io/matrix/matrix-threema-bridge%3Amatrix.org?label=Chat%20on%20Matrix&style=social)](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
 
-A headless, multi-user Matrix Application Service bridge for Threema, built on top of the official
-[`threema-desktop`](https://github.com/threema-ch/threema-desktop) codebase.
+A headless, multi-user Matrix Application Service bridge for Threema, built on top of the
+official [`threema-desktop`](https://github.com/threema-ch/threema-desktop) codebase. It
+reuses Threema Desktop's pairing, protocol, cryptography, and storage, and layers a Matrix
+AppService on top — no reverse-engineering, no custom Threema protocol implementation.
 
-The bridge reuses the existing Threema Desktop backend — pairing, protocol, cryptography, local
-storage, and synchronization logic — and layers a Matrix Application Service on top. No
-reverse-engineering, no custom Threema protocol implementation.
+Each Matrix user links their own Threema identity as a secondary device, and chats bridge
+both directions: text, media, reactions, and read receipts, for 1:1s and groups.
 
-Built with Node.js 22 + TypeScript,
-[`matrix-appservice-bridge`](https://github.com/matrix-org/matrix-appservice-bridge), and the
-official Threema Desktop backend (git submodule under `vendor/threema-desktop`).
+## Documentation
 
-## Features
+- **[Features](./docs/FEATURES.md)** — what's bridged today + the roadmap.
+- **[User Guide](./docs/USER_GUIDE.md)** — for users: pair your Threema account, commands.
+- **[Deployment](./docs/DEPLOYMENT.md)** — for operators: standalone Docker Compose (any
+  homeserver), or [MDAD/Ansible](./docs/DEPLOYMENT-MDAD.md).
+- **[Architecture](./docs/ARCHITECTURE.md)** · **[Development](./docs/DEVELOPMENT.md)** ·
+  **[Releasing](./docs/RELEASING.md)** · **[Project guidelines](./AGENTS.md)** — for
+  developers.
+- **[License](./LICENSE.md)** (AGPL-3.0).
 
-Implemented and verified end-to-end:
-
-- **Multi-user** — each Matrix user links their own Threema identity as a secondary device;
-  sessions are isolated per user (process-per-login model).
-- **Management commands** — `pair`, `status`, `stop-pairing`, `unpair`, `repair-rooms`, `help`.
-- **1:1 and group chats**, both directions — text and media (image, video, audio, file) with captions.
-- **Reactions and read receipts**, both directions.
-- **Backfill** of messages missed while the bridge was offline.
-- **Persistent storage** — PostgreSQL (production) or SQLite (development).
-- **Resilient sessions** — auto-restart on connection errors; clean shutdown.
-- Production Docker image and CI pipeline.
-
-Not yet implemented: avatar sync, full group membership sync, quoted replies, message edits/deletes,
-typing notifications, Matrix end-to-bridge encryption, Matrix-side double puppeting.
 The roadmap lives in the
 [milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) and
 [issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues) on Codeberg.
 
-## Development
-
-Development happens in a VS Code devcontainer that bundles Synapse and PostgreSQL. Setup,
-dev services, and the day-to-day commands are described in
-[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md); the standing project rules (architecture,
-storage, migrations, security) live in [AGENTS.md](./AGENTS.md).
-
 ## Community
 
 Questions, feedback, or just curious? Join the discussion room on Matrix:
-[#matrix-threema-bridge:matrix.org](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
-
+[#matrix-threema-bridge:matrix.org](https://matrix.to/#/#matrix-threema-bridge:matrix.org).
 Issues and pull requests are very welcome!
 
-This project was inspired by [Threematrix](https://github.com/bitbetterde/Threematrix), an earlier
-Threema–Matrix bridge built on the Threema Gateway API, and by the
+This project was inspired by [Threematrix](https://github.com/bitbetterde/Threematrix), an
+earlier Threema–Matrix bridge built on the Threema Gateway API, and by the
 [mautrix bridges](https://github.com/mautrix).
 
-## Documentation
+## Disclaimer
 
-- [Architecture](./docs/ARCHITECTURE.md)
-- [Roadmap (milestones & issues)](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones)
-- [Development](./docs/DEVELOPMENT.md)
-- [Project guidelines](./AGENTS.md)
-- [Deployment](./docs/DEPLOYMENT.md)
-- [Releasing](./docs/RELEASING.md)
-- [License](./LICENSE.md)
+This is an independent **hobby project** provided **without warranty of any kind**; use it
+at your own risk. It is **not affiliated with, supported, or endorsed by Threema GmbH**.
+
+Bridged chats have **no Perfect Forward Secrecy** (inherent to the linked-device model, as
+with Threema Desktop) — see [Known limitations](./docs/FEATURES.md#known-limitations).

@@ -1,0 +1,49 @@
+# User Guide
+
+For people whose Matrix homeserver already runs the Threema bridge and who want to link
+their Threema account. If you operate the server yourself, set it up first with the
+[Deployment guide](DEPLOYMENT.md).
+
+## Pair your Threema account
+
+1. Start a direct chat with the bridge bot, `@threemabot:<your-domain>`, in your Matrix
+   client. (The localpart is `threemabot` by default; your admin may have changed it.)
+2. Send `!threema pair`. The bot replies with a QR code.
+3. In the Threema app on your phone, go to **Settings → Linked Devices → Link new device**
+   and scan the QR code.
+4. Wait for confirmation. The bridge then creates a portal room for each of your Threema
+   1:1 and group conversations.
+
+Pairing links the bridge as a **secondary device** on your Threema account, exactly like
+Threema Desktop. Your phone remains the primary device.
+
+## What to expect after pairing
+
+- A portal room appears for each Threema 1:1 and group conversation.
+- Messages bridge **both directions**: text and media (images, video, audio, files) with
+  captions, plus reactions and read receipts.
+- Messages your contacts sent while the bridge was offline are backfilled on restart.
+
+See [FEATURES.md](FEATURES.md) for the full capability matrix and current limitations.
+
+## Commands
+
+Send these in the management room (your DM with `@threemabot`). The default prefix is
+`!threema`.
+
+| Command                | What it does                                                    |
+| ---------------------- | --------------------------------------------------------------- |
+| `!threema help`        | Show available commands.                                        |
+| `!threema pair`        | Start linking your Threema account (shows the QR code).         |
+| `!threema status`      | Show connection state and the running bridge version.           |
+| `!threema stop-pairing`| Cancel an in-progress pairing.                                  |
+| `!threema unpair`      | Unlink your Threema account and stop bridging.                  |
+| `!threema repair-rooms`| Recreate/repair your portal rooms.                              |
+
+## Important to know
+
+- **No Perfect Forward Secrecy.** Your contacts will see _"Perfect Forward Secrecy is
+  disabled for this chat"_ — inherent to the linked-device model, not a bug. Details and
+  advice in [Known limitations](FEATURES.md#known-limitations).
+- This is an independent hobby project, without warranty and not affiliated with Threema
+  GmbH — see the [disclaimer in the README](../README.md#disclaimer).

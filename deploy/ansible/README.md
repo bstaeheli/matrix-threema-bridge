@@ -18,8 +18,8 @@ deploy/ansible/
 
 **The full step-by-step deployment guide — obtaining the image, secrets,
 `vars.yml`, deploying, verifying, pairing, and troubleshooting — is
-[`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md).** This README only documents
-the role itself.
+[`docs/DEPLOYMENT-MDAD.md`](../../docs/DEPLOYMENT-MDAD.md).** This README only
+documents the role itself.
 
 ## Variables
 
@@ -34,4 +34,4 @@ defaults. The most relevant overrides:
 | `matrix_threema_bridge_container_additional_networks` | Postgres network (auto) | Extra networks attached after create |
 | `matrix_threema_bridge_threema_environment` | `live` | `live` or `sandbox` |
 | `matrix_threema_bridge_allowed_users` | `["@*:{{ matrix_domain }}"]` | Who may use the bridge (empty/unset = **deny all**, fail-closed) |
-| `matrix_threema_bridge_registration_group` | `matrix_user_groupname` (matrix group) | Group that owns `registration.yaml` (`0640`); must be a group Synapse can read as — see [DEPLOYMENT.md → registration.yaml permissions](../../docs/DEPLOYMENT.md#registrationyaml-permissions-synapse-read-access) |
+| `matrix_threema_bridge_registration_group` | `matrix_user_groupname` (matrix group) | Group that owns `registration.yaml` (`0640`); must be a group Synapse can read as — see [DEPLOYMENT-MDAD.md → registration.yaml permissions](../../docs/DEPLOYMENT-MDAD.md#registrationyaml-permissions-synapse-read-access) |

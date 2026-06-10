@@ -1,280 +1,200 @@
-# Deploying Matrix-Threema Bridge
+# Deploying the Matrix-Threema Bridge
 
-This guide covers deploying the bridge with [matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy)
-(MDAD) using the bundled Ansible role under [`deploy/ansible/`](../deploy/ansible/).
+## Choose your deployment path
 
-The role follows MDAD's own bridge conventions (like `mautrix-signal`) and keeps
-upstream MDAD untouched. It handles everything container-side — config,
-registration, the systemd unit, Docker networking (Synapse + Postgres networks),
-and file ownership — so you only set a few deployment-specific values in your
-`vars.yml`.
+- **Standalone Docker Compose** (this guide) — you already run your own Matrix homeserver
+  (any AppService-capable implementation: Synapse, Conduit, Continuwuity, Tuwunel, …) and
+  want to add the bridge as a couple of containers. No Ansible required.
+- **[matrix-docker-ansible-deploy (MDAD)](DEPLOYMENT-MDAD.md)** — you run your server with
+  MDAD and want the bundled Ansible role to wire everything up for you.
+
+Pairing and day-to-day usage are the same either way — see the [User Guide](USER_GUIDE.md).
+
+---
+
+This guide covers the **standalone** path using the bundled
+[`docker-compose.production.yml`](../docker-compose.production.yml), which runs the bridge
+plus its own PostgreSQL.
 
 ## Prerequisites
 
-- A working matrix-docker-ansible-deploy setup (Synapse + integrated Postgres)
-- The bridge's Docker image available to the server
+- An existing Matrix homeserver that you can:
+  - register an **AppService** with (drop in a registration file and reload), and
+  - reach over HTTP from the bridge, and which can reach the bridge back.
+- Docker and Docker Compose on the host.
+- Outbound HTTPS from the host to the Threema servers (CSP + blob mirror). No inbound
+  internet ports need to be exposed.
 
-## Step 1: Obtain the Docker Image
+> The bridge speaks the standard Matrix Application Service API, so it works with any
+> homeserver that supports AppServices. The registration *mechanism* differs per homeserver
+> (Synapse uses `app_service_config_files` in `homeserver.yaml`; Conduit/Continuwuity/Tuwunel
+> have their own appservice registration step) — consult your homeserver's docs for that one
+> step; everything else below is the same.
 
-### Option A — Pull a pre-built image from the Forgejo registry (recommended)
+## Step 1: Obtain the Docker image
 
-The CI pipeline (`.forgejo/workflows/docker.yml`) builds and pushes images on
-every release tag. See [RELEASING.md](RELEASING.md) for the tag scheme. On the
-target server (the systemd unit runs as root, so log in as root so future pulls
-work):
+### Option A — Pull a pre-built image (recommended)
+
+The CI pipeline builds and pushes images on every release tag (see
+[RELEASING.md](RELEASING.md) for the tag scheme):
 
 ```bash
 docker login codeberg.org            # username: bstaeheli, password: access token
-docker pull codeberg.org/bstaeheli/matrix-threema-bridge:0.1.0   # or :latest
+docker pull codeberg.org/bstaeheli/matrix-threema-bridge:latest   # or a pinned :X.Y.Z
 ```
 
 ### Option B — Build locally
 
+Uncomment the `build:` block of the `bridge` service in
+[`docker-compose.production.yml`](../docker-compose.production.yml), then:
+
 ```bash
 git clone --recursive https://codeberg.org/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
-docker build --build-arg BRIDGE_VERSION="$(git describe --tags --always)" \
-  -t localhost/matrix-threema-bridge:latest .
+docker compose -f docker-compose.production.yml build \
+  --build-arg BRIDGE_VERSION="$(git describe --tags --always)"
 ```
 
-## Step 2: Make the role available to your MDAD checkout
+This tags the locally built image with the same name the compose file runs, so
+`docker compose up` uses your build instead of pulling.
 
-In your MDAD checkout, add this repo's role directory to `roles_path` in
-`ansible.cfg` (adjust the path to where you cloned this repo):
+## Step 2: Configure
 
-```ini
-[defaults]
-roles_path = roles/galaxy:roles/custom:/path/to/matrix-threema-bridge/deploy/ansible/roles
-```
-
-Or symlink it into `roles/custom/`:
+Copy the example config and the env file, then edit both:
 
 ```bash
-ln -s /path/to/matrix-threema-bridge/deploy/ansible/roles/matrix-threema-bridge \
-      roles/custom/matrix-threema-bridge
+mkdir -p config
+cp docker/config.production.yaml.example config/config.yaml
+cp .env.example .env
 ```
 
-## Step 3: Configure `vars.yml`
+Generate the secrets (`openssl rand -hex 32` each) and set them:
 
-Generate four secrets (`openssl rand -hex 32` each) and add the following to
-`inventory/host_vars/matrix.<your-domain>/vars.yml`. Encrypt the secrets with
-`ansible-vault`.
+- `appservice.as_token` and `appservice.hs_token` in `config/config.yaml`.
+- `THREEMA_KEY_STORAGE_PASSWORD` in `.env` — encrypts the Threema key storage; never
+  change it after users have paired.
+- `POSTGRES_PASSWORD` in `.env` — **must be identical** to the password inside
+  `database.uri` in `config/config.yaml` (replace its `CHANGE_ME`).
 
-```yaml
-# ── Matrix-Threema Bridge ───────────────────────────────────────────────────
-matrix_threema_bridge_enabled: true
-matrix_threema_bridge_container_image: "codeberg.org/bstaeheli/matrix-threema-bridge:latest"
+Then adjust in `config/config.yaml`, at minimum:
 
-matrix_threema_bridge_as_token: "<as_token>"
-matrix_threema_bridge_hs_token: "<hs_token>"
-matrix_threema_bridge_key_storage_password: "<key storage password>"
-matrix_threema_bridge_database_password: "<database password>"
+| Field                  | Set to                                                                   |
+| ---------------------- | ------------------------------------------------------------------------ |
+| `homeserver.domain`    | Your `server_name` (the part after `:` in `@user:example.com`).          |
+| `homeserver.address`   | URL where the **bridge reaches your homeserver** (see networking below). |
+| `appservice.address`   | URL where **your homeserver reaches the bridge**, e.g. `http://matrix-threema-bridge:9000`. |
+| `database.uri`         | Postgres connection string. Host `postgres` is the bundled Postgres — only swap in your `POSTGRES_PASSWORD`. |
+| `threema.environment`  | `live` for real Threema (`sandbox` only for testing).                    |
+| `bridge.allowed_users` | Glob(s) for who may use the bridge, e.g. `@*:example.com`.               |
 
-# Let the playbook-managed Postgres create the database.
-# NOTE: this is evaluated by MDAD's Postgres role during `just install-all`,
-# when this bridge role (and its defaults) is not loaded — so use literal
-# name/username strings here rather than matrix_threema_bridge_database_* vars.
-# They must match the role defaults (both default to "matrix_threema_bridge").
-postgres_managed_databases: |
-  {{
-    ([{
-      'name': 'matrix_threema_bridge',
-      'username': 'matrix_threema_bridge',
-      'password': matrix_threema_bridge_database_password,
-    }])
-    +
-    (postgres_managed_databases_auto | default([]))
-  }}
+## Step 3: Networking — connect the bridge and your homeserver
 
-# Tell Synapse about the registration and mount it into its container
-matrix_synapse_app_service_config_files:
-  - "/matrix-appservices/matrix-threema-bridge.yaml"
-matrix_synapse_container_additional_volumes:
-  - type: bind
-    src: "{{ matrix_base_data_path }}/threema-bridge/config/registration.yaml"
-    dst: "/matrix-appservices/matrix-threema-bridge.yaml"
-    options: ro
-```
+The bridge and your homeserver must reach each other. Pick whichever matches your setup:
 
-Notes:
+- **Homeserver runs in Docker (most common).** Attach the bridge to your homeserver's
+  Docker network so they can talk by container name. The compose file already contains a
+  commented-out `homeserver` network for this — uncomment both occurrences and set the
+  `name:` to your homeserver's network (find it with `docker network ls`):
 
-- If you already define `postgres_managed_databases`,
-  `matrix_synapse_app_service_config_files`, or
-  `matrix_synapse_container_additional_volumes` for another service, **extend**
-  the existing lists instead of redefining them.
-- `matrix_domain`, `matrix_base_data_path`, `matrix_user_uid`,
-  `matrix_addons_homeserver_container_network`, and the `postgres_*` variables
-  come from your existing MDAD config — the role reads them automatically.
-- All other settings have sensible defaults; see
-  [`deploy/ansible/roles/matrix-threema-bridge/defaults/main.yml`](../deploy/ansible/roles/matrix-threema-bridge/defaults/main.yml).
-  Common overrides: `matrix_threema_bridge_threema_environment` (`live`/`sandbox`),
-  `matrix_threema_bridge_allowed_users`,
-  `matrix_threema_bridge_registration_group` (see below).
+  ```yaml
+  services:
+    bridge:
+      networks:
+        - default
+        - homeserver
+  # …
+  networks:
+    homeserver:
+      external: true
+      name: matrix-homeserver # ← your homeserver's network
+  ```
 
-### `registration.yaml` permissions (Synapse read access)
+  Then use container names in the config — e.g. `homeserver.address: http://synapse:8008`
+  and `appservice.address: http://matrix-threema-bridge:9000`.
+- **Homeserver runs on the host (not in Docker).** Use host-reachable URLs — e.g.
+  `homeserver.address: http://<host-ip>:8008`, and expose the bridge's port `9000` (the
+  compose file already publishes it) so the homeserver can reach
+  `appservice.address: http://<host-ip>:9000`.
 
-`registration.yaml` contains the AppService **`as_token` and `hs_token`** — full
-impersonation credentials for the bridge. The role therefore writes it **not
-world-readable**: mode `0640`, owned by the bridge user (uid `1000`) and
-**group-owned by the matrix group** so Synapse can still read it through the
-read-only bind mount you configured in Step 3.
-
-Which group owns the file is controlled by
-`matrix_threema_bridge_registration_group`. It defaults to MDAD's
-`matrix_user_groupname` (the `matrix` group). On a standard MDAD host this works
-out of the box: Synapse runs as `matrix:matrix`, so it reads the file via the
-group bit, and no other host user can read the tokens.
-
-**When to override it:** only if your Synapse container runs under a *different*
-group than the bridge's default. A wrong group means Synapse cannot read the
-registration and will fail to load the AppService (see the "Registration not
-found / unreadable" row under [Troubleshooting](#troubleshooting)). Find the
-group Synapse runs as, then set the variable to that group's name or numeric gid:
+## Step 4: Start the bridge (registration is auto-generated)
 
 ```bash
-# uid:gid the running Synapse container uses (e.g. "991:991"):
-ssh matrix.<your-domain> "docker inspect matrix-synapse --format '{{.Config.User}}'"
+docker compose -f docker-compose.production.yml up -d
 ```
 
-```yaml
-# vars.yml — only needed if the above is NOT the default matrix group:
-matrix_threema_bridge_registration_group: "matrix"   # group name or numeric gid
-```
+On first start the container's [`entrypoint.sh`](../docker/entrypoint.sh) runs the bridge's
+own `--generate-registration` and writes **`config/registration.yaml`** — the AppService
+registration file. You don't generate it by hand.
 
-> **Standalone (non-MDAD) note:** when `matrix_user_groupname` is undefined the
-> default falls back to the bridge's own gid (`1000`). If a separate Synapse then
-> runs under another group, you **must** set
-> `matrix_threema_bridge_registration_group` to that group — otherwise Synapse
-> loses read access to the registration.
+## Step 5: Register the AppService with your homeserver
 
-## Step 4: Deploy
+Make the generated `config/registration.yaml` known to your homeserver and reload it. For
+**Synapse**:
 
-The Synapse side (registration mount + DB creation) is applied by MDAD; the
-bridge container itself by the bundled playbook. Run both from your MDAD
-checkout, against the same inventory:
+1. Copy `config/registration.yaml` to the Synapse host (somewhere Synapse can read it).
+2. Add it to `homeserver.yaml`:
+
+   ```yaml
+   app_service_config_files:
+     - /path/to/registration.yaml
+   ```
+
+3. Restart Synapse.
+
+For **Conduit / Continuwuity / Tuwunel** and other homeservers, follow their own appservice
+registration procedure with the same `registration.yaml`. The `as_token`/`hs_token` inside
+it must match the ones in your `config.yaml` (they will, since the bridge generated both).
+
+> `registration.yaml` contains full impersonation credentials for the bridge — keep it
+> readable only by the bridge and your homeserver, never world-readable.
+
+## Step 6: Verify
 
 ```bash
-just install-all      # MDAD: Synapse picks up the registration, Postgres creates the DB
-ansible-playbook -i inventory/hosts \
-  /path/to/matrix-threema-bridge/deploy/ansible/threema-bridge.yml \
-  --tags=setup-all,start
+# Bridge is up (unauthenticated liveness probe; intentionally no version):
+curl -s http://localhost:9000/health      # → {"ok":true}
+
+# Follow logs:
+docker compose -f docker-compose.production.yml logs -f bridge
 ```
 
-## Step 5: Verify
+To confirm the running version once paired, send `!threema status` in the management room.
+
+## Step 7: Pair your Threema account
+
+Pairing and usage are covered in the **[User Guide](USER_GUIDE.md)**: DM `@threemabot`,
+send `!threema pair`, and scan the QR code from Threema → Settings → Linked Devices.
+
+## Updating the bridge
 
 ```bash
-# Service is running and there are no permission errors
-ssh matrix.<your-domain> "systemctl status matrix-threema-bridge --no-pager"
-ssh matrix.<your-domain> "journalctl -u matrix-threema-bridge -n 50 --no-pager"
-
-# The container is attached to BOTH the homeserver and Postgres networks
-ssh matrix.<your-domain> "docker inspect matrix-threema-bridge \
-  --format '{{json .NetworkSettings.Networks}}'"
-
-# Health check (from the homeserver network)
-ssh matrix.<your-domain> "docker run --rm --network=matrix-homeserver curlimages/curl \
-  -s http://matrix-threema-bridge:9000/health"
-# → {"ok":true}   (unauthenticated liveness probe; intentionally no version)
+docker compose -f docker-compose.production.yml pull bridge   # or rebuild (Step 1, Option B)
+docker compose -f docker-compose.production.yml up -d bridge
 ```
 
-## Step 6: Pair Your Threema Account
+Pin a specific `:X.Y.Z` tag in production rather than `:latest` so updates are deliberate.
 
-1. Start a DM with `@threemabot:<your-domain>` in your Matrix client
-2. Send `!threema pair` to initiate Threema pairing
-3. Open your Threema app → Settings → Linked Devices → scan QR code
-4. Wait for confirmation; the bridge then creates portal rooms for your chats
+## Persistence
 
-## Usage
-
-After pairing, the bridge will:
-- Create portal rooms for each Threema 1:1 and group conversation
-- Bridge incoming text and media messages (images, files, video, audio) to Matrix
-- Bridge your Matrix replies back to Threema
-- Backfill missed messages on bridge restart
-
-## Updating the Bridge
-
-Pull the new image tag, point `matrix_threema_bridge_container_image` at it, and
-re-run the bridge playbook:
-
-```bash
-ssh matrix.<your-domain> "docker pull codeberg.org/bstaeheli/matrix-threema-bridge:X.Y.Z"
-# update matrix_threema_bridge_container_image in vars.yml, then:
-ansible-playbook -i inventory/hosts \
-  /path/to/matrix-threema-bridge/deploy/ansible/threema-bridge.yml --tags=setup-all,start
-```
-
-To confirm the running version: send `!threema status` in the management room.
-(The `/health` endpoint is an unauthenticated liveness probe and intentionally
-does not expose the version.)
-
-## Architecture Notes
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Docker networks: matrix-homeserver + matrix-postgres       │
-│                                                             │
-│  ┌───────────────┐     ┌─────────────────────────────────┐  │
-│  │ matrix-synapse│◄────│ matrix-threema-bridge (:9000)   │  │
-│  │    (:8008)    │────►│  ┌──────────────────────────┐   │  │
-│  └───────────────┘     │  │ Threema headless backend │   │  │
-│         │              │  └──────────────────────────┘   │  │
-│         ▼              └─────────────────────────────────┘  │
-│  ┌──────────────┐                    │                      │
-│  │matrix-postgres│◄──────────────────┘                      │
-│  │   (:5432)    │                                           │
-│  └──────────────┘                                           │
-└─────────────────────────────────────────────────────────────┘
-                           │
-                           ▼  (Threema CSP/D2M protocol)
-                    ┌──────────────┐
-                    │ Threema.ch   │
-                    │  servers     │
-                    └──────────────┘
-```
-
-Key points:
-- The bridge is created on Synapse's network and additionally attached to the
-  Postgres network (the role resolves both names from MDAD variables, so it
-  works whether your MDAD uses a single `matrix` network or segmented per-service
-  networks).
-- Synapse reaches the bridge at `http://matrix-threema-bridge:9000`; the bridge
-  reaches Synapse at `http://matrix-synapse:8008` and Postgres at
-  `matrix-postgres:5432`.
-- The bridge connects outbound to Threema servers (CSP + blob mirror).
-- Profile data (Threema keys) is stored under
-  `/matrix/threema-bridge/profiles/`, owned by uid 1000 (the container's `node`
-  user).
-- No inbound internet ports need to be exposed.
+- Threema profiles (key storage, per-user SQLite, blobs) live in the `bridge-profiles`
+  Docker volume. **Back this up** — losing it means re-pairing every user.
+- PostgreSQL data lives in the `bridge-postgres` volume.
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| `network matrix not found` | Older docs / hardcoded network name | The role attaches by variable; verify `matrix_addons_homeserver_container_network` / `postgres_container_network` resolve (`docker network ls`) |
-| `EACCES: permission denied … config.yaml` | Config not readable by the container user | The role owns config as uid 1000; ensure `matrix_threema_bridge_uid` matches the image user (1000) |
-| "Cannot connect to homeserver" | Wrong/missing homeserver network | Confirm the container is on Synapse's network (`docker inspect … NetworkSettings.Networks`) |
-| "Registration not found" | Synapse doesn't see the registration | Check the `matrix_synapse_*` vars from Step 3 and restart Synapse (`just install-all`) |
-| Registration not found / unreadable, despite the mount | Synapse runs under a group that can't read the `0640` `registration.yaml` | Set `matrix_threema_bridge_registration_group` to Synapse's group (see [registration.yaml permissions](#registrationyaml-permissions-synapse-read-access)) and re-run the bridge playbook |
-| "Key storage password wrong" | Wrong `matrix_threema_bridge_key_storage_password` | Fix the value and re-run the bridge playbook |
-| Threema session lost after restart | Profile dir not persisted | Ensure `/matrix/threema-bridge/profiles/` exists and is owned by uid 1000 |
-| Ghost users can't join rooms | Token mismatch | `as_token`/`hs_token` must match in config and registration (both come from the same vars) |
-| Images not delivered | Blob mirror unreachable | Check outbound HTTPS connectivity from the bridge container |
+| Symptom                                | Cause                                  | Fix                                                                                          |
+| -------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| "Cannot connect to homeserver"         | `homeserver.address` unreachable       | Check Step 3 networking; from the bridge container, the URL must resolve and respond.        |
+| Homeserver can't reach the bridge      | `appservice.address` wrong/unreachable | It must be reachable **from the homeserver**; on shared Docker networks use the container name. |
+| "Registration not found" / not loaded  | Homeserver doesn't see the file        | Re-check Step 5 and reload/restart your homeserver.                                           |
+| Ghost users can't join rooms           | Token mismatch                         | `as_token`/`hs_token` must match in `config.yaml` and `registration.yaml`.                   |
+| Threema session lost after restart     | Profiles not persisted                 | Ensure the `bridge-profiles` volume is intact (see Persistence).                             |
+| "Key storage password wrong"           | `THREEMA_KEY_STORAGE_PASSWORD` changed | Restore the value the profiles were created with in `.env` and restart.                      |
+| Images not delivered                   | Blob mirror unreachable                | Check outbound HTTPS from the bridge container.                                              |
 
-### Useful Commands
+## Disclaimer
 
-```bash
-journalctl -fu matrix-threema-bridge                  # follow logs
-ansible-playbook -i inventory/hosts \
-  .../deploy/ansible/threema-bridge.yml --tags=start  # restart via the role
-docker exec matrix-postgres psql -U matrix_threema_bridge \
-  -d matrix_threema_bridge -c "SELECT * FROM user_logins;"
-journalctl -u matrix-threema-bridge | grep "auth state"   # Threema CSP auth state
-```
-
-## Standalone Docker Compose (testing only)
-
-For local testing without Ansible, [`docker-compose.production.yml`](../docker-compose.production.yml)
-runs the bridge plus a dedicated Postgres. It is meant for development/testing,
-not for integration with an MDAD host — use the role above for that. See the
-comments in that file for usage.
+This is an independent hobby project, without warranty and not affiliated with Threema
+GmbH — see the [disclaimer in the README](../README.md#disclaimer) and the
+[known limitations](FEATURES.md#known-limitations) (no Perfect Forward Secrecy in bridged
+chats).
