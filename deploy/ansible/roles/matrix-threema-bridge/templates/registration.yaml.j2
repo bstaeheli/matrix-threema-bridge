@@ -16,9 +16,11 @@ rate_limited: false
 de.sorunome.msc2409.push_ephemeral: {{ matrix_threema_bridge_features_read_receipts | to_json }}
 namespaces:
   users:
-    - regex: "@{{ matrix_threema_bridge_username_prefix }}.*:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$"
+    # Single-quoted on purpose: regex_escape emits backslashes (e.g. example\.org),
+    # and YAML double-quoted strings reject \. as an unknown escape sequence.
+    - regex: '@{{ matrix_threema_bridge_username_prefix }}.*:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$'
       exclusive: true
-    - regex: "@{{ matrix_threema_bridge_sender_localpart }}:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$"
+    - regex: '@{{ matrix_threema_bridge_sender_localpart }}:{{ matrix_threema_bridge_homeserver_domain | regex_escape }}$'
       exclusive: false
   aliases: []
   rooms: []
