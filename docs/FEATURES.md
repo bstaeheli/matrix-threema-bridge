@@ -14,7 +14,11 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 | Read receipts                               |        ✅        |        ✅        |
 | 1:1 chats                                   |        ✅        |        ✅        |
 | Group chats                                 |        ✅        |        ✅        |
-| Backfill of messages missed while offline   |        —         |        ✅        |
+| Backfill of messages missed while offline¹  |        —         |        ✅        |
+
+¹ Matrix → Threema needs no bridge-side backfill: the homeserver queues AppService
+transactions while the bridge is offline and redelivers them once it is back, so Matrix
+messages sent during downtime reach Threema through the normal send path.
 
 ## Platform
 
