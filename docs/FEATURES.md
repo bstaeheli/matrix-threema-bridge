@@ -10,8 +10,8 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 | ------------------------------------------- | :--------------: | :--------------: |
 | Text messages                               |        ✅        |        ✅        |
 | Images, video, audio, files (with captions) |        ✅        |        ✅        |
-| Reactions                                   |        ✅        |        ✅        |
-| Read receipts                               |        ✅        |        ✅        |
+| Reactions                                   |        ✅        |       ✅²        |
+| Read receipts                               |        ✅        |       ✅²        |
 | 1:1 chats                                   |        ✅        |        ✅        |
 | Group chats                                 |        ✅        |        ✅        |
 | Backfill of messages missed while offline¹  |        —         |        ✅        |
@@ -19,6 +19,11 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 ¹ Matrix → Threema needs no bridge-side backfill: the homeserver queues AppService
 transactions while the bridge is offline and redelivers them once it is back, so Matrix
 messages sent during downtime reach Threema through the normal send path.
+
+² Sent by your contacts. Your **own** reactions and reads done in the Threema app are not
+yet mirrored into Matrix: representing them would require acting as your Matrix user, i.e.
+[Matrix-side double puppeting](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/7),
+which is not implemented yet.
 
 ## Platform
 
