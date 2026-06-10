@@ -85,6 +85,15 @@ matrix_threema_bridge_database_uri: "postgresql://{{ matrix_threema_bridge_datab
 # Bridge behaviour
 matrix_threema_bridge_command_prefix: "!threema"
 matrix_threema_bridge_threema_environment: live
+
+# Feature toggles — mirror the bridge's own config defaults (both on).
+# Read receipts also control the registration's MSC2409 flag
+# (de.sorunome.msc2409.push_ephemeral): when off, Synapse does not deliver
+# ephemeral m.receipt events to the bridge at all (data minimization).
+# Changing this requires re-running the role AND restarting Synapse, since
+# the flag lives in the AppService registration.
+matrix_threema_bridge_features_reactions: true
+matrix_threema_bridge_features_read_receipts: true
 # The bridge's username/displayname templates use Go-template syntax
 # ({{.Identity}} / {{.Name}}). We keep only the plain-text parts configurable
 # here; the Go-template tokens are emitted literally (wrapped in {% raw %}) in
