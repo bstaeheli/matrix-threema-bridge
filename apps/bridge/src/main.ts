@@ -421,6 +421,12 @@ async function main(): Promise<void> {
             });
             return { content_uri: uploaded };
           },
+          async register() {
+            // Force a real /register call. The bot's (sender_localpart) intent
+            // is otherwise assumed pre-registered and never actually creates the
+            // user/profile row, which makes later profile writes fail.
+            await intent.ensureRegistered(true);
+          },
           async setDisplayName(displayName: string) {
             await intent.ensureRegistered();
             await intent.setDisplayName(displayName);
@@ -626,7 +632,22 @@ async function main(): Promise<void> {
     try {
       const botIntent = deferredIntentProvider.getIntent(botUserId);
       const desiredDisplayName = config.appservice.bot_displayname ?? BOT_DISPLAY_NAME;
-      const currentProfile = await botIntent.getProfileInfo();
+
+      // Force-register the bot first. Unlike ghost users, the AS sender is
+      // assumed pre-registered, so its user/profile row is never created — and
+      // a profile write against a missing row fails (Synapse even 500s on it).
+      await botIntent.register();
+
+      // Read the current profile so we only write what's missing/changed. A
+      // homeserver returns 404 when the bot has no profile row yet (fresh
+      // install — the common case): treat that as an empty profile and fall
+      // through to set both fields, rather than aborting the whole step.
+      let currentProfile: { readonly displayname?: string; readonly avatar_url?: string } = {};
+      try {
+        currentProfile = await botIntent.getProfileInfo();
+      } catch (error) {
+        if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
+      }
 
       if (currentProfile.displayname !== desiredDisplayName) {
         await botIntent.setDisplayName(desiredDisplayName);
