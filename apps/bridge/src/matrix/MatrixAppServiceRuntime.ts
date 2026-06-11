@@ -441,10 +441,23 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     await intent.setDisplayName?.(displayName);
   }
 
+  public async ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void> {
+    const intent = this.#intents.getIntent(ghostUserId);
+    if (!intent.uploadContent || !intent.setAvatarUrl) return;
+    const mimeType = detectImageMimeType(avatarBytes);
+    const ext = mimeType === "image/png" ? "png" : "jpg";
+    const uploaded = await intent.uploadContent(Buffer.from(avatarBytes), { name: `avatar.${ext}`, type: mimeType });
+    await intent.setAvatarUrl(uploaded.content_uri);
+  }
+
   public async setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
     const intent = this.#intents.getIntent(ghostMatrixUserId);
     await intent.setRoomName?.(roomId, name);
   }
+}
+
+function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/png" {
+  return bytes[0] === 0x89 && bytes[1] === 0x50 ? "image/png" : "image/jpeg";
 }
 
 function mediaMsgtype(type: string, mimeType?: string): string {

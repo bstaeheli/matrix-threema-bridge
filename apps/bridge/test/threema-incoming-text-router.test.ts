@@ -48,9 +48,15 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public readonly sentReactions: SendReactionAsGhostOptions[] = [];
   public readonly redactedEvents: RedactEventAsGhostOptions[] = [];
   public readonly sentReadReceipts: SendReadReceiptAsGhostOptions[] = [];
+  public readonly ensuredAvatars: Array<{ ghostUserId: string }> = [];
 
   public ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
     this.ensuredProfiles.push({ ghostUserId, displayName });
+    return Promise.resolve();
+  }
+
+  public ensureGhostAvatar(ghostUserId: string, _avatarBytes: Uint8Array): Promise<void> {
+    this.ensuredAvatars.push({ ghostUserId });
     return Promise.resolve();
   }
 
@@ -799,4 +805,87 @@ void test("incoming read receipt on an unmapped message is dropped", async () =>
   });
 
   assert.equal(matrixRooms.sentReadReceipts.length, 0);
+});
+
+void test("sets ghost avatar when senderAvatarBytes is provided for the first time", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ portals, remoteUsers, matrixRooms, events });
+
+  const avatarBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]); // JPEG magic
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "tmid-1",
+    threemaConversationId: "contact-AVATARXX",
+    senderThreemaIdentity: "AVATARXX",
+    senderName: "Avatar User",
+    senderAvatarBytes: avatarBytes,
+    text: "hello"
+  });
+
+  assert.equal(matrixRooms.ensuredAvatars.length, 1);
+  assert.equal(matrixRooms.ensuredAvatars[0]?.ghostUserId, "@threema_avatarxx:localhost");
+});
+
+void test("does not re-upload ghost avatar when senderAvatarBytes is unchanged", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ portals, remoteUsers, matrixRooms, events });
+
+  const avatarBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]);
+
+  for (const id of ["tmid-1", "tmid-2", "tmid-3"]) {
+    await router.routeIncomingText({
+      ownerMatrixUserId: "@alice:localhost",
+      loginId: "alice-login",
+      threemaMessageId: id,
+      threemaConversationId: "contact-AVATARXX",
+      senderThreemaIdentity: "AVATARXX",
+      senderAvatarBytes: avatarBytes,
+      text: "hello"
+    });
+  }
+
+  // Only uploaded once despite three messages with the same avatar
+  assert.equal(matrixRooms.ensuredAvatars.length, 1);
+});
+
+void test("re-uploads ghost avatar when senderAvatarBytes changes", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ portals, remoteUsers, matrixRooms, events });
+
+  const avatarV1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]);
+  const avatarV2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x03, 0x04]);
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "tmid-1",
+    threemaConversationId: "contact-AVATARXX",
+    senderThreemaIdentity: "AVATARXX",
+    senderAvatarBytes: avatarV1,
+    text: "hello"
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "tmid-2",
+    threemaConversationId: "contact-AVATARXX",
+    senderThreemaIdentity: "AVATARXX",
+    senderAvatarBytes: avatarV2,
+    text: "updated pic"
+  });
+
+  // Uploaded twice: once for v1, once for v2
+  assert.equal(matrixRooms.ensuredAvatars.length, 2);
 });

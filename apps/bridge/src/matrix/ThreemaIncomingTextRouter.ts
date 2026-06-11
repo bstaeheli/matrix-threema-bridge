@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBackendHost.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
@@ -14,6 +15,7 @@ export interface ThreemaIncomingTextEvent {
   readonly senderThreemaIdentity: string;
   /** Human-readable display name for the sender, if available from Threema. */
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
   readonly text: string;
 }
 
@@ -24,6 +26,7 @@ export interface ThreemaIncomingMediaEvent {
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
   readonly media: IncomingThreemaMediaContent;
 }
 
@@ -34,6 +37,7 @@ export interface ThreemaIncomingGroupTextEvent {
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
   readonly text: string;
 }
@@ -45,6 +49,7 @@ export interface ThreemaIncomingGroupMediaEvent {
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
   readonly media: IncomingThreemaMediaContent;
 }
@@ -55,6 +60,8 @@ export interface MatrixRoomService {
   sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
+  /** Upload avatarBytes to the homeserver and set it as the ghost's Matrix avatar. */
+  ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void>;
   /** Update a room's name. Called by the ghost user (room creator/admin). Non-fatal if it fails. */
   setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void>;
   /** Send an `m.reaction` (annotation) from a ghost, relating to an existing event. */
@@ -164,6 +171,7 @@ interface ThreemaIncomingBaseEvent {
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
 }
 
 /** Shared base for group message events. */
@@ -173,6 +181,7 @@ interface ThreemaIncomingGroupBaseEvent {
   readonly threemaConversationId: string;
   readonly senderThreemaIdentity: string;
   readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
 }
 
@@ -185,6 +194,8 @@ export class ThreemaIncomingTextRouter {
   readonly #displaynameTemplate: string;
   /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
   readonly #knownDisplayNames = new Map<string, string>();
+  /** Cache of last-known avatar hash per ghost user, to avoid redundant uploads within a session. */
+  readonly #knownAvatarHashes = new Map<string, string>();
   /**
    * Per-conversation in-memory mutex (tail-promise chaining) serializing the ghost+portal
    * provisioning for a single conversation. Prevents a first-contact race where two concurrent
@@ -509,6 +520,9 @@ export class ThreemaIncomingTextRouter {
       event.senderThreemaIdentity
     );
     await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
+    if (event.senderAvatarBytes !== undefined) {
+      await this.#maybeUpdateGhostAvatar(remoteUser, event.senderAvatarBytes);
+    }
 
     const existingPortal = await this.#portals.getPortalByConversation(
       event.ownerMatrixUserId,
@@ -556,6 +570,9 @@ export class ThreemaIncomingTextRouter {
     );
     await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
     this.#knownDisplayNames.set(remoteUser.matrixUserId, formattedDisplayName);
+    if (event.senderAvatarBytes !== undefined) {
+      await this.#maybeUpdateGhostAvatar(remoteUser, event.senderAvatarBytes);
+    }
 
     const existingPortal = await this.#portals.getPortalByConversation(
       event.ownerMatrixUserId,
@@ -573,6 +590,27 @@ export class ThreemaIncomingTextRouter {
    * mirrors the recovery in {@link #sendWithPortalRecovery} and is belt-and-suspenders alongside
    * the per-conversation lock.
    */
+  async #maybeUpdateGhostAvatar(remoteUser: RemoteUser, avatarBytes: Uint8Array): Promise<void> {
+    const newHash = createHash("sha256").update(avatarBytes).digest("hex");
+    const cached = this.#knownAvatarHashes.get(remoteUser.matrixUserId);
+    // On cold cache, seed from DB so we don't re-upload on every restart when the avatar hasn't changed.
+    const prevHash = cached ?? remoteUser.avatarHash;
+    if (prevHash === newHash) {
+      if (cached === undefined) this.#knownAvatarHashes.set(remoteUser.matrixUserId, newHash);
+      return;
+    }
+    await this.#matrixRooms.ensureGhostAvatar(remoteUser.matrixUserId, avatarBytes).catch(() => {});
+    this.#knownAvatarHashes.set(remoteUser.matrixUserId, newHash);
+    await this.#remoteUsers
+      .upsertRemoteUser({
+        ownerMatrixUserId: remoteUser.ownerMatrixUserId,
+        loginId: remoteUser.loginId,
+        threemaIdentity: remoteUser.threemaIdentity,
+        avatarHash: newHash
+      })
+      .catch(() => {});
+  }
+
   async #createDirectPortalRecovering(event: ThreemaIncomingBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
     try {
       return await this.#createDirectPortal(event, remoteUser);

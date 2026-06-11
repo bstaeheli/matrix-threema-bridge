@@ -219,6 +219,7 @@ async function main(): Promise<void> {
                   threemaConversationId: message.conversationTag,
                   senderThreemaIdentity: message.senderIdentity,
                   senderName: message.senderName,
+                  senderAvatarBytes: message.senderAvatarBytes,
                   groupName: message.groupName,
                   media: message.media
                 })
@@ -246,6 +247,7 @@ async function main(): Promise<void> {
                   threemaConversationId: message.conversationTag,
                   senderThreemaIdentity: message.senderIdentity,
                   senderName: message.senderName,
+                  senderAvatarBytes: message.senderAvatarBytes,
                   media: message.media
                 })
                 .catch((error) => {
@@ -269,6 +271,7 @@ async function main(): Promise<void> {
                   threemaConversationId: message.conversationTag,
                   senderThreemaIdentity: message.senderIdentity,
                   senderName: message.senderName,
+                  senderAvatarBytes: message.senderAvatarBytes,
                   groupName: message.groupName,
                   text: message.body
                 })
@@ -291,6 +294,7 @@ async function main(): Promise<void> {
                   threemaConversationId: message.conversationTag,
                   senderThreemaIdentity: message.senderIdentity,
                   senderName: message.senderName,
+                  senderAvatarBytes: message.senderAvatarBytes,
                   text: message.body
                 })
                 .catch((error) => {
@@ -728,6 +732,7 @@ async function main(): Promise<void> {
                     threemaConversationId: msg.conversationTag,
                     senderThreemaIdentity: msg.senderIdentity,
                     senderName: msg.senderName,
+                    senderAvatarBytes: msg.senderAvatarBytes,
                     groupName: msg.groupName,
                     media: msg.media
                   });
@@ -739,6 +744,7 @@ async function main(): Promise<void> {
                     threemaConversationId: msg.conversationTag,
                     senderThreemaIdentity: msg.senderIdentity,
                     senderName: msg.senderName,
+                    senderAvatarBytes: msg.senderAvatarBytes,
                     media: msg.media
                   });
                 }
@@ -751,6 +757,7 @@ async function main(): Promise<void> {
                     threemaConversationId: msg.conversationTag,
                     senderThreemaIdentity: msg.senderIdentity,
                     senderName: msg.senderName,
+                    senderAvatarBytes: msg.senderAvatarBytes,
                     groupName: msg.groupName,
                     text: msg.body
                   });
@@ -762,6 +769,7 @@ async function main(): Promise<void> {
                     threemaConversationId: msg.conversationTag,
                     senderThreemaIdentity: msg.senderIdentity,
                     senderName: msg.senderName,
+                    senderAvatarBytes: msg.senderAvatarBytes,
                     text: msg.body
                   });
                 }

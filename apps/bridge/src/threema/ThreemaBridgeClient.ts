@@ -30,6 +30,8 @@ export interface BackfillMessageMedia {
 export interface BackfillMessage {
   readonly senderIdentity: string;
   readonly senderName?: string;
+  /** Raw bytes of the sender's Threema profile picture, if set. */
+  readonly senderAvatarBytes?: Uint8Array;
   readonly body?: string;
   readonly media?: BackfillMessageMedia;
   readonly groupName?: string;
@@ -41,6 +43,8 @@ export interface BackfillMessage {
 export interface IncomingThreemaMessageEvent {
   readonly senderIdentity?: string;
   readonly senderName?: string;
+  /** Raw bytes of the sender's Threema profile picture, if set. */
+  readonly senderAvatarBytes?: Uint8Array;
   readonly body?: string;
   readonly media?: BackfillMessageMedia;
   readonly groupName?: string;

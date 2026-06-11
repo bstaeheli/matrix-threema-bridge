@@ -382,16 +382,18 @@
               const msg = msgStore.get();
               const receivedAt = msg.view.receivedAt;
               if (!receivedAt || receivedAt.getTime() <= sinceMs) continue;
-              let senderIdentity, senderName, groupName;
+              let senderIdentity, senderName, senderAvatarBytes, groupName;
               if (receiverType === 0) {
                 senderIdentity = receiver.view.identity;
                 senderName = receiver.view.displayName;
+                senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
               } else {
                 groupName = receiver.view.displayName;
                 try {
                   const sender = msg.controller.sender().get();
                   senderIdentity = sender.view.identity;
                   senderName = sender.view.displayName;
+                  senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
                 } catch {
                   continue;
                 }
@@ -399,13 +401,13 @@
               const messageId = msg.view.id.toString();
               const type = msg.type;
               if (type === "text") {
-                results.push({ conversationTag, messageId, senderIdentity, senderName, groupName, body: msg.view.text, receivedAt });
+                results.push({ conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, body: msg.view.text, receivedAt });
               } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
                 // For backfill, use a shorter timeout - don't block startup for undownloaded blobs
                 const media = await waitForBlobAndFetch(msgStore, 5000);
                 if (media) {
                   results.push({
-                    conversationTag, messageId, senderIdentity, senderName, groupName,
+                    conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName,
                     media,
                     receivedAt,
                   });
@@ -540,16 +542,18 @@
         // Skip historical messages dragged in by the post-connect reflection sync.
         if (!receivedAt || receivedAt.getTime() < startedAt - GRACE_MS) return;
         const messageId = msg.view.id.toString();
-        let senderIdentity, senderName, groupName, body, media;
+        let senderIdentity, senderName, senderAvatarBytes, groupName, body, media;
         if (receiverType === 0) {
           senderIdentity = receiver.view.identity;
           senderName = receiver.view.displayName;
+          senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
         } else {
           groupName = receiver.view.displayName;
           try {
             const sender = msg.controller.sender().get();
             senderIdentity = sender.view.identity;
             senderName = sender.view.displayName;
+            senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
           } catch { return; }
         }
         const type = msg.type;
@@ -562,7 +566,7 @@
           return; // unsupported message type
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
-        __dispatchInbound(options, { senderIdentity, senderName, groupName, body, media, conversationTag, messageId });
+        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, body, media, conversationTag, messageId });
       }
 
       function subscribeConversation(convStore) {

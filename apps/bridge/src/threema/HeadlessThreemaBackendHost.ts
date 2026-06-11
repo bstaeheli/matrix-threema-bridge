@@ -107,6 +107,8 @@ export interface IncomingThreemaMediaContent {
 export interface IncomingThreemaMessage {
   readonly senderIdentity?: string;
   readonly senderName?: string;
+  /** Raw bytes of the sender's Threema profile picture, if set. */
+  readonly senderAvatarBytes?: Uint8Array;
   readonly body?: string;
   /** Present for image/video/audio/file messages; undefined for text-only messages. */
   readonly media?: IncomingThreemaMediaContent;
