@@ -8,7 +8,7 @@
 //
 // Source: vendor/threema-desktop/apps/desktop/packaging/assets/icons/flatpak/consumer-live.png
 
-export const BOT_DISPLAY_NAME = "Threemabot";
+export const BOT_DISPLAY_NAME = "Threema Bridge Bot";
 
 export const BOT_AVATAR_FILENAME = "threema-bot-avatar.png";
 export const BOT_AVATAR_CONTENT_TYPE = "image/png";

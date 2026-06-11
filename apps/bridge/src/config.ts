@@ -19,7 +19,7 @@ const configSchema = z.object({
     sender_localpart: z.string().min(1).default("threemabot"),
     id: z.string().min(1).default("matrix-threema-bridge"),
     // Bot profile shown in the management room. Both optional: when omitted the
-    // bridge applies built-in defaults (display name "Threemabot" + bundled
+    // bridge applies built-in defaults (display name "Threema Bridge Bot" +
     // Threema icon), so a fresh or existing install gets a recognisable bot
     // with no operator action. Set bot_avatar to an mxc:// URL to override the
     // bundled icon with your own already-uploaded image.

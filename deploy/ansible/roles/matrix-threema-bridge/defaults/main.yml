@@ -65,7 +65,7 @@ matrix_threema_bridge_homeserver_address: "http://matrix-synapse:8008"
 matrix_threema_bridge_sender_localpart: threemabot
 matrix_threema_bridge_username_prefix: "threema_"
 # Management bot profile. Both empty by default: the bridge then applies its
-# built-in defaults (display name "Threemabot" + a bundled Threema icon shipped
+# built-in defaults (display name "Threema Bridge Bot" + a bundled Threema icon shipped
 # inside the image), so the bot is recognisable with no extra setup. Override
 # the display name with any string; override the avatar with an mxc:// URL of an
 # image you have already uploaded to your homeserver.
