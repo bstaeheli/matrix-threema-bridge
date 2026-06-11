@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-runtime-source.mjs",
-    "dev": "tsx src/main.ts",
+    "dev": "tsx --env-file-if-exists=../../.env src/main.ts",
     "start": "node dist/main.js",
     "test": "tsx --test \"test/**/*.test.ts\""
   },
