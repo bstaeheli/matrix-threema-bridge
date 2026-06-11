@@ -13,6 +13,7 @@ Your prompt contains all the context you need:
 - `PR_BODY` — the pull-request body to use verbatim (already contains the "Closes #N" link)
 - `ISSUE_NUMBER` — the issue index to update
 - `ISSUE_BODY` — the current issue body text
+- `ISSUE_LABEL_IDS` — JSON array of label IDs to apply to the PR (may be empty)
 
 Follow these steps EXACTLY, in order. Stop and report on any error; never improvise.
 
@@ -33,6 +34,14 @@ Then call it with:
   head: <BRANCH>
   base: main
 Record the PR number and URL from the response.
+
+If ISSUE_LABEL_IDS is non-empty, apply the labels to the new PR:
+  ToolSearch: select:mcp__forgejo-codeberg__add_issue_labels
+Then call it with:
+  owner: bstaeheli
+  repo: matrix-threema-bridge
+  index: <PR_NUMBER>
+  labels: <ISSUE_LABEL_IDS>
 
 === STEP 3: Check off completed tasks in the issue ===
 Take the ISSUE_BODY provided and replace every `- [ ]` with `- [x]`.
