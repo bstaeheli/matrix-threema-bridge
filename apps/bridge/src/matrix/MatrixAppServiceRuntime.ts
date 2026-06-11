@@ -264,7 +264,10 @@ export interface MatrixAppServiceIntent {
   sendEvent(roomId: string, eventType: string, content: MatrixEventContent): Promise<{ readonly event_id: string }>;
   createRoom?(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }>;
   uploadContent?(data: string | Buffer, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }>;
+  register?(): Promise<void>;
   setDisplayName?(displayName: string): Promise<void>;
+  setAvatarUrl?(url: string): Promise<void>;
+  getProfileInfo?(): Promise<{ readonly displayname?: string; readonly avatar_url?: string }>;
   setRoomName?(roomId: string, name: string): Promise<void>;
   redactEvent?(roomId: string, eventId: string): Promise<void>;
   sendReadReceipt?(roomId: string, eventId: string): Promise<void>;

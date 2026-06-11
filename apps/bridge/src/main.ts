@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import pino, { type Logger } from "pino";
 import { ZodError } from "zod";
 import { createAllowedUserMatcher, loadConfig, type BridgeConfig } from "./config.js";
+import { BOT_AVATAR_CONTENT_TYPE, BOT_AVATAR_FILENAME, BOT_AVATAR_PNG, BOT_DISPLAY_NAME } from "./botProfile.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
 import {
@@ -420,9 +421,23 @@ async function main(): Promise<void> {
             });
             return { content_uri: uploaded };
           },
+          async register() {
+            // Force a real /register call. The bot's (sender_localpart) intent
+            // is otherwise assumed pre-registered and never actually creates the
+            // user/profile row, which makes later profile writes fail.
+            await intent.ensureRegistered(true);
+          },
           async setDisplayName(displayName: string) {
             await intent.ensureRegistered();
             await intent.setDisplayName(displayName);
+          },
+          async setAvatarUrl(url: string) {
+            await intent.ensureRegistered();
+            await intent.setAvatarUrl(url);
+          },
+          async getProfileInfo() {
+            await intent.ensureRegistered();
+            return await intent.getProfileInfo(intent.userId);
           },
           async setRoomName(roomId: string, name: string) {
             await intent.ensureRegistered();
@@ -606,6 +621,57 @@ async function main(): Promise<void> {
         res.status(200).json({ ok: true });
       }
     });
+
+    // --- Ensure management bot profile (display name + avatar) ---
+    // Applied on every startup so existing installs pick up the bundled avatar
+    // and name on their next restart/upgrade — no operator action required.
+    // Idempotent and leak-free: we read the current profile first and only
+    // write when something is missing or changed, so the bundled icon is
+    // uploaded at most once (not on every restart). Best-effort: a transient
+    // homeserver hiccup here must not prevent the bridge from starting.
+    try {
+      const botIntent = deferredIntentProvider.getIntent(botUserId);
+      const desiredDisplayName = config.appservice.bot_displayname ?? BOT_DISPLAY_NAME;
+
+      // Force-register the bot first. Unlike ghost users, the AS sender is
+      // assumed pre-registered, so its user/profile row is never created — and
+      // a profile write against a missing row fails (Synapse even 500s on it).
+      await botIntent.register();
+
+      // Read the current profile so we only write what's missing/changed. A
+      // homeserver returns 404 when the bot has no profile row yet (fresh
+      // install — the common case): treat that as an empty profile and fall
+      // through to set both fields, rather than aborting the whole step.
+      let currentProfile: { readonly displayname?: string; readonly avatar_url?: string } = {};
+      try {
+        currentProfile = await botIntent.getProfileInfo();
+      } catch (error) {
+        if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
+      }
+
+      if (currentProfile.displayname !== desiredDisplayName) {
+        await botIntent.setDisplayName(desiredDisplayName);
+        logger.info({ displayName: desiredDisplayName }, "Set management bot display name");
+      }
+
+      if (config.appservice.bot_avatar !== undefined) {
+        // Explicit mxc:// override: apply only when it differs from the current avatar.
+        if (currentProfile.avatar_url !== config.appservice.bot_avatar) {
+          await botIntent.setAvatarUrl(config.appservice.bot_avatar);
+          logger.info({ avatarUrl: config.appservice.bot_avatar }, "Set management bot avatar (configured)");
+        }
+      } else if (!currentProfile.avatar_url) {
+        // No override and no avatar yet: upload the bundled Threema icon once.
+        const uploaded = await botIntent.uploadContent(BOT_AVATAR_PNG, {
+          name: BOT_AVATAR_FILENAME,
+          type: BOT_AVATAR_CONTENT_TYPE
+        });
+        await botIntent.setAvatarUrl(uploaded.content_uri);
+        logger.info({ avatarUrl: uploaded.content_uri }, "Set management bot avatar (bundled)");
+      }
+    } catch (error) {
+      logger.warn({ err: error }, "Failed to set management bot profile (continuing without it)");
+    }
 
     // --- Prebuild the headless runtime artifact once (WI-9) ---
     // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
