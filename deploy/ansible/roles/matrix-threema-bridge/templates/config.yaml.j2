@@ -13,6 +13,12 @@ appservice:
   hs_token: "{{ matrix_threema_bridge_hs_token }}"
   sender_localpart: {{ matrix_threema_bridge_sender_localpart }}
   id: {{ matrix_threema_bridge_identifier }}
+{% if matrix_threema_bridge_bot_displayname %}
+  bot_displayname: "{{ matrix_threema_bridge_bot_displayname }}"
+{% endif %}
+{% if matrix_threema_bridge_bot_avatar %}
+  bot_avatar: "{{ matrix_threema_bridge_bot_avatar }}"
+{% endif %}
 
 database:
   type: {{ matrix_threema_bridge_database_type }}

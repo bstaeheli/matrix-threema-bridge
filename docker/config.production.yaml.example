@@ -26,6 +26,11 @@ appservice:
   sender_localpart: threemabot
   # Unique appservice registration ID
   id: matrix-threema-bridge
+  # Optional bot profile shown in the management room. Both default to built-in
+  # values (display name "Threemabot" + a bundled Threema icon), applied on
+  # startup with no extra setup. Uncomment to override:
+  # bot_displayname: "Threema Bridge"
+  # bot_avatar: "mxc://example.com/your-already-uploaded-image"  # mxc:// URL only
 
 database:
   # PostgreSQL connection string. Host "postgres" is the bundled Postgres in
