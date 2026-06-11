@@ -31,7 +31,15 @@ Record the issue title, body, and label IDs (the `labels[].id` array from the re
 
 ### Step 3 — Draft the PR title and body
 
-**PR title**: derive from the issue title or the most descriptive commit on this branch. Keep it short (≤72 chars). Do NOT prefix with "feat:", "fix:", etc. — match the existing PR style on this repo (sentence-case, plain English).
+**PR title**: derive from the issue title or the most descriptive commit on this branch. Keep it short (≤72 chars). **Must follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):**
+
+```
+<type>(<scope>): <description>
+```
+
+Types: `feat` `fix` `docs` `style` `refactor` `perf` `test` `chore` `build` `ci` `revert`  
+Scope is optional — use a short component name when it adds clarity (e.g. `bridge`, `dev`, `deploy`).  
+Examples: `feat(bridge): add reaction mirroring` · `fix: correct AppService registration path` · `chore(dev): update pnpm lockfile`
 
 **PR body**: write a brief summary (1–3 sentences) of what was done, then add:
 

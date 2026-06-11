@@ -1,0 +1,29 @@
+# Validates that every PR title follows the Conventional Commits specification.
+# https://www.conventionalcommits.org/en/v1.0.0/
+
+name: pr-title-lint
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+jobs:
+  lint:
+    runs-on: node-22
+    steps:
+      - name: Check PR title
+        run: |
+          TITLE="${{ github.event.pull_request.title }}"
+          PATTERN='^(feat|fix|docs|style|refactor|perf|test|chore|build|ci|revert)(\([^)]+\))?(!)?: .+'
+          if ! printf '%s' "$TITLE" | grep -qE "$PATTERN"; then
+            echo "PR title does not follow Conventional Commits: '$TITLE'"
+            echo ""
+            echo "Format : <type>(<scope>): <description>"
+            echo "Types  : feat fix docs style refactor perf test chore build ci revert"
+            echo "Examples:"
+            echo "  feat(bridge): add reaction mirroring"
+            echo "  fix: correct AppService registration path"
+            echo "  chore(dev): update pnpm lockfile"
+            exit 1
+          fi
+          echo "OK: $TITLE"
