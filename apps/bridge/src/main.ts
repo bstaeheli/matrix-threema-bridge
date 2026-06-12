@@ -15,7 +15,7 @@ import {
   MatrixAppServiceRuntime
 } from "./matrix/MatrixAppServiceRuntime.js";
 import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
-import { runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
+import { MembershipCache, runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
 import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { GracefulShutdown } from "./session/GracefulShutdown.js";
@@ -221,6 +221,8 @@ async function main(): Promise<void> {
                   senderName: message.senderName,
                   senderAvatarBytes: message.senderAvatarBytes,
                   groupName: message.groupName,
+                  groupMembers: message.groupMembers,
+                  groupAvatarBytes: message.groupAvatarBytes,
                   media: message.media
                 })
                 .catch((error) => {
@@ -273,6 +275,8 @@ async function main(): Promise<void> {
                   senderName: message.senderName,
                   senderAvatarBytes: message.senderAvatarBytes,
                   groupName: message.groupName,
+                  groupMembers: message.groupMembers,
+                  groupAvatarBytes: message.groupAvatarBytes,
                   text: message.body
                 })
                 .catch((error) => {
@@ -447,6 +451,52 @@ async function main(): Promise<void> {
             await intent.ensureRegistered();
             await intent.sendStateEvent(roomId, "m.room.name", "", { name });
           },
+          async setRoomAvatar(roomId: string, avatarUrl: string, extraContent?: Readonly<Record<string, unknown>>) {
+            await intent.ensureRegistered();
+            // sendStateEvent instead of intent.setRoomAvatar so extraContent (avatar hash) survives.
+            // An empty avatarUrl removes the avatar: per spec the url key is omitted then.
+            const content = avatarUrl === "" ? { ...extraContent } : { url: avatarUrl, ...extraContent };
+            await intent.sendStateEvent(roomId, "m.room.avatar", "", content);
+          },
+          async getRoomAvatarContent(roomId: string) {
+            await intent.ensureRegistered();
+            try {
+              return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, "m.room.avatar", "")) as
+                | Record<string, unknown>
+                | undefined;
+            } catch {
+              return undefined; // no avatar set yet
+            }
+          },
+          async invite(roomId: string, target: string) {
+            await intent.ensureRegistered();
+            await intent.invite(roomId, target);
+          },
+          async kick(roomId: string, target: string) {
+            await intent.ensureRegistered();
+            await intent.kick(roomId, target);
+          },
+          async join(roomIdOrAlias: string) {
+            await intent.ensureRegistered();
+            await intent.join(roomIdOrAlias);
+          },
+          async leave(roomId: string) {
+            await intent.ensureRegistered();
+            await intent.leave(roomId);
+          },
+          async getRoomMembership(roomId: string, userId: string) {
+            await intent.ensureRegistered();
+            try {
+              const member = (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(
+                roomId,
+                "m.room.member",
+                userId
+              )) as { membership?: string } | undefined;
+              return member?.membership;
+            } catch {
+              return undefined; // not in the room / no state yet — caller decides what to do
+            }
+          },
           async redactEvent(roomId: string, eventId: string) {
             await intent.ensureRegistered();
             await intent.botSdkIntent.underlyingClient.redactEvent(roomId, eventId);
@@ -600,6 +650,7 @@ async function main(): Promise<void> {
     // --- Start AppService Bridge ---
     const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
 
+    const membershipCache = new MembershipCache();
     bridgeInstance = await runMatrixAppServiceBridge({
       registration: registrationPath,
       homeserverUrl: config.homeserver.address,
@@ -607,13 +658,41 @@ async function main(): Promise<void> {
       runtime,
       port: config.appservice.port,
       hostname: config.appservice.hostname,
-      isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId
+      isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId,
+      membershipCache
     });
 
     logger.info(
       { port: config.appservice.port, hostname: config.appservice.hostname },
       "AppService bridge HTTP listener started"
     );
+
+    // --- Pre-warm the appservice-bridge membership cache ---
+    // Intent._ensureJoined issues a raw AS /join the first time each (room, ghost) pair acts
+    // after a restart (the cache starts empty). That redundant join rewrites m.room.member
+    // without displayname/avatar — clients render it as "changed their display name" noise.
+    // Seed every joined ghost/bot membership from homeserver state instead (best-effort).
+    try {
+      const botClient = bridgeInstance.getIntent(botUserId).botSdkIntent.underlyingClient;
+      const joinedRooms = await botClient.getJoinedRooms();
+      let seededMembers = 0;
+      for (const roomId of joinedRooms) {
+        try {
+          const members = await botClient.getJoinedRoomMembers(roomId);
+          for (const userId of members) {
+            if (isGhostUser(userId) || userId === botUserId) {
+              membershipCache.setMemberEntry(roomId, userId, "join", {});
+              seededMembers += 1;
+            }
+          }
+        } catch {
+          // Best-effort per room — a single unreadable room must not block startup.
+        }
+      }
+      logger.info({ rooms: joinedRooms.length, members: seededMembers }, "Pre-warmed AppService membership cache");
+    } catch (error) {
+      logger.warn({ err: error }, "Could not pre-warm AppService membership cache");
+    }
 
     // --- Health endpoint ---
     bridgeInstance.addAppServicePath({
@@ -734,6 +813,8 @@ async function main(): Promise<void> {
                     senderName: msg.senderName,
                     senderAvatarBytes: msg.senderAvatarBytes,
                     groupName: msg.groupName,
+                    groupMembers: msg.groupMembers,
+                    groupAvatarBytes: msg.groupAvatarBytes,
                     media: msg.media
                   });
                 } else if (!isGroup) {
@@ -759,6 +840,8 @@ async function main(): Promise<void> {
                     senderName: msg.senderName,
                     senderAvatarBytes: msg.senderAvatarBytes,
                     groupName: msg.groupName,
+                    groupMembers: msg.groupMembers,
+                    groupAvatarBytes: msg.groupAvatarBytes,
                     text: msg.body
                   });
                 } else if (!isGroup) {

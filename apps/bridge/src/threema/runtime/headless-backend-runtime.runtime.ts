@@ -306,7 +306,7 @@
       return new DataView(bytes.buffer).getBigUint64(0, true);
     }
 
-    async function fetchGroupMessageInfo(handle, tag, messageIdStr) {
+    async function fetchGroupMessageInfo(handle, tag, messageIdStr, ownIdentity) {
       // tag format: "group-CREATOR-HEXLE_GROUPID" (creator is 8-char Threema identity)
       const rest = tag.slice(6); // skip "group-"
       const dashPos = rest.indexOf("-");
@@ -354,7 +354,29 @@
         media = await waitForBlobAndFetch(messageStore);
       }
 
-      return { senderIdentity, groupName, media };
+      // Collect all group members (creator + members set), excluding own identity.
+      const members = [];
+      try {
+        const groupView = group.get().view;
+        const allMemberStores = new Set();
+        if (groupView.creator) allMemberStores.add(groupView.creator);
+        for (const ms of (groupView.members ?? [])) allMemberStores.add(ms);
+        for (const memberStore of allMemberStores) {
+          try {
+            const m = memberStore.get();
+            const identity = m.view.identity;
+            if (identity && identity !== ownIdentity) {
+              members.push({ identity, name: m.view.displayName ?? undefined });
+            }
+          } catch {}
+        }
+      } catch {}
+
+      // Group avatar (admin-defined profile picture).
+      let groupAvatarBytes;
+      try { groupAvatarBytes = group?.get()?.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
+
+      return { senderIdentity, groupName, media, members, groupAvatarBytes };
     }
 
     async function fetchBackfillMessages(handle, sinceMs, maxMessages) {
@@ -375,6 +397,7 @@
           if (receiverType !== 0 && receiverType !== 2) continue;
           const conversationTag = receiver.controller.notificationTag;
           if (!conversationTag) continue;
+          const selfIdentity = (() => { try { return handle.model.user.identity; } catch { return undefined; } })();
           const messages = conv.controller.getAllMessages().get();
           for (const msgStore of messages) {
             if (results.length >= maxMessages) break;
@@ -382,7 +405,7 @@
               const msg = msgStore.get();
               const receivedAt = msg.view.receivedAt;
               if (!receivedAt || receivedAt.getTime() <= sinceMs) continue;
-              let senderIdentity, senderName, senderAvatarBytes, groupName;
+              let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes;
               if (receiverType === 0) {
                 senderIdentity = receiver.view.identity;
                 senderName = receiver.view.displayName;
@@ -397,17 +420,35 @@
                 } catch {
                   continue;
                 }
+                // Collect group members (creator + members set), excluding own identity.
+                try {
+                  const groupView = receiver.view;
+                  const allMemberStores = new Set();
+                  if (groupView.creator) allMemberStores.add(groupView.creator);
+                  for (const ms of (groupView.members ?? [])) allMemberStores.add(ms);
+                  groupMembers = [];
+                  for (const memberStore of allMemberStores) {
+                    try {
+                      const m = memberStore.get();
+                      const identity = m.view.identity;
+                      if (identity && identity !== selfIdentity) {
+                        groupMembers.push({ identity, name: m.view.displayName ?? undefined });
+                      }
+                    } catch {}
+                  }
+                } catch {}
+                try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
               }
               const messageId = msg.view.id.toString();
               const type = msg.type;
               if (type === "text") {
-                results.push({ conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, body: msg.view.text, receivedAt });
+                results.push({ conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body: msg.view.text, receivedAt });
               } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
                 // For backfill, use a shorter timeout - don't block startup for undownloaded blobs
                 const media = await waitForBlobAndFetch(msgStore, 5000);
                 if (media) {
                   results.push({
-                    conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName,
+                    conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes,
                     media,
                     receivedAt,
                   });
@@ -534,7 +575,9 @@
         options.onIncomingReaction({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
       }
 
-      async function handleNewMessage(conversationTag, receiver, receiverType, msgStore) {
+      async function handleNewMessage(conversationTag, receiverStore, receiverType, msgStore) {
+        let receiver;
+        try { receiver = receiverStore.get ? receiverStore.get() : receiverStore; } catch { return; }
         let msg;
         try { msg = msgStore.get(); } catch { return; }
         if (msg?.view?.direction === 1) return; // outbound — never echo our own sends
@@ -542,7 +585,7 @@
         // Skip historical messages dragged in by the post-connect reflection sync.
         if (!receivedAt || receivedAt.getTime() < startedAt - GRACE_MS) return;
         const messageId = msg.view.id.toString();
-        let senderIdentity, senderName, senderAvatarBytes, groupName, body, media;
+        let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media;
         if (receiverType === 0) {
           senderIdentity = receiver.view.identity;
           senderName = receiver.view.displayName;
@@ -555,6 +598,25 @@
             senderName = sender.view.displayName;
             senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
           } catch { return; }
+          // Collect group members (creator + members set), excluding own identity.
+          try {
+            const groupView = receiver.view;
+            const allMemberStores = new Set();
+            if (groupView.creator) allMemberStores.add(groupView.creator);
+            for (const ms of (groupView.members ?? [])) allMemberStores.add(ms);
+            groupMembers = [];
+            for (const memberStore of allMemberStores) {
+              try {
+                const m = memberStore.get();
+                const identity = m.view.identity;
+                if (identity && identity !== ownIdentity) {
+                  groupMembers.push({ identity, name: m.view.displayName ?? undefined });
+                }
+              } catch {}
+            }
+          } catch {}
+          // Group avatar (profile picture lives on the controller, like for contacts).
+          try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
         }
         const type = msg.type;
         if (type === "text") {
@@ -566,15 +628,16 @@
           return; // unsupported message type
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
-        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, body, media, conversationTag, messageId });
+        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId });
       }
 
       function subscribeConversation(convStore) {
         if (disposed) return;
-        let conv, receiver, receiverType, conversationTag, messagesSet;
+        let conv, receiverStore, receiver, receiverType, conversationTag, messagesSet;
         try {
           conv = convStore.get();
-          receiver = conv.controller.receiver().get();
+          receiverStore = conv.controller.receiver();
+          receiver = receiverStore.get();
           receiverType = receiver.type; // 0=CONTACT, 2=GROUP
           if (receiverType !== 0 && receiverType !== 2) return;
           conversationTag = receiver.controller.notificationTag;
@@ -588,7 +651,7 @@
             if (disposed || !delta || delta[0] !== DELTA_ADDED) return;
             for (const msgStore of (delta[1] ?? [])) {
               if (wantsMessages) {
-                void handleNewMessage(conversationTag, receiver, receiverType, msgStore)
+                void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore)
                   .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
               }
               watchMessage(conversationTag, receiverType, msgStore);
@@ -605,7 +668,7 @@
         try {
           for (const msgStore of messagesSet.get()) {
             if (wantsMessages) {
-              void handleNewMessage(conversationTag, receiver, receiverType, msgStore).catch(() => {});
+              void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore).catch(() => {});
             }
             watchMessage(conversationTag, receiverType, msgStore);
           }
@@ -674,7 +737,8 @@
               senderName = notification.senderName;
               const handle = getHandle?.();
               if (handle) {
-                const groupInfo = await fetchGroupMessageInfo(handle, tag, notification.identifier);
+                const selfIdentity = (() => { try { return handle.model.user.identity; } catch { return undefined; } })();
+                const groupInfo = await fetchGroupMessageInfo(handle, tag, notification.identifier, selfIdentity);
                 if (groupInfo) {
                   senderIdentity = groupInfo.senderIdentity;
                   groupName = groupInfo.groupName;
@@ -685,6 +749,18 @@
                   hlog("warn", "[headless] group info fetch returned undefined for", tag, notification.identifier);
                   return;
                 }
+                __dispatchInbound(options, {
+                  senderIdentity,
+                  senderName,
+                  groupName,
+                  groupMembers: groupInfo.members,
+                  groupAvatarBytes: groupInfo.groupAvatarBytes,
+                  body,
+                  media,
+                  conversationTag: tag,
+                  messageId: notification.identifier,
+                });
+                return;
               } else {
                 hlog("warn", "[headless] no handle available for group media fetch — message", notification.identifier);
                 return;

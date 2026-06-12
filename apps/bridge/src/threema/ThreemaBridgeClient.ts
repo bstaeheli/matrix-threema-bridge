@@ -35,9 +35,18 @@ export interface BackfillMessage {
   readonly body?: string;
   readonly media?: BackfillMessageMedia;
   readonly groupName?: string;
+  /** All current group members (excluding own identity). Only set for group messages. */
+  readonly groupMembers?: readonly IncomingThreemaGroupMember[];
+  /** Raw bytes of the group's admin-defined profile picture. Only set for group messages. */
+  readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
   readonly receivedAt: Date;
+}
+
+export interface IncomingThreemaGroupMember {
+  readonly identity: string;
+  readonly name?: string;
 }
 
 export interface IncomingThreemaMessageEvent {
@@ -48,6 +57,10 @@ export interface IncomingThreemaMessageEvent {
   readonly body?: string;
   readonly media?: BackfillMessageMedia;
   readonly groupName?: string;
+  /** All current group members (excluding the bridge's own identity). Only set for group messages. */
+  readonly groupMembers?: readonly IncomingThreemaGroupMember[];
+  /** Raw bytes of the group's admin-defined profile picture. Only set for group messages. */
+  readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
 }

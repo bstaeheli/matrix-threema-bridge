@@ -229,6 +229,7 @@ export class HeadlessBackendRuntimeLoader {
       platform: "node",
       plugins: [
         createVirtualRuntimeModulePlugin(createVirtualRuntimeSource()),
+        createVendorBlobFetchHardeningPlugin(),
         createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
         createHeadlessExternalDependencyRecorderPlugin(externalDependencySpecifiers, this.#upstreamRoot)
       ],
@@ -346,6 +347,167 @@ function createVirtualRuntimeModulePlugin(source: string): Plugin {
         loader: "ts",
         resolveDir: getDesktopAppRoot(buildContext.initialOptions.absWorkingDir ?? process.cwd())
       }));
+    }
+  };
+}
+
+/**
+ * Hardens the vendor `FetchBlobBackend` for headless Node use (queue-blocking blob hang).
+ *
+ * The Threema blob mirror answers undici `fetch` blob downloads with a `200` response that
+ * carries no `content-length` and never terminates its body (observed live for group avatar
+ * blobs, fresh and old alike; `accept-encoding: identity` made no difference), so
+ * `response.arrayBuffer()` never settles. Inside an incoming-message task (e.g. group
+ * profile picture) that unresolved promise permanently blocks the strictly sequential CSP
+ * receive queue: the task is never acked, replays from the reflection queue on every
+ * reconnect/restart, and the bridge stops receiving messages entirely. Plain `node:https`
+ * requests against the same servers and parameters always produce correctly framed bodies —
+ * proven by the runtime's `directBlobDownload` fallback for media messages.
+ *
+ * Patch (applied at bundle time — the vendor tree stays pristine):
+ * - blob *downloads* go through a `node:https`-based shim instead of undici `fetch`
+ *   (uploads/done keep using `fetch`: they need `FormData` and have never stalled), and
+ * - defense in depth for any remaining `fetch` path: `AbortSignal.timeout(...)` on the
+ *   request plus an explicit `Promise.race` timeout around the body read, because undici
+ *   does NOT honor the request's signal while the body is being consumed (observed live).
+ *   A stalled download now fails soft and is acked ("Could not download ...") instead of
+ *   wedging the queue.
+ */
+function createVendorBlobFetchHardeningPlugin(): Plugin {
+  const cacheMarker = "cache: 'no-store',";
+  const userAgentMarker = "'user-agent': this._services.config.USER_AGENT,";
+  const bodyReadMarker = "arrayBuffer = await response.arrayBuffer();";
+  const helperAnchorMarker =
+    "type ServicesForBlobBackend = Pick<ServicesForBackend, 'config' | 'device' | 'directory'>;";
+  const downloadTryMarker = [
+    "        let response: Response;",
+    "        try {",
+    "            response = await this._fetch(",
+    "                this._services.config.BLOB_SERVER_URLS.download(",
+    "                    this._deviceGroupId.bytes,",
+    "                    idString,",
+    "                ),",
+    "                scope,",
+    "                {",
+    "                    method: 'GET',",
+    "                    headers: {",
+    "                        accept: 'application/octet-stream',",
+    "                    },",
+    "                },",
+    "            );",
+    "        } catch (error) {",
+    "            throw new BlobBackendError('fetch', 'Fetch download request errored', {from: error});",
+    "        }"
+  ].join("\n");
+  // node:https GET shim mirroring the runtime's proven directBlobDownload transport. Returns a
+  // minimal Response-compatible object (status / headers.get / arrayBuffer) for download().
+  const helperSource = [
+    "// [bridge hardening] node:https blob download shim — injected at bundle time, see",
+    "// createVendorBlobFetchHardeningPlugin in HeadlessBackendRuntimeLoader.ts.",
+    "import {get as __bridgeHttpsGet} from 'node:https';",
+    "function __bridgeNodeHttpsBlobGet(",
+    "    url: URL | string,",
+    "    scope: string,",
+    "    deviceId: string,",
+    "    deviceGroupIdHex: string,",
+    "    userAgent: string,",
+    "): Promise<{status: number; headers: {get: (n: string) => string | null}; arrayBuffer: () => Promise<ArrayBuffer>}> {",
+    "    const u = new URL(url);",
+    "    u.search = new URLSearchParams([",
+    "        ...u.searchParams,",
+    "        ...new URLSearchParams({deviceId, deviceGroupId: deviceGroupIdHex, scope}),",
+    "    ]).toString();",
+    "    return new Promise((resolve, reject) => {",
+    "        const req = __bridgeHttpsGet(",
+    "            u,",
+    "            {headers: {'accept': 'application/octet-stream', 'user-agent': userAgent}},",
+    "            (res) => {",
+    "                const chunks: Uint8Array[] = [];",
+    "                res.on('data', (c: Uint8Array) => chunks.push(c));",
+    "                res.on('end', () => {",
+    "                    const total = chunks.reduce((n, c) => n + c.byteLength, 0);",
+    "                    const body = new Uint8Array(total);",
+    "                    let offset = 0;",
+    "                    for (const c of chunks) {",
+    "                        body.set(c, offset);",
+    "                        offset += c.byteLength;",
+    "                    }",
+    "                    resolve({",
+    "                        status: res.statusCode ?? 0,",
+    "                        headers: {",
+    "                            get: (n: string) => {",
+    "                                const v = (res.headers as Record<string, unknown>)[n.toLowerCase()];",
+    "                                return Array.isArray(v) ? v.join(', ') : ((v as string | undefined) ?? null);",
+    "                            },",
+    "                        },",
+    "                        arrayBuffer: () => Promise.resolve(body.buffer as ArrayBuffer),",
+    "                    });",
+    "                });",
+    "                res.on('error', reject);",
+    "            },",
+    "        );",
+    "        req.setTimeout(60_000, () => req.destroy(new Error('blob download timed out (bridge hardening)')));",
+    "        req.on('error', reject);",
+    "    });",
+    "}",
+    ""
+  ].join("\n");
+  const downloadTryReplacement = [
+    "        let response: Response;",
+    "        try {",
+    "            // [bridge hardening] node:https transport — undici fetch stalls on mirror blob bodies.",
+    "            response = (await __bridgeNodeHttpsBlobGet(",
+    "                this._services.config.BLOB_SERVER_URLS.download(",
+    "                    this._deviceGroupId.bytes,",
+    "                    idString,",
+    "                ),",
+    "                scope,",
+    "                this._deviceId,",
+    "                this._deviceGroupId.hex,",
+    "                this._services.config.USER_AGENT,",
+    "            )) as unknown as Response;",
+    "        } catch (error) {",
+    "            throw new BlobBackendError('fetch', 'Fetch download request errored', {from: error});",
+    "        }"
+  ].join("\n");
+  // Explicit racing timeout for the body read: undici does NOT honor the request's AbortSignal
+  // while the body is being consumed. With the node:https shim the body is already buffered and
+  // this resolves instantly; it stays as defense in depth should the shim ever be bypassed.
+  const bodyReadReplacement = [
+    "arrayBuffer = (await Promise.race([",
+    "                response.arrayBuffer(),",
+    "                new Promise((_, reject) => {",
+    "                    setTimeout(",
+    "                        () => reject(new Error('blob body read timed out (bridge hardening)')),",
+    "                        60_000,",
+    "                    );",
+    "                }),",
+    "            ])) as ArrayBuffer;"
+  ].join("\n");
+  return {
+    name: "headless-vendor-blob-fetch-hardening",
+    setup(buildContext) {
+      buildContext.onLoad({ filter: /[\\/]common[\\/]dom[\\/]network[\\/]protocol[\\/]fetch-blob\.ts$/ }, (args) => {
+        const original = readFileSync(args.path, "utf8");
+        if (
+          !original.includes(cacheMarker) ||
+          !original.includes(userAgentMarker) ||
+          !original.includes(bodyReadMarker) ||
+          !original.includes(helperAnchorMarker) ||
+          !original.includes(downloadTryMarker)
+        ) {
+          throw new Error(
+            `Vendor fetch-blob.ts no longer matches the expected markers — re-check the blob fetch hardening patch (${args.path}).`
+          );
+        }
+        const contents = original
+          .replace(helperAnchorMarker, `${helperSource}\n${helperAnchorMarker}`)
+          .replace(downloadTryMarker, downloadTryReplacement)
+          .replace(cacheMarker, `${cacheMarker}\n            signal: AbortSignal.timeout(60_000),`)
+          .replace(userAgentMarker, `'accept-encoding': 'identity',\n                ${userAgentMarker}`)
+          .replace(bodyReadMarker, bodyReadReplacement);
+        return { contents, loader: "ts" };
+      });
     }
   };
 }

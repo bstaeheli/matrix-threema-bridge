@@ -114,6 +114,10 @@ export interface IncomingThreemaMessage {
   readonly media?: IncomingThreemaMediaContent;
   /** Set for group messages: the display name of the Threema group. */
   readonly groupName?: string;
+  /** All current group members (excluding own identity). Only set for group messages. */
+  readonly groupMembers?: readonly { readonly identity: string; readonly name?: string }[];
+  /** Raw bytes of the group's admin-defined profile picture. Only set for group messages. */
+  readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
 }

@@ -1,10 +1,13 @@
 import {
   Bridge,
+  MembershipCache,
   type BridgeOpts,
   type ReadReceiptEvent,
   type Request as MatrixBridgeRequest,
   type WeakEvent
 } from "matrix-appservice-bridge";
+
+export { MembershipCache };
 import type {
   MatrixAppServiceReadReceipt,
   MatrixAppServiceRuntime,
@@ -55,6 +58,13 @@ export async function runMatrixAppServiceBridge(
   options: MatrixAppServiceBridgeServerOptions & {
     readonly port: number;
     readonly hostname?: string;
+    /**
+     * Injectable membership cache so the caller can pre-warm it (e.g. from /joined_members at
+     * startup). matrix-appservice-bridge's Intent._ensureJoined issues a raw AS /join the first
+     * time each (room, user) pair acts when this cache is cold; a redundant join rewrites
+     * m.room.member without displayname/avatar, which clients render as profile-change noise.
+     */
+    readonly membershipCache?: MembershipCache;
   }
 ): Promise<Bridge> {
   // We need the bridge reference for auto-join, but the bridge needs the controller.
@@ -67,6 +77,7 @@ export async function runMatrixAppServiceBridge(
     domain: options.domain,
     disableStores: true,
     suppressEcho: true,
+    ...(options.membershipCache !== undefined ? { membershipCache: options.membershipCache } : {}),
     queue: {
       type: "per_room",
       perRequest: true

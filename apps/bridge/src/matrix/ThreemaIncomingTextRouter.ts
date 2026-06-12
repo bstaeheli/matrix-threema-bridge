@@ -30,6 +30,11 @@ export interface ThreemaIncomingMediaEvent {
   readonly media: IncomingThreemaMediaContent;
 }
 
+export interface ThreemaGroupMember {
+  readonly identity: string;
+  readonly name?: string;
+}
+
 export interface ThreemaIncomingGroupTextEvent {
   readonly ownerMatrixUserId: string;
   readonly loginId: string;
@@ -39,6 +44,10 @@ export interface ThreemaIncomingGroupTextEvent {
   readonly senderName?: string;
   readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
+  /** All current group members (excluding own identity). Used for membership sync. */
+  readonly groupMembers?: readonly ThreemaGroupMember[];
+  /** Raw bytes of the group's admin-defined avatar. */
+  readonly groupAvatarBytes?: Uint8Array;
   readonly text: string;
 }
 
@@ -51,6 +60,10 @@ export interface ThreemaIncomingGroupMediaEvent {
   readonly senderName?: string;
   readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
+  /** All current group members (excluding own identity). Used for membership sync. */
+  readonly groupMembers?: readonly ThreemaGroupMember[];
+  /** Raw bytes of the group's admin-defined avatar. */
+  readonly groupAvatarBytes?: Uint8Array;
   readonly media: IncomingThreemaMediaContent;
 }
 
@@ -64,6 +77,21 @@ export interface MatrixRoomService {
   ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void>;
   /** Update a room's name. Called by the ghost user (room creator/admin). Non-fatal if it fails. */
   setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void>;
+  /** Upload avatarBytes to MXC and set it as the room's m.room.avatar. Non-fatal if unsupported. */
+  setRoomAvatar(
+    roomId: string,
+    ghostMatrixUserId: string,
+    avatarBytes: Uint8Array,
+    contentSha256?: string
+  ): Promise<void>;
+  /** SHA-256 stored in the room's m.room.avatar content by a previous setRoomAvatar, if any. */
+  getRoomAvatarHash(roomId: string, ghostMatrixUserId: string): Promise<string | undefined>;
+  /** Remove the room's avatar (the Threema group avatar was deleted). Non-fatal if it fails. */
+  clearRoomAvatar(roomId: string, ghostMatrixUserId: string): Promise<void>;
+  /** Invite a ghost to an existing room (idempotent — no-op if already joined). */
+  inviteGhostToRoom(roomId: string, ghostMatrixUserId: string): Promise<void>;
+  /** Remove a ghost from a room (they have left the Threema group). Non-fatal if it fails. */
+  kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void>;
   /** Send an `m.reaction` (annotation) from a ghost, relating to an existing event. */
   sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   /** Redact an event previously sent by a ghost (used to withdraw a reaction). */
@@ -101,6 +129,8 @@ export interface EnsureGroupRoomOptions {
   readonly ownerMatrixUserId: string;
   readonly ghostMatrixUserId: string;
   readonly roomName: string;
+  /** Ghost user IDs of all current group members (excluding the sender). Invited at room creation. */
+  readonly initialMemberGhostUserIds?: readonly string[];
 }
 
 export interface SendTextAsGhostOptions {
@@ -183,6 +213,8 @@ interface ThreemaIncomingGroupBaseEvent {
   readonly senderName?: string;
   readonly senderAvatarBytes?: Uint8Array;
   readonly groupName: string;
+  readonly groupMembers?: readonly ThreemaGroupMember[];
+  readonly groupAvatarBytes?: Uint8Array;
 }
 
 export class ThreemaIncomingTextRouter {
@@ -196,6 +228,12 @@ export class ThreemaIncomingTextRouter {
   readonly #knownDisplayNames = new Map<string, string>();
   /** Cache of last-known avatar hash per ghost user, to avoid redundant uploads within a session. */
   readonly #knownAvatarHashes = new Map<string, string>();
+  /** Per-conversation known group name (to detect changes and call setRoomName). */
+  readonly #knownGroupNames = new Map<string, string>();
+  /** Per-conversation known group avatar hash (to avoid redundant room-avatar uploads). */
+  readonly #knownGroupAvatarHashes = new Map<string, string>();
+  /** Per-conversation set of ghost user IDs that are currently members (for join/leave delta). */
+  readonly #knownGroupMembers = new Map<string, Set<string>>();
   /**
    * Per-conversation in-memory mutex (tail-promise chaining) serializing the ghost+portal
    * provisioning for a single conversation. Prevents a first-contact race where two concurrent
@@ -581,7 +619,113 @@ export class ThreemaIncomingTextRouter {
     );
     const portal = existingPortal ?? (await this.#createGroupPortalRecovering(event, remoteUser));
 
+    const portalKey = `${event.ownerMatrixUserId}|${event.loginId}|${event.threemaConversationId}`;
+
+    // Room-state sync runs in the background so it never delays message delivery.
+    void this.#syncGroupRoomState(
+      portalKey,
+      portal,
+      remoteUser.matrixUserId,
+      existingPortal !== undefined,
+      event
+    ).catch(() => {});
+
     return { remoteUser, portal };
+  }
+
+  async #syncGroupRoomState(
+    portalKey: string,
+    portal: Portal,
+    ghostMatrixUserId: string,
+    roomAlreadyExisted: boolean,
+    event: ThreemaIncomingGroupBaseEvent
+  ): Promise<void> {
+    // Group name sync: optimistic update first to prevent concurrent fires from double-renaming.
+    const cachedGroupName = this.#knownGroupNames.get(portalKey);
+    if (cachedGroupName !== event.groupName) {
+      this.#knownGroupNames.set(portalKey, event.groupName);
+      if (roomAlreadyExisted) {
+        await this.#matrixRooms.setRoomName(portal.matrixRoomId, ghostMatrixUserId, event.groupName).catch(() => {});
+      }
+    }
+
+    // Group avatar sync (hash-based dedup, optimistic). Undefined bytes mean the avatar was
+    // removed in Threema — the room avatar is cleared then.
+    await this.#maybeUpdateGroupAvatar(portalKey, portal, ghostMatrixUserId, event.groupAvatarBytes);
+
+    // Group member sync (invite new, kick removed).
+    if (event.groupMembers !== undefined && event.groupMembers.length > 0) {
+      await this.#syncGroupMembers(portalKey, portal, event);
+    }
+  }
+
+  async #maybeUpdateGroupAvatar(
+    portalKey: string,
+    portal: Portal,
+    ghostMatrixUserId: string,
+    avatarBytes: Uint8Array | undefined
+  ): Promise<void> {
+    // "" is the sentinel for "no avatar" — it is also what clearRoomAvatar persists in the
+    // m.room.avatar content, so a cleared avatar survives restarts like an uploaded one.
+    const newHash = avatarBytes === undefined ? "" : createHash("sha256").update(avatarBytes).digest("hex");
+    let prevHash = this.#knownGroupAvatarHashes.get(portalKey);
+    if (prevHash === undefined) {
+      // Cold cache (fresh bridge start): the hash of the last upload is persisted in the
+      // m.room.avatar content, so an unchanged avatar doesn't get re-uploaded every restart.
+      prevHash = await this.#matrixRooms
+        .getRoomAvatarHash(portal.matrixRoomId, ghostMatrixUserId)
+        .catch(() => undefined);
+      if (prevHash !== undefined) {
+        this.#knownGroupAvatarHashes.set(portalKey, prevHash);
+      }
+    }
+    if (prevHash === newHash) return;
+    // Optimistic update before the async call so concurrent fires don't double-process.
+    this.#knownGroupAvatarHashes.set(portalKey, newHash);
+    if (avatarBytes === undefined) {
+      // Never had a bridge-set avatar (no persisted hash) — nothing to clear.
+      if (prevHash === undefined) return;
+      await this.#matrixRooms.clearRoomAvatar(portal.matrixRoomId, ghostMatrixUserId).catch(() => {});
+      return;
+    }
+    await this.#matrixRooms.setRoomAvatar(portal.matrixRoomId, ghostMatrixUserId, avatarBytes, newHash).catch(() => {});
+  }
+
+  async #syncGroupMembers(portalKey: string, portal: Portal, event: ThreemaIncomingGroupBaseEvent): Promise<void> {
+    const members = event.groupMembers!;
+    const currentGhostIds = new Set<string>();
+
+    for (const member of members) {
+      const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+        ownerMatrixUserId: event.ownerMatrixUserId,
+        loginId: event.loginId,
+        threemaIdentity: member.identity,
+        displayName: member.name
+      });
+      const memberDisplayName = formatGhostDisplayName(
+        this.#displaynameTemplate,
+        remoteUser.displayName,
+        member.identity
+      );
+      await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, memberDisplayName).catch(() => {});
+      currentGhostIds.add(remoteUser.matrixUserId);
+    }
+
+    const previousGhostIds = this.#knownGroupMembers.get(portalKey) ?? new Set<string>();
+    // Optimistic update before invites/kicks so concurrent fires don't double-process.
+    this.#knownGroupMembers.set(portalKey, currentGhostIds);
+
+    for (const ghostId of currentGhostIds) {
+      if (!previousGhostIds.has(ghostId)) {
+        await this.#matrixRooms.inviteGhostToRoom(portal.matrixRoomId, ghostId).catch(() => {});
+      }
+    }
+
+    for (const ghostId of previousGhostIds) {
+      if (!currentGhostIds.has(ghostId)) {
+        await this.#matrixRooms.kickGhostFromRoom(portal.matrixRoomId, ghostId).catch(() => {});
+      }
+    }
   }
 
   /**
@@ -663,19 +807,46 @@ export class ThreemaIncomingTextRouter {
   }
 
   async #createGroupPortal(event: ThreemaIncomingGroupBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
+    // Resolve ghost IDs for all known members so they are invited at room creation.
+    const memberGhostIds: string[] = [];
+    if (event.groupMembers !== undefined && event.groupMembers.length > 0) {
+      for (const member of event.groupMembers) {
+        const memberUser = await this.#remoteUsers.upsertRemoteUser({
+          ownerMatrixUserId: event.ownerMatrixUserId,
+          loginId: event.loginId,
+          threemaIdentity: member.identity,
+          displayName: member.name
+        });
+        if (memberUser.matrixUserId !== remoteUser.matrixUserId) {
+          memberGhostIds.push(memberUser.matrixUserId);
+        }
+      }
+    }
+
     const roomId = await this.#matrixRooms.ensureGroupRoom({
       ownerMatrixUserId: event.ownerMatrixUserId,
       ghostMatrixUserId: remoteUser.matrixUserId,
-      roomName: event.groupName
+      roomName: event.groupName,
+      initialMemberGhostUserIds: memberGhostIds.length > 0 ? memberGhostIds : undefined
     });
 
-    return await this.#portals.createPortal({
+    const portal = await this.#portals.createPortal({
       ownerMatrixUserId: event.ownerMatrixUserId,
       loginId: event.loginId,
       threemaConversationId: event.threemaConversationId,
       matrixRoomId: roomId,
       conversationType: "group"
     });
+
+    // Seed in-memory member tracking so the first post-creation message can detect deltas.
+    if (event.groupMembers !== undefined && event.groupMembers.length > 0) {
+      const portalKey = `${event.ownerMatrixUserId}|${event.loginId}|${event.threemaConversationId}`;
+      const allGhostIds = new Set([remoteUser.matrixUserId, ...memberGhostIds]);
+      this.#knownGroupMembers.set(portalKey, allGhostIds);
+      this.#knownGroupNames.set(portalKey, event.groupName);
+    }
+
+    return portal;
   }
 }
 

@@ -24,6 +24,12 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public readonly sentMedia: SendMediaAsGhostOptions[] = [];
   public readonly ensuredProfiles: Array<{ ghostUserId: string; displayName: string }> = [];
   public readonly renamedRooms: Array<{ roomId: string; ghostMatrixUserId: string; name: string }> = [];
+  public readonly setRoomAvatars: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
+  /** Simulates the hash persisted in m.room.avatar content (survives "restarts" of the router). */
+  public readonly roomAvatarHashes = new Map<string, string>();
+  public readonly clearedRoomAvatars: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
+  public readonly invitedGhosts: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
+  public readonly kickedGhosts: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
 
   public ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
@@ -62,6 +68,39 @@ class FakeMatrixRoomService implements MatrixRoomService {
 
   public setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
     this.renamedRooms.push({ roomId, ghostMatrixUserId, name });
+    return Promise.resolve();
+  }
+
+  public setRoomAvatar(
+    roomId: string,
+    ghostMatrixUserId: string,
+    _avatarBytes: Uint8Array,
+    contentSha256?: string
+  ): Promise<void> {
+    this.setRoomAvatars.push({ roomId, ghostMatrixUserId });
+    if (contentSha256 !== undefined) {
+      this.roomAvatarHashes.set(roomId, contentSha256);
+    }
+    return Promise.resolve();
+  }
+
+  public getRoomAvatarHash(roomId: string, _ghostMatrixUserId: string): Promise<string | undefined> {
+    return Promise.resolve(this.roomAvatarHashes.get(roomId));
+  }
+
+  public clearRoomAvatar(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    this.clearedRoomAvatars.push({ roomId, ghostMatrixUserId });
+    this.roomAvatarHashes.set(roomId, "");
+    return Promise.resolve();
+  }
+
+  public inviteGhostToRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    this.invitedGhosts.push({ roomId, ghostMatrixUserId });
+    return Promise.resolve();
+  }
+
+  public kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    this.kickedGhosts.push({ roomId, ghostMatrixUserId });
     return Promise.resolve();
   }
 
@@ -437,7 +476,8 @@ void test("routes incoming Threema group text to a Matrix group room", async () 
   assert.deepEqual(matrixRooms.ensuredGroupRooms[0], {
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_sender01:localhost",
-    roomName: "Team Chat"
+    roomName: "Team Chat",
+    initialMemberGhostUserIds: undefined
   });
   assert.equal(matrixRooms.sentTexts[0]?.text, "Hey everyone!");
 });
@@ -888,4 +928,328 @@ void test("re-uploads ghost avatar when senderAvatarBytes changes", async () => 
 
   // Uploaded twice: once for v1, once for v2
   assert.equal(matrixRooms.ensuredAvatars.length, 2);
+});
+
+// Drain all pending microtasks so fire-and-forget background syncs complete before asserting.
+async function flushMicrotasks(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+// --- Group membership / name / avatar sync tests ---
+
+void test("group room creation invites all initial members", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  await router.routeIncomingGroupText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team",
+    text: "hi",
+    groupMembers: [
+      { identity: "MEMBER01", name: "Member One" },
+      { identity: "MEMBER02", name: "Member Two" }
+    ]
+  });
+
+  const created = matrixRooms.ensuredGroupRooms[0];
+  assert.ok(created?.initialMemberGhostUserIds?.includes("@threema_member01:localhost"), "MEMBER01 invited");
+  assert.ok(created?.initialMemberGhostUserIds?.includes("@threema_member02:localhost"), "MEMBER02 invited");
+});
+
+void test("group member join on subsequent message triggers inviteGhostToRoom", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team"
+  };
+
+  // Sender (SENDER01) is itself a group member and should appear in groupMembers.
+  await router.routeIncomingGroupText({
+    ...base,
+    threemaMessageId: "msg-1",
+    text: "first",
+    groupMembers: [
+      { identity: "SENDER01", name: "Sender" },
+      { identity: "MEMBER01", name: "One" }
+    ]
+  });
+
+  await flushMicrotasks();
+  matrixRooms.invitedGhosts.length = 0; // reset after room creation
+
+  await router.routeIncomingGroupText({
+    ...base,
+    threemaMessageId: "msg-2",
+    text: "second",
+    groupMembers: [
+      { identity: "SENDER01", name: "Sender" },
+      { identity: "MEMBER01", name: "One" },
+      { identity: "MEMBER02", name: "Two" }
+    ]
+  });
+  await flushMicrotasks();
+
+  assert.equal(matrixRooms.invitedGhosts.length, 1, "one new invite");
+  assert.equal(matrixRooms.invitedGhosts[0]?.ghostMatrixUserId, "@threema_member02:localhost");
+});
+
+void test("group member leave on subsequent message triggers kickGhostFromRoom", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team"
+  };
+
+  // Sender (SENDER01) is itself a group member and should appear in groupMembers.
+  await router.routeIncomingGroupText({
+    ...base,
+    threemaMessageId: "msg-1",
+    text: "first",
+    groupMembers: [
+      { identity: "SENDER01", name: "Sender" },
+      { identity: "MEMBER01", name: "One" },
+      { identity: "MEMBER02", name: "Two" }
+    ]
+  });
+
+  await flushMicrotasks(); // wait for msg-1 background sync to seed #knownGroupMembers
+
+  await router.routeIncomingGroupText({
+    ...base,
+    threemaMessageId: "msg-2",
+    text: "second",
+    groupMembers: [
+      { identity: "SENDER01", name: "Sender" },
+      { identity: "MEMBER01", name: "One" }
+    ]
+  });
+  await flushMicrotasks();
+
+  assert.equal(matrixRooms.kickedGhosts.length, 1, "one kick");
+  assert.equal(matrixRooms.kickedGhosts[0]?.ghostMatrixUserId, "@threema_member02:localhost");
+});
+
+void test("group name change is synced on subsequent message", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01"
+  };
+
+  await router.routeIncomingGroupText({ ...base, threemaMessageId: "msg-1", groupName: "Old Name", text: "a" });
+  await router.routeIncomingGroupText({ ...base, threemaMessageId: "msg-2", groupName: "New Name", text: "b" });
+  await flushMicrotasks();
+
+  assert.equal(matrixRooms.renamedRooms.length, 1, "room renamed once");
+  assert.equal(matrixRooms.renamedRooms[0]?.name, "New Name");
+});
+
+void test("group avatar is set on first message with groupAvatarBytes", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const avatarBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]); // PNG magic
+
+  await router.routeIncomingGroupText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "msg-1",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team",
+    text: "hi",
+    groupAvatarBytes: avatarBytes
+  });
+  await flushMicrotasks();
+
+  assert.equal(matrixRooms.setRoomAvatars.length, 1, "avatar set once");
+});
+
+void test("group avatar is not re-uploaded when bytes are unchanged", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+
+  const avatarBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+  for (const id of ["msg-1", "msg-2", "msg-3"]) {
+    await router.routeIncomingGroupText({
+      ownerMatrixUserId: "@alice:localhost",
+      loginId: "alice-login",
+      threemaMessageId: id,
+      threemaConversationId: "group-ECHOECHO-aabb",
+      senderThreemaIdentity: "SENDER01",
+      groupName: "Team",
+      text: "hi",
+      groupAvatarBytes: avatarBytes
+    });
+  }
+  await flushMicrotasks();
+
+  assert.equal(matrixRooms.setRoomAvatars.length, 1, "avatar uploaded only once");
+});
+
+void test("group avatar is not re-uploaded after a bridge restart when bytes are unchanged", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const avatarBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const event = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team",
+    text: "hi",
+    groupAvatarBytes: avatarBytes
+  };
+
+  const routerBeforeRestart = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+  await routerBeforeRestart.routeIncomingGroupText({ ...event, threemaMessageId: "msg-1" });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.setRoomAvatars.length, 1, "avatar uploaded once before restart");
+
+  // A new router instance has an empty in-memory hash cache — the hash persisted in the
+  // m.room.avatar content must prevent a redundant re-upload.
+  const routerAfterRestart = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+  await routerAfterRestart.routeIncomingGroupText({ ...event, threemaMessageId: "msg-2" });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.setRoomAvatars.length, 1, "no re-upload after restart");
+
+  // A genuinely new avatar must still go through.
+  await routerAfterRestart.routeIncomingGroupText({
+    ...event,
+    threemaMessageId: "msg-3",
+    groupAvatarBytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0])
+  });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.setRoomAvatars.length, 2, "changed avatar still uploads");
+});
+
+void test("group avatar is cleared when removed in Threema, and only once", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const router = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+  const event = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-ECHOECHO-aabb",
+    senderThreemaIdentity: "SENDER01",
+    groupName: "Team",
+    text: "hi"
+  };
+
+  // No avatar was ever set — a group without avatar must not trigger a clear.
+  await router.routeIncomingGroupText({ ...event, threemaMessageId: "msg-1" });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.clearedRoomAvatars.length, 0, "no clear for never-set avatar");
+
+  await router.routeIncomingGroupText({
+    ...event,
+    threemaMessageId: "msg-2",
+    groupAvatarBytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+  });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.setRoomAvatars.length, 1, "avatar uploaded");
+
+  // Avatar deleted in Threema → next messages carry no bytes → cleared exactly once.
+  await router.routeIncomingGroupText({ ...event, threemaMessageId: "msg-3" });
+  await router.routeIncomingGroupText({ ...event, threemaMessageId: "msg-4" });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.clearedRoomAvatars.length, 1, "avatar cleared exactly once");
+
+  // A router restart must not clear again (sentinel persisted in room state).
+  const routerAfterRestart = new ThreemaIncomingTextRouter({
+    events: new InMemoryBridgeEventStore(),
+    matrixRooms,
+    portals,
+    remoteUsers
+  });
+  await routerAfterRestart.routeIncomingGroupText({ ...event, threemaMessageId: "msg-5" });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.clearedRoomAvatars.length, 1, "no re-clear after restart");
+
+  // Re-adding an avatar afterwards uploads again.
+  await routerAfterRestart.routeIncomingGroupText({
+    ...event,
+    threemaMessageId: "msg-6",
+    groupAvatarBytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0])
+  });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.setRoomAvatars.length, 2, "re-added avatar uploads again");
 });

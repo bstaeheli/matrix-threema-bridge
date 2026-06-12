@@ -256,6 +256,14 @@ export class MatrixAppServiceRuntime {
 
 const READ_RECEIPT_DEBOUNCE_MS = 1500;
 
+/**
+ * Custom field in m.room.avatar content carrying the SHA-256 of the source Threema avatar bytes.
+ * Lets the bridge skip re-uploading an unchanged group avatar after a restart (the in-memory
+ * hash cache is empty then; without this, every restart would mint a new MXC URI and emit a
+ * spurious "room avatar changed" state event).
+ */
+export const ROOM_AVATAR_SHA256_CONTENT_KEY = "li.bstaehe.threema.avatar_sha256";
+
 export interface MatrixAppServiceIntentProvider {
   getIntent(matrixUserId?: string): MatrixAppServiceIntent;
 }
@@ -269,6 +277,20 @@ export interface MatrixAppServiceIntent {
   setAvatarUrl?(url: string): Promise<void>;
   getProfileInfo?(): Promise<{ readonly displayname?: string; readonly avatar_url?: string }>;
   setRoomName?(roomId: string, name: string): Promise<void>;
+  /** Set a room's avatar via m.room.avatar state event; extraContent is merged into the event content. */
+  setRoomAvatar?(roomId: string, avatarUrl: string, extraContent?: MatrixEventContent): Promise<void>;
+  /** Current m.room.avatar state event content, or undefined when unset/unreadable. */
+  getRoomAvatarContent?(roomId: string): Promise<MatrixEventContent | undefined>;
+  /** Invite a user to a room. */
+  invite?(roomId: string, target: string): Promise<void>;
+  /** Kick a user from a room. */
+  kick?(roomId: string, target: string): Promise<void>;
+  /** Join a room (AppService direct join, no invite required). */
+  join?(roomIdOrAlias: string): Promise<void>;
+  /** Leave a room. */
+  leave?(roomId: string): Promise<void>;
+  /** Current room membership of a user ("join", "leave", …) or undefined when unknown. */
+  getRoomMembership?(roomId: string, userId: string): Promise<string | undefined>;
   redactEvent?(roomId: string, eventId: string): Promise<void>;
   sendReadReceipt?(roomId: string, eventId: string): Promise<void>;
 }
@@ -334,6 +356,8 @@ export class MatrixAppServiceMessenger implements ManagementMessenger {
 export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #intents: MatrixAppServiceIntentProvider;
   readonly #botMatrixUserId: string;
+  /** Last display name written per ghost — avoids redundant profile PUTs on every message. */
+  readonly #knownGhostDisplayNames = new Map<string, string>();
 
   public constructor(options: { readonly intents: MatrixAppServiceIntentProvider; readonly botMatrixUserId: string }) {
     this.#intents = options.intents;
@@ -361,12 +385,69 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       throw new Error("Matrix AppService intent does not support room creation");
     }
 
+    const additionalMembers = options.initialMemberGhostUserIds ?? [];
     const room = await ghostIntent.createRoom({
-      invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
+      invite: [options.ownerMatrixUserId, this.#botMatrixUserId, ...additionalMembers],
       preset: "trusted_private_chat",
       name: options.roomName
     });
     return room.room_id;
+  }
+
+  public async setRoomAvatar(
+    roomId: string,
+    ghostMatrixUserId: string,
+    avatarBytes: Uint8Array,
+    contentSha256?: string
+  ): Promise<void> {
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    if (intent.uploadContent === undefined || intent.setRoomAvatar === undefined) return;
+    const mimeType = detectImageMimeType(avatarBytes);
+    const ext = mimeType === "image/png" ? "png" : "jpg";
+    const uploaded = await intent.uploadContent(Buffer.from(avatarBytes), {
+      name: `group-avatar.${ext}`,
+      type: mimeType
+    });
+    await intent.setRoomAvatar(
+      roomId,
+      uploaded.content_uri,
+      contentSha256 !== undefined ? { [ROOM_AVATAR_SHA256_CONTENT_KEY]: contentSha256 } : undefined
+    );
+  }
+
+  public async clearRoomAvatar(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    if (intent.setRoomAvatar === undefined) return;
+    // Empty url removes the avatar; the empty hash marks "no avatar" so a restart does not
+    // mistake the cleared state for a never-synced room.
+    await intent.setRoomAvatar(roomId, "", { [ROOM_AVATAR_SHA256_CONTENT_KEY]: "" });
+  }
+
+  public async getRoomAvatarHash(roomId: string, ghostMatrixUserId: string): Promise<string | undefined> {
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    const content = await intent.getRoomAvatarContent?.(roomId).catch(() => undefined);
+    const hash = content?.[ROOM_AVATAR_SHA256_CONTENT_KEY];
+    return typeof hash === "string" ? hash : undefined;
+  }
+
+  public async inviteGhostToRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    // AppService users can join rooms directly — no invite-accept dance needed.
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    // Skip when already joined: a redundant AS join writes a fresh m.room.member event without
+    // a displayname, which surfaces as "changed their display name" noise in clients (the
+    // in-memory member cache is empty after a bridge restart, so the first group message
+    // re-syncs every member).
+    const membership = await intent.getRoomMembership?.(roomId, ghostMatrixUserId).catch(() => undefined);
+    if (membership === "join") {
+      return;
+    }
+    await intent.join?.(roomId);
+  }
+
+  public async kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    // Ghost leaves on its own behalf — no admin rights required.
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    await intent.leave?.(roomId);
   }
 
   public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
@@ -437,8 +518,18 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
+    // Multiple callers run per incoming message (sender path + member sync, per login) — only
+    // write the global profile when the name actually changes. On a cold cache compare against
+    // the server-side profile first so restarts do not re-PUT an unchanged name.
+    if (this.#knownGhostDisplayNames.get(ghostUserId) === displayName) {
+      return;
+    }
     const intent = this.#intents.getIntent(ghostUserId);
-    await intent.setDisplayName?.(displayName);
+    const current = await intent.getProfileInfo?.().catch(() => undefined);
+    if (current?.displayname !== displayName) {
+      await intent.setDisplayName?.(displayName);
+    }
+    this.#knownGhostDisplayNames.set(ghostUserId, displayName);
   }
 
   public async ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void> {
