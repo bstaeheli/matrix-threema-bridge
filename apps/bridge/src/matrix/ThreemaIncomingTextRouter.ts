@@ -6,6 +6,7 @@ import { DuplicatePortalError } from "../storage/portals.js";
 import type { ReactionAction } from "../threema/ThreemaBridgeClient.js";
 import { InMemoryReactionStore, type ReactionStore } from "../storage/reactions.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
+import type { SpaceManager } from "./SpaceManager.js";
 
 export interface ThreemaIncomingTextEvent {
   readonly ownerMatrixUserId: string;
@@ -177,6 +178,8 @@ export interface ThreemaIncomingTextRouterOptions {
   readonly reactions?: ReactionStore;
   /** Go-style template string, e.g. "{{.Name}} (Threema)". Defaults to "{{.Name}}". */
   readonly displaynameTemplate?: string;
+  /** Space manager for filing portal rooms under the login's personal space. */
+  readonly spaces?: SpaceManager;
 }
 
 /**
@@ -224,6 +227,7 @@ export class ThreemaIncomingTextRouter {
   readonly #events: BridgeEventStore;
   readonly #reactions: ReactionStore;
   readonly #displaynameTemplate: string;
+  readonly #spaces: SpaceManager | undefined;
   /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
   readonly #knownDisplayNames = new Map<string, string>();
   /** Cache of last-known avatar hash per ghost user, to avoid redundant uploads within a session. */
@@ -248,6 +252,7 @@ export class ThreemaIncomingTextRouter {
     this.#events = options.events;
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
+    this.#spaces = options.spaces;
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
@@ -797,13 +802,21 @@ export class ThreemaIncomingTextRouter {
       suggestedName: displayName
     });
 
-    return await this.#portals.createPortal({
+    const portal = await this.#portals.createPortal({
       ownerMatrixUserId: event.ownerMatrixUserId,
       loginId: event.loginId,
       threemaConversationId: event.threemaConversationId,
       matrixRoomId: roomId,
       conversationType: "direct"
     });
+    void this.#spaces
+      ?.ensurePortalInSpace({
+        ownerMatrixUserId: event.ownerMatrixUserId,
+        loginId: event.loginId,
+        portalRoomId: roomId
+      })
+      .catch(() => {});
+    return portal;
   }
 
   async #createGroupPortal(event: ThreemaIncomingGroupBaseEvent, remoteUser: RemoteUser): Promise<Portal> {
@@ -837,6 +850,13 @@ export class ThreemaIncomingTextRouter {
       matrixRoomId: roomId,
       conversationType: "group"
     });
+    void this.#spaces
+      ?.ensurePortalInSpace({
+        ownerMatrixUserId: event.ownerMatrixUserId,
+        loginId: event.loginId,
+        portalRoomId: roomId
+      })
+      .catch(() => {});
 
     // Seed in-memory member tracking so the first post-creation message can detect deltas.
     if (event.groupMembers !== undefined && event.groupMembers.length > 0) {

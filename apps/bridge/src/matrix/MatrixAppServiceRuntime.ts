@@ -293,6 +293,8 @@ export interface MatrixAppServiceIntent {
   getRoomMembership?(roomId: string, userId: string): Promise<string | undefined>;
   redactEvent?(roomId: string, eventId: string): Promise<void>;
   sendReadReceipt?(roomId: string, eventId: string): Promise<void>;
+  /** Send a state event with an arbitrary state key (e.g. for m.space.child / m.space.parent). */
+  sendRoomState?(roomId: string, eventType: string, stateKey: string, content: MatrixEventContent): Promise<void>;
 }
 
 export type MatrixEventContent = Readonly<Record<string, unknown>>;
@@ -307,6 +309,7 @@ export interface MatrixCreateRoomOptions {
   readonly is_direct?: boolean;
   readonly preset: "trusted_private_chat";
   readonly name: string;
+  readonly creation_content?: Readonly<Record<string, unknown>>;
 }
 
 export class MatrixAppServiceMessenger implements ManagementMessenger {
@@ -544,6 +547,55 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   public async setRoomName(roomId: string, ghostMatrixUserId: string, name: string): Promise<void> {
     const intent = this.#intents.getIntent(ghostMatrixUserId);
     await intent.setRoomName?.(roomId, name);
+  }
+
+  public async ensureSpaceRoom(options: {
+    readonly name: string;
+    readonly ownerMatrixUserId: string;
+  }): Promise<string> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.createRoom === undefined) {
+      throw new Error("Matrix AppService intent does not support room creation");
+    }
+    const room = await intent.createRoom({
+      invite: [options.ownerMatrixUserId],
+      preset: "trusted_private_chat",
+      name: options.name,
+      creation_content: { type: "m.space" }
+    });
+    return room.room_id;
+  }
+
+  public async addRoomToSpace(options: {
+    readonly spaceRoomId: string;
+    readonly childRoomId: string;
+    readonly via: readonly string[];
+  }): Promise<void> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.sendRoomState === undefined) return;
+    // Only the m.space.child event (in the space room, where the bot is the creator → PL100) is
+    // needed for clients to nest the portal under the space. The reverse m.space.parent back-link
+    // would have to be written *inside the portal room*, where the bot is typically PL0 / not a
+    // member, so it is intentionally omitted (it is optional per the Matrix spec).
+    await intent.sendRoomState(options.spaceRoomId, "m.space.child", options.childRoomId, {
+      via: [...options.via]
+    });
+  }
+
+  public async setSpaceAvatar(spaceRoomId: string, avatarBytes: Uint8Array, contentSha256?: string): Promise<void> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.uploadContent === undefined || intent.setRoomAvatar === undefined) return;
+    const mimeType = detectImageMimeType(avatarBytes);
+    const ext = mimeType === "image/png" ? "png" : "jpg";
+    const uploaded = await intent.uploadContent(Buffer.from(avatarBytes), {
+      name: `space-avatar.${ext}`,
+      type: mimeType
+    });
+    await intent.setRoomAvatar(
+      spaceRoomId,
+      uploaded.content_uri,
+      contentSha256 !== undefined ? { [ROOM_AVATAR_SHA256_CONTENT_KEY]: contentSha256 } : undefined
+    );
   }
 }
 

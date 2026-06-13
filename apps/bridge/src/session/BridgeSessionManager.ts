@@ -51,6 +51,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
         : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
     const session = this.#getOrCreateSession(login);
     await session.start(await this.#keyStoragePasswordForLogin(login));
+    await this.#persistOwnIdentity(login, session).catch(() => {});
     return session.snapshot();
   }
 
@@ -66,6 +67,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     // Start the session (load identity + connect)
     const session = this.#getOrCreateSession(updatedLogin);
     await session.start(await this.#keyStoragePasswordForLogin(updatedLogin));
+    await this.#persistOwnIdentity(updatedLogin, session).catch(() => {});
     return session.snapshot();
   }
 
@@ -216,6 +218,13 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     this.#sessions.set(login.loginId, session);
     return session;
   }
+
+  async #persistOwnIdentity(login: UserLogin, session: UserBridgeSession): Promise<void> {
+    const id = session.ownThreemaIdentity;
+    if (id !== undefined && id !== login.ownThreemaIdentity) {
+      await this.#logins.setOwnThreemaIdentity(login.loginId, id);
+    }
+  }
 }
 
 export class UserBridgeSession {
@@ -223,6 +232,11 @@ export class UserBridgeSession {
   readonly #client: ThreemaBridgeClient;
   #status: UserBridgeSessionStatus = "created";
   #lastError: string | undefined;
+  #ownThreemaIdentity: string | undefined;
+
+  public get ownThreemaIdentity(): string | undefined {
+    return this.#ownThreemaIdentity;
+  }
 
   public constructor(login: UserLogin, client: ThreemaBridgeClient) {
     this.#login = login;
@@ -242,7 +256,8 @@ export class UserBridgeSession {
     this.#lastError = undefined;
     try {
       if (await this.#client.hasIdentity()) {
-        await this.#client.loadExistingIdentity({ keyStoragePassword });
+        const loaded = await this.#client.loadExistingIdentity({ keyStoragePassword });
+        this.#ownThreemaIdentity = loaded.ownThreemaIdentity;
         this.#status = "running";
         return;
       }

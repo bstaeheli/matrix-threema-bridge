@@ -135,6 +135,7 @@ export type CommandResponse<T extends ParentToChildMessage["type"] = ParentToChi
 export interface ReadyEvent {
   readonly kind: "event";
   readonly type: "ready";
+  readonly ownThreemaIdentity?: string;
 }
 
 export interface IncomingMessageEvent {

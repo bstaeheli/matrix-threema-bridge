@@ -149,6 +149,18 @@ export const MIGRATIONS: readonly Migration[] = [
          WHERE matrix_reaction_event_id IS NOT NULL`
       );
     }
+  },
+  {
+    version: 4,
+    name: "add-login-space-and-identity",
+    async up(executor) {
+      // Personal Matrix space per login (#27): persist the login's own Threema ID (resolved at
+      // session load, used to name the space "Threema (XXXXXXXX)") and the space's Matrix room ID
+      // (so the space is reused/repaired across restarts). Separate ALTER statements — SQLite only
+      // adds one column per ALTER TABLE.
+      await executor.run(`ALTER TABLE user_logins ADD COLUMN own_threema_identity TEXT`);
+      await executor.run(`ALTER TABLE user_logins ADD COLUMN space_room_id TEXT`);
+    }
   }
 ];
 

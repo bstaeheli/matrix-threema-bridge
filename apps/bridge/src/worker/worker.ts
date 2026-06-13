@@ -303,8 +303,8 @@ async function bootstrap(): Promise<void> {
 
   // Perform the single load for load-mode. One child = one login.
   try {
-    await client.loadExistingIdentity({ keyStoragePassword });
-    send({ kind: "event", type: "ready" });
+    const loaded = await client.loadExistingIdentity({ keyStoragePassword });
+    send({ kind: "event", type: "ready", ownThreemaIdentity: loaded.ownThreemaIdentity });
     logger.info({ loginId }, "Worker ready");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

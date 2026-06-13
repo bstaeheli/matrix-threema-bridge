@@ -11,8 +11,15 @@ const BASELINE_INDEXES = ["user_logins_owner_idx", "portals_matrix_room_id_idx"]
 const V2_INDEXES = ["events_threema_dedup_idx", "events_matrix_dedup_idx"] as const;
 /** Table introduced by the v3 `reactions-table` migration. */
 const V3_TABLES = ["reactions"] as const;
+/** Columns added to user_logins by the v4 `add-login-space-and-identity` migration. */
+const V4_USER_LOGIN_COLUMNS = ["own_threema_identity", "space_room_id"] as const;
 /** The full set of production migration versions currently expected after migrate(). */
-const ALL_VERSIONS = [1, 2, 3] as const;
+const ALL_VERSIONS = [1, 2, 3, 4] as const;
+
+async function columnNames(database: SqlExecutor, table: string): Promise<Set<string>> {
+  const rows = await database.all<{ readonly name: string }>(`PRAGMA table_info(${table})`);
+  return new Set(rows.map((row) => row.name));
+}
 
 async function tableNames(database: SqlExecutor): Promise<Set<string>> {
   const rows = await database.all<{ readonly name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'");
@@ -269,6 +276,56 @@ void test("v2 creates both partial dedup indexes", async () => {
     for (const indexName of V2_INDEXES) {
       assert.ok(indexes.has(indexName), `expected index ${indexName} to exist after v2`);
     }
+  } finally {
+    database.close();
+  }
+});
+
+void test("v4 adds the space + identity columns to user_logins", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    await database.migrate();
+    const columns = await columnNames(database, "user_logins");
+    for (const column of V4_USER_LOGIN_COLUMNS) {
+      assert.ok(columns.has(column), `expected user_logins.${column} to exist after v4`);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+void test("v4 adopts a pre-v4 database and preserves existing login rows", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    // Pre-v4 shape: baseline user_logins (no space/identity columns), with a real row.
+    for (const statement of schemaStatementsFor("sqlite")) {
+      await database.run(statement);
+    }
+    await database.run(
+      "INSERT INTO user_logins (login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?)",
+      [
+        "login-1",
+        "@alice:localhost",
+        "paired",
+        "/profiles/login-1",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z"
+      ]
+    );
+
+    await database.migrate();
+
+    const columns = await columnNames(database, "user_logins");
+    for (const column of V4_USER_LOGIN_COLUMNS) {
+      assert.ok(columns.has(column), `expected user_logins.${column} after adopting + migrating to v4`);
+    }
+    const row = await database.get<{ readonly status: string; readonly space_room_id: string | null }>(
+      "SELECT status, space_room_id FROM user_logins WHERE login_id = ?",
+      ["login-1"]
+    );
+    assert.equal(row?.status, "paired", "existing row must survive the v4 migration");
+    assert.equal(row?.space_room_id, null, "new column defaults to NULL for pre-existing rows");
   } finally {
     database.close();
   }

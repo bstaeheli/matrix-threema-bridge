@@ -55,6 +55,16 @@ const configSchema = z.object({
     // kill-switch if Threema rotates to a certificate whose public key is not yet pinned.
     tls_pinning: z.boolean().default(true)
   }),
+  // Personal Matrix space per Threema login (#27). When enabled (default), the bridge creates a
+  // space per login on first portal creation and files every portal room under it. name_template
+  // supports the {{identity}} placeholder, replaced with the login's own 8-char Threema ID (or
+  // dropped to a bare "Threema" when the ID is not yet known).
+  spaces: z
+    .object({
+      enabled: z.boolean().default(true),
+      name_template: z.string().min(1).default("Threema ({{identity}})")
+    })
+    .default({ enabled: true, name_template: "Threema ({{identity}})" }),
   profiles_dir: z.string().min(1),
   logging: z.object({
     level: z.string().min(1),
