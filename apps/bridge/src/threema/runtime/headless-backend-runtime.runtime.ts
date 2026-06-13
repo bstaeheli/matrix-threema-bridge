@@ -1231,7 +1231,8 @@
         return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
       }
 
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, markConversationRead, backfillMessagesSince };
+      const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, markConversationRead, backfillMessagesSince, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

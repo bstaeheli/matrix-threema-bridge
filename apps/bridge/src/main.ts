@@ -17,6 +17,7 @@ import {
 import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
 import { MembershipCache, runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
 import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
+import { SpaceManager } from "./matrix/SpaceManager.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { GracefulShutdown } from "./session/GracefulShutdown.js";
 import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
@@ -408,7 +409,13 @@ async function main(): Promise<void> {
             await intent.ensureRegistered();
             return await intent.sendEvent(roomId, eventType, content);
           },
-          async createRoom(options: { invite: readonly string[]; is_direct?: boolean; preset: string; name: string }) {
+          async createRoom(options: {
+            invite: readonly string[];
+            is_direct?: boolean;
+            preset: string;
+            name: string;
+            creation_content?: Record<string, unknown>;
+          }) {
             await intent.ensureRegistered();
             return await intent.createRoom({
               createAsClient: true,
@@ -416,7 +423,8 @@ async function main(): Promise<void> {
                 invite: [...options.invite],
                 ...(options.is_direct !== undefined && { is_direct: options.is_direct }),
                 preset: options.preset,
-                name: options.name
+                name: options.name,
+                ...(options.creation_content !== undefined && { creation_content: options.creation_content })
               }
             });
           },
@@ -504,6 +512,15 @@ async function main(): Promise<void> {
           async sendReadReceipt(roomId: string, eventId: string) {
             await intent.ensureRegistered();
             await intent.sendReadReceipt(roomId, eventId);
+          },
+          async sendRoomState(
+            roomId: string,
+            eventType: string,
+            stateKey: string,
+            content: Readonly<Record<string, unknown>>
+          ) {
+            await intent.ensureRegistered();
+            await intent.sendStateEvent(roomId, eventType, stateKey, content);
           }
         };
       }
@@ -515,6 +532,14 @@ async function main(): Promise<void> {
       botMatrixUserId: botUserId
     });
 
+    const spaceManager = new SpaceManager({
+      logins: userLoginStore,
+      rooms: roomService,
+      homeserverDomain: config.homeserver.domain,
+      enabled: config.spaces.enabled,
+      nameTemplate: config.spaces.name_template
+    });
+
     // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
     incomingText = new ThreemaIncomingTextRouter({
       portals: portalStore,
@@ -522,7 +547,8 @@ async function main(): Promise<void> {
       matrixRooms: roomService,
       events: eventStore,
       reactions: reactionStore,
-      displaynameTemplate: config.bridge.displayname_template
+      displaynameTemplate: config.bridge.displayname_template,
+      spaces: spaceManager
     });
 
     // --- Management Commands ---
@@ -782,6 +808,28 @@ async function main(): Promise<void> {
     }
     for (const f of failed) {
       logger.error({ loginId: f.loginId, error: f.lastError }, "Failed to restore Threema session");
+    }
+
+    // --- Backfill: file each login's pre-existing portals into its personal space (#27) ---
+    // Lazy space creation only catches portals created from now on; this pass adopts portals
+    // that already existed (e.g. from before the feature shipped) into the space on boot. The
+    // own Threema ID was persisted by startStoredSessions above, so the space gets named
+    // correctly. Idempotent: SpaceManager reuses a persisted space_room_id and dedups children.
+    if (config.spaces.enabled) {
+      for (const session of running) {
+        void (async () => {
+          const portals = await portalStore.listPortalsForLogin(session.ownerMatrixUserId, session.loginId);
+          for (const portal of portals) {
+            await spaceManager
+              .ensurePortalInSpace({
+                ownerMatrixUserId: session.ownerMatrixUserId,
+                loginId: session.loginId,
+                portalRoomId: portal.matrixRoomId
+              })
+              .catch(() => {});
+          }
+        })().catch(() => {});
+      }
     }
 
     // --- Backfill offline messages for running sessions ---

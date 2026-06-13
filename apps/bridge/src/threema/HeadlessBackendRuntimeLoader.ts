@@ -134,10 +134,12 @@ export class HeadlessBackendRuntimeLoader {
       markConversationRead?: (conversationTag: string) => Promise<void>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
       disconnect?: () => Promise<void>;
+      ownThreemaIdentity?: string;
     };
 
     return {
       profileDir: input.profileDir,
+      ownThreemaIdentity: result.ownThreemaIdentity,
       disconnect: result.disconnect,
       sendTextMessage: result.sendTextMessage,
       sendMediaMessage: result.sendMediaMessage,

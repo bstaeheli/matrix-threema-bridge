@@ -305,6 +305,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               // identity object is only used by callers who need profileDir / disconnect.
               const identity: LoadedThreemaIdentity = {
                 profileDir: this.#profileDir,
+                ownThreemaIdentity: event.ownThreemaIdentity,
                 disconnect: () => this.disconnect()
               };
               settleResolve(identity);

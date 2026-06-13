@@ -1,5 +1,5 @@
 import { createProfileResolver, type ProfileResolver } from "./profile-paths.js";
-import { requireDate, requireString, toIsoTimestamp, type SqlExecutor, type SqlRow } from "./sql.js";
+import { optionalString, requireDate, requireString, toIsoTimestamp, type SqlExecutor, type SqlRow } from "./sql.js";
 import {
   createLoginId,
   type CreateUserLoginInput,
@@ -15,9 +15,14 @@ interface UserLoginRow extends SqlRow {
   readonly owner_matrix_user_id: string;
   readonly status: string;
   readonly profile_dir: string;
+  readonly own_threema_identity: string | null;
+  readonly space_room_id: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
+
+const USER_LOGIN_COLUMNS =
+  "login_id, owner_matrix_user_id, status, profile_dir, own_threema_identity, space_room_id, created_at, updated_at";
 
 export class SqlUserLoginStore implements UserLoginStore {
   readonly #executor: SqlExecutor;
@@ -36,7 +41,7 @@ export class SqlUserLoginStore implements UserLoginStore {
 
   public async getUserLogin(loginId: string): Promise<UserLogin | undefined> {
     const row = await this.#executor.get<UserLoginRow>(
-      `SELECT login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at
+      `SELECT ${USER_LOGIN_COLUMNS}
        FROM user_logins
        WHERE login_id = ?`,
       [loginId]
@@ -46,7 +51,7 @@ export class SqlUserLoginStore implements UserLoginStore {
 
   public async getDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin | undefined> {
     const row = await this.#executor.get<UserLoginRow>(
-      `SELECT login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at
+      `SELECT ${USER_LOGIN_COLUMNS}
        FROM user_logins
        WHERE owner_matrix_user_id = ?
        ORDER BY created_at ASC, login_id ASC
@@ -60,12 +65,12 @@ export class SqlUserLoginStore implements UserLoginStore {
     const rows =
       ownerMatrixUserId === undefined
         ? await this.#executor.all<UserLoginRow>(
-            `SELECT login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at
+            `SELECT ${USER_LOGIN_COLUMNS}
              FROM user_logins
              ORDER BY created_at ASC, login_id ASC`
           )
         : await this.#executor.all<UserLoginRow>(
-            `SELECT login_id, owner_matrix_user_id, status, profile_dir, created_at, updated_at
+            `SELECT ${USER_LOGIN_COLUMNS}
              FROM user_logins
              WHERE owner_matrix_user_id = ?
              ORDER BY created_at ASC, login_id ASC`,
@@ -122,6 +127,38 @@ export class SqlUserLoginStore implements UserLoginStore {
     return { ...existingLogin, status, updatedAt };
   }
 
+  public async setOwnThreemaIdentity(loginId: string, ownThreemaIdentity: string): Promise<UserLogin> {
+    const existingLogin = await this.getUserLogin(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedAt = this.#now();
+    await this.#executor.run(
+      `UPDATE user_logins
+       SET own_threema_identity = ?, updated_at = ?
+       WHERE login_id = ?`,
+      [ownThreemaIdentity, toIsoTimestamp(updatedAt), loginId]
+    );
+    return { ...existingLogin, ownThreemaIdentity, updatedAt };
+  }
+
+  public async setSpaceRoomId(loginId: string, spaceRoomId: string): Promise<UserLogin> {
+    const existingLogin = await this.getUserLogin(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedAt = this.#now();
+    await this.#executor.run(
+      `UPDATE user_logins
+       SET space_room_id = ?, updated_at = ?
+       WHERE login_id = ?`,
+      [spaceRoomId, toIsoTimestamp(updatedAt), loginId]
+    );
+    return { ...existingLogin, spaceRoomId, updatedAt };
+  }
+
   public async deleteUserLogin(loginId: string): Promise<boolean> {
     const existing = await this.getUserLogin(loginId);
     if (existing === undefined) {
@@ -138,6 +175,8 @@ function userLoginFromRow(row: UserLoginRow): UserLogin {
     ownerMatrixUserId: requireString(row, "owner_matrix_user_id"),
     status: parseUserLoginStatus(requireString(row, "status")),
     profileDir: requireString(row, "profile_dir"),
+    ownThreemaIdentity: optionalString(row, "own_threema_identity"),
+    spaceRoomId: optionalString(row, "space_room_id"),
     createdAt: requireDate(row, "created_at"),
     updatedAt: requireDate(row, "updated_at")
   };

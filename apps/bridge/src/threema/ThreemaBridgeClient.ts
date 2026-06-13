@@ -111,6 +111,8 @@ export interface LoadExistingIdentityOptions {
 
 export interface LoadedThreemaIdentity {
   readonly profileDir: string;
+  /** The session's own 8-char Threema ID, when resolvable from the loaded model. */
+  readonly ownThreemaIdentity?: string;
   /** Closes the connection and disables auto-reconnect for this loaded identity. */
   readonly disconnect?: () => Promise<void>;
   readonly sendTextMessage?: (recipientIdentity: string, text: string) => Promise<{ messageId: string }>;

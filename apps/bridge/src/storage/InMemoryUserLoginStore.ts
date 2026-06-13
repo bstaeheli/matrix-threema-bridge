@@ -79,6 +79,28 @@ export class InMemoryUserLoginStore implements UserLoginStore {
     return updatedLogin;
   }
 
+  public async setOwnThreemaIdentity(loginId: string, ownThreemaIdentity: string): Promise<UserLogin> {
+    const existingLogin = this.#logins.get(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedLogin = { ...existingLogin, ownThreemaIdentity, updatedAt: this.#now() };
+    this.#logins.set(loginId, updatedLogin);
+    return updatedLogin;
+  }
+
+  public async setSpaceRoomId(loginId: string, spaceRoomId: string): Promise<UserLogin> {
+    const existingLogin = this.#logins.get(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedLogin = { ...existingLogin, spaceRoomId, updatedAt: this.#now() };
+    this.#logins.set(loginId, updatedLogin);
+    return updatedLogin;
+  }
+
   public async deleteUserLogin(loginId: string): Promise<boolean> {
     return this.#logins.delete(loginId);
   }
