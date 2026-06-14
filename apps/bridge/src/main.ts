@@ -18,6 +18,7 @@ import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServic
 import { MembershipCache, runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
 import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
 import { SpaceManager } from "./matrix/SpaceManager.js";
+import { ManagementRoomManager } from "./matrix/ManagementRoomManager.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { GracefulShutdown } from "./session/GracefulShutdown.js";
 import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
@@ -476,6 +477,24 @@ async function main(): Promise<void> {
               return undefined; // no avatar set yet
             }
           },
+          async getRoomStateContent(roomId: string, eventType: string, stateKey: string) {
+            await intent.ensureRegistered();
+            try {
+              return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, eventType, stateKey)) as
+                | Record<string, unknown>
+                | undefined;
+            } catch {
+              return undefined; // state not set / not readable
+            }
+          },
+          async getJoinedMembers(roomId: string) {
+            await intent.ensureRegistered();
+            try {
+              return await intent.botSdkIntent.underlyingClient.getJoinedRoomMembers(roomId);
+            } catch {
+              return []; // not in the room / unreadable
+            }
+          },
           async invite(roomId: string, target: string) {
             await intent.ensureRegistered();
             await intent.invite(roomId, target);
@@ -538,6 +557,17 @@ async function main(): Promise<void> {
       homeserverDomain: config.homeserver.domain,
       enabled: config.spaces.enabled,
       nameTemplate: config.spaces.name_template
+    });
+
+    // --- Management room provisioning (#43) ---
+    const managementRoomManager = new ManagementRoomManager({
+      logins: userLoginStore,
+      rooms: roomService,
+      messenger,
+      resolveDefaultLoginId: async (ownerMatrixUserId) =>
+        (await sessionManager.getOrCreateDefaultLogin(ownerMatrixUserId)).loginId,
+      roomName: config.bridge.management_room_text.name,
+      welcomeText: config.bridge.management_room_text.welcome
     });
 
     // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
@@ -670,7 +700,8 @@ async function main(): Promise<void> {
       features: {
         reactions: config.bridge.features.reactions,
         readReceipts: config.bridge.features.read_receipts
-      }
+      },
+      managementRooms: managementRoomManager
     });
 
     // --- Start AppService Bridge ---
@@ -685,6 +716,7 @@ async function main(): Promise<void> {
       port: config.appservice.port,
       hostname: config.appservice.hostname,
       isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId,
+      botUserId,
       membershipCache
     });
 
@@ -830,6 +862,16 @@ async function main(): Promise<void> {
           }
         })().catch(() => {});
       }
+    }
+
+    // --- Ensure each running login has an unencrypted management room (#43) ---
+    // New users get one via the invite flow; this pass gives already-paired users (whose original
+    // chat with the bot may be encrypted and unreadable) a usable bridge-owned room on boot.
+    // Idempotent: ManagementRoomManager reuses a persisted, still-usable management_room_id.
+    for (const session of running) {
+      void managementRoomManager
+        .ensureManagementRoom({ ownerMatrixUserId: session.ownerMatrixUserId, loginId: session.loginId })
+        .catch((err) => logger.warn({ err, loginId: session.loginId }, "Failed to ensure management room"));
     }
 
     // --- Backfill offline messages for running sessions ---

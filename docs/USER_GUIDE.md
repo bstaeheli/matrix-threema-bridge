@@ -8,6 +8,10 @@ their Threema account. If you operate the server yourself, set it up first with 
 
 1. Start a direct chat with the bridge bot, `@threemabot:<your-domain>`, in your Matrix
    client. (The localpart is `threemabot` by default; your admin may have changed it.)
+   - Many clients (Element, FluffyChat) **encrypt new DMs by default**. The bridge has no
+     end-to-end encryption yet, so if it lands in an encrypted room it will leave it and
+     invite you to a fresh **unencrypted** management room instead — just accept that invite
+     and continue there. (Don't enable encryption in the management room or portal rooms.)
 2. Send `!threema pair`. The bot replies with a QR code.
 3. In the Threema app on your phone, go to **Settings → Linked Devices → Link new device**
    and scan the QR code.
@@ -42,6 +46,9 @@ Send these in the management room (your DM with `@threemabot`). The default pref
 
 ## Important to know
 
+- **Keep bridge rooms unencrypted.** The bridge has no end-to-end encryption yet, so it
+  cannot read encrypted rooms. The management room and all portal rooms must stay
+  unencrypted; if a room turns on encryption the bot can no longer operate there.
 - **No Perfect Forward Secrecy.** Your contacts will see _"Perfect Forward Secrecy is
   disabled for this chat"_ — inherent to the linked-device model, not a bug. Details and
   advice in [Known limitations](FEATURES.md#known-limitations).

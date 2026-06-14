@@ -48,3 +48,8 @@ typing notifications · Matrix end-to-bridge encryption · Matrix-side double pu
   notice *"Perfect Forward Secrecy is disabled for this chat."* This is an inherent property
   of the multi-device / desktop model, not a defect in this bridge. If PFS matters for a
   conversation, use the Threema mobile app directly.
+- **Bridge rooms must stay unencrypted.** Matrix end-to-bridge encryption is not implemented
+  yet, so the bot cannot read encrypted rooms. Because clients often encrypt new DMs by
+  default, the bridge provisions its own **unencrypted** management room and invites you to
+  it; if the bot is ever dropped into an encrypted room it leaves rather than sitting there
+  silently. Keep the management room and all portal rooms unencrypted.

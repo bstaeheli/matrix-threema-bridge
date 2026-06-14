@@ -1,0 +1,124 @@
+import type { UserLoginStore } from "../storage/user-logins.js";
+import type { ManagementMessenger } from "../management/ManagementCommandHandler.js";
+
+/**
+ * The room operations the management-room provisioning needs. Implemented structurally by
+ * {@link MatrixAppServiceRoomService} — all operations run as the bridge bot.
+ */
+export interface ManagementRoomService {
+  createManagementRoom(options: { readonly name: string; readonly ownerMatrixUserId: string }): Promise<string>;
+  isManagementRoomUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean>;
+  isRoomEncrypted(roomId: string): Promise<boolean>;
+  leaveRoom(roomId: string): Promise<void>;
+  joinRoom(roomId: string): Promise<void>;
+  getJoinedMembers(roomId: string): Promise<readonly string[]>;
+}
+
+export interface ManagementRoomManagerOptions {
+  readonly logins: UserLoginStore;
+  readonly rooms: ManagementRoomService;
+  readonly messenger: ManagementMessenger;
+  /** Resolve (creating if needed) the default login id for an owner — wired to the session manager. */
+  readonly resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
+  readonly roomName: string;
+  readonly welcomeText: string;
+}
+
+/**
+ * Provisions and tracks the bridge-owned, UNENCRYPTED management room per login (#43).
+ *
+ * Clients (Element, FluffyChat) encrypt DMs by default, and the bridge has no E2EE yet (#26), so a
+ * user who simply DMs the bot lands in an encrypted room the bot can never read. To unblock that,
+ * the bridge provisions its own unencrypted management room and invites the owner; the owner just
+ * accepts. The room id is persisted on the login so it is reused (and re-filed into the personal
+ * space) across restarts instead of being recreated.
+ */
+export class ManagementRoomManager {
+  readonly #logins: UserLoginStore;
+  readonly #rooms: ManagementRoomService;
+  readonly #messenger: ManagementMessenger;
+  readonly #resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
+  readonly #roomName: string;
+  readonly #welcomeText: string;
+
+  /** In-progress ensure promises per loginId — de-dupes concurrent provisioning. */
+  readonly #ensuring = new Map<string, Promise<string>>();
+
+  public constructor(options: ManagementRoomManagerOptions) {
+    this.#logins = options.logins;
+    this.#rooms = options.rooms;
+    this.#messenger = options.messenger;
+    this.#resolveDefaultLoginId = options.resolveDefaultLoginId;
+    this.#roomName = options.roomName;
+    this.#welcomeText = options.welcomeText;
+  }
+
+  /**
+   * Ensure the owner has a usable (unencrypted, bot-joined, owner-present) management room, creating
+   * and persisting one if necessary, and return its room id. Idempotent and concurrency-safe.
+   */
+  public async ensureManagementRoom(options: {
+    readonly ownerMatrixUserId: string;
+    readonly loginId?: string;
+  }): Promise<string> {
+    const loginId = options.loginId ?? (await this.#resolveDefaultLoginId(options.ownerMatrixUserId));
+
+    const inflight = this.#ensuring.get(loginId);
+    if (inflight !== undefined) return await inflight;
+
+    const promise = this.#ensure(loginId, options.ownerMatrixUserId).finally(() => {
+      this.#ensuring.delete(loginId);
+    });
+    this.#ensuring.set(loginId, promise);
+    return await promise;
+  }
+
+  async #ensure(loginId: string, ownerMatrixUserId: string): Promise<string> {
+    const login = await this.#logins.getUserLogin(loginId);
+    const existing = login?.managementRoomId;
+    if (existing !== undefined && (await this.#rooms.isManagementRoomUsable(existing, ownerMatrixUserId))) {
+      return existing;
+    }
+
+    const roomId = await this.#rooms.createManagementRoom({ name: this.#roomName, ownerMatrixUserId });
+    await this.#logins.setManagementRoomId(loginId, roomId);
+    await this.#messenger.sendNotice(roomId, this.#welcomeText).catch(() => {});
+    return roomId;
+  }
+
+  /**
+   * Adopt an unencrypted room the owner invited the bot into as their management room (mautrix
+   * behaviour: the DM you start with the bot becomes the management room). Records the id and sends
+   * the welcome only when it is a new room, so a re-invite does not spam the welcome.
+   */
+  public async adoptManagementRoom(options: {
+    readonly ownerMatrixUserId: string;
+    readonly roomId: string;
+    readonly loginId?: string;
+  }): Promise<void> {
+    const loginId = options.loginId ?? (await this.#resolveDefaultLoginId(options.ownerMatrixUserId));
+    const login = await this.#logins.getUserLogin(loginId);
+    if (login?.managementRoomId === options.roomId) return;
+
+    await this.#logins.setManagementRoomId(loginId, options.roomId);
+    await this.#messenger.sendNotice(options.roomId, this.#welcomeText).catch(() => {});
+  }
+
+  // --- Thin pass-throughs so callers only depend on the manager, not the room service. ---
+
+  public async joinRoom(roomId: string): Promise<void> {
+    await this.#rooms.joinRoom(roomId);
+  }
+
+  public async leaveRoom(roomId: string): Promise<void> {
+    await this.#rooms.leaveRoom(roomId);
+  }
+
+  public async isRoomEncrypted(roomId: string): Promise<boolean> {
+    return await this.#rooms.isRoomEncrypted(roomId);
+  }
+
+  public async getJoinedMembers(roomId: string): Promise<readonly string[]> {
+    return await this.#rooms.getJoinedMembers(roomId);
+  }
+}

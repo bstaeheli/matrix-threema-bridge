@@ -13,8 +13,10 @@ const V2_INDEXES = ["events_threema_dedup_idx", "events_matrix_dedup_idx"] as co
 const V3_TABLES = ["reactions"] as const;
 /** Columns added to user_logins by the v4 `add-login-space-and-identity` migration. */
 const V4_USER_LOGIN_COLUMNS = ["own_threema_identity", "space_room_id"] as const;
+/** Column added to user_logins by the v5 `add-login-management-room` migration. */
+const V5_USER_LOGIN_COLUMNS = ["management_room_id"] as const;
 /** The full set of production migration versions currently expected after migrate(). */
-const ALL_VERSIONS = [1, 2, 3, 4] as const;
+const ALL_VERSIONS = [1, 2, 3, 4, 5] as const;
 
 async function columnNames(database: SqlExecutor, table: string): Promise<Set<string>> {
   const rows = await database.all<{ readonly name: string }>(`PRAGMA table_info(${table})`);
@@ -326,6 +328,19 @@ void test("v4 adopts a pre-v4 database and preserves existing login rows", async
     );
     assert.equal(row?.status, "paired", "existing row must survive the v4 migration");
     assert.equal(row?.space_room_id, null, "new column defaults to NULL for pre-existing rows");
+  } finally {
+    database.close();
+  }
+});
+
+void test("v5 adds the management_room_id column to user_logins", async () => {
+  const database = await SqliteBridgeDatabase.open(":memory:");
+  try {
+    await database.migrate();
+    const columns = await columnNames(database, "user_logins");
+    for (const column of V5_USER_LOGIN_COLUMNS) {
+      assert.ok(columns.has(column), `expected user_logins.${column} to exist after v5`);
+    }
   } finally {
     database.close();
   }

@@ -101,6 +101,17 @@ export class InMemoryUserLoginStore implements UserLoginStore {
     return updatedLogin;
   }
 
+  public async setManagementRoomId(loginId: string, managementRoomId: string): Promise<UserLogin> {
+    const existingLogin = this.#logins.get(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedLogin = { ...existingLogin, managementRoomId, updatedAt: this.#now() };
+    this.#logins.set(loginId, updatedLogin);
+    return updatedLogin;
+  }
+
   public async deleteUserLogin(loginId: string): Promise<boolean> {
     return this.#logins.delete(loginId);
   }

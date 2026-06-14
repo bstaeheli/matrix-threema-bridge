@@ -21,6 +21,8 @@ export interface MatrixAppServiceBridgeServerOptions {
   readonly runtime: MatrixAppServiceRuntime;
   /** Returns true if userId is a bridge-managed user (ghost or bot) that should be auto-joined. */
   readonly isBridgeManagedUser?: (userId: string) => boolean;
+  /** The bridge bot's Matrix user id — invites targeting it are routed to management-room handling. */
+  readonly botUserId?: string;
 }
 
 export function createMatrixAppServiceBridgeOptions(options: MatrixAppServiceBridgeServerOptions): BridgeOpts {
@@ -90,10 +92,33 @@ export async function runMatrixAppServiceBridge(
         // Do NOT auto-join real Matrix users — they must accept invites themselves.
         if (event.type === "m.room.member" && event.content["membership"] === "invite" && bridgeRef !== undefined) {
           const target = event.state_key;
+          // A real user inviting the bot → management-room handling (#43): a ghost-sourced invite
+          // (e.g. a portal the ghost just created) is bridge-internal and still auto-joins below.
+          if (
+            target !== undefined &&
+            options.botUserId !== undefined &&
+            target === options.botUserId &&
+            !(options.isBridgeManagedUser?.(event.sender) ?? false)
+          ) {
+            void request.outcomeFrom(
+              options.runtime.handleBotInvite({
+                roomId: event.room_id,
+                inviter: event.sender,
+                isEncryptedHint: inviteRoomStateHasEncryption(event)
+              })
+            );
+            return;
+          }
           if (target !== undefined && (options.isBridgeManagedUser?.(target) ?? true)) {
             void request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
             return;
           }
+        }
+
+        // A room the bot is in turned on encryption → it can no longer operate there (#43).
+        if (event.type === "m.room.encryption") {
+          void request.outcomeFrom(options.runtime.handleRoomEncryption({ roomId: event.room_id }));
+          return;
         }
 
         const runtimeEvent = toRuntimeEvent(event);
@@ -128,6 +153,18 @@ export async function runMatrixAppServiceBridge(
   await bridge.getIntent().ensureRegistered();
 
   return bridge;
+}
+
+/**
+ * Detect whether the room behind an invite is already encrypted, from the stripped state the
+ * homeserver bundles into the invite (`unsigned.invite_room_state`). When a client creates an
+ * encrypted DM it includes `m.room.encryption` there, letting the bot decline without joining.
+ */
+function inviteRoomStateHasEncryption(event: WeakEvent): boolean {
+  const unsigned = (event as { unsigned?: { invite_room_state?: unknown } }).unsigned;
+  const stripped = unsigned?.invite_room_state;
+  if (!Array.isArray(stripped)) return false;
+  return stripped.some((state) => (state as { type?: unknown })?.type === "m.room.encryption");
 }
 
 function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefined {

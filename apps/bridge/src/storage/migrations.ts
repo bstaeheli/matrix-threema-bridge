@@ -161,6 +161,16 @@ export const MIGRATIONS: readonly Migration[] = [
       await executor.run(`ALTER TABLE user_logins ADD COLUMN own_threema_identity TEXT`);
       await executor.run(`ALTER TABLE user_logins ADD COLUMN space_room_id TEXT`);
     }
+  },
+  {
+    version: 5,
+    name: "add-login-management-room",
+    async up(executor) {
+      // Bridge-provisioned management room per login (#43): persist the Matrix room ID of the
+      // unencrypted management/admin room the bridge creates for each owner, so it is reused and
+      // re-filed into the personal space across restarts instead of being recreated.
+      await executor.run(`ALTER TABLE user_logins ADD COLUMN management_room_id TEXT`);
+    }
   }
 ];
 

@@ -36,7 +36,10 @@ const configSchema = z.object({
     command_prefix: z.string().min(1),
     allowed_users: z.array(z.string().min(1)).optional(),
     management_room_text: z.object({
-      welcome: z.string().min(1)
+      welcome: z.string().min(1),
+      // Display name for the bridge-provisioned management room (#43). Defaults to a sensible label
+      // so existing configs without this key keep working.
+      name: z.string().min(1).default("Threema Bridge")
     }),
     // Feature toggles. Reactions are on by default. Read receipts ("Lesebestätigung") are also on
     // by default (opt-out): Threema's own read-receipt privacy policy still gates what the contact

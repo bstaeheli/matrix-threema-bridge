@@ -17,12 +17,13 @@ interface UserLoginRow extends SqlRow {
   readonly profile_dir: string;
   readonly own_threema_identity: string | null;
   readonly space_room_id: string | null;
+  readonly management_room_id: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
 
 const USER_LOGIN_COLUMNS =
-  "login_id, owner_matrix_user_id, status, profile_dir, own_threema_identity, space_room_id, created_at, updated_at";
+  "login_id, owner_matrix_user_id, status, profile_dir, own_threema_identity, space_room_id, management_room_id, created_at, updated_at";
 
 export class SqlUserLoginStore implements UserLoginStore {
   readonly #executor: SqlExecutor;
@@ -159,6 +160,22 @@ export class SqlUserLoginStore implements UserLoginStore {
     return { ...existingLogin, spaceRoomId, updatedAt };
   }
 
+  public async setManagementRoomId(loginId: string, managementRoomId: string): Promise<UserLogin> {
+    const existingLogin = await this.getUserLogin(loginId);
+    if (existingLogin === undefined) {
+      throw new UserLoginNotFoundError(loginId);
+    }
+
+    const updatedAt = this.#now();
+    await this.#executor.run(
+      `UPDATE user_logins
+       SET management_room_id = ?, updated_at = ?
+       WHERE login_id = ?`,
+      [managementRoomId, toIsoTimestamp(updatedAt), loginId]
+    );
+    return { ...existingLogin, managementRoomId, updatedAt };
+  }
+
   public async deleteUserLogin(loginId: string): Promise<boolean> {
     const existing = await this.getUserLogin(loginId);
     if (existing === undefined) {
@@ -177,6 +194,7 @@ function userLoginFromRow(row: UserLoginRow): UserLogin {
     profileDir: requireString(row, "profile_dir"),
     ownThreemaIdentity: optionalString(row, "own_threema_identity"),
     spaceRoomId: optionalString(row, "space_room_id"),
+    managementRoomId: optionalString(row, "management_room_id"),
     createdAt: requireDate(row, "created_at"),
     updatedAt: requireDate(row, "updated_at")
   };

@@ -11,6 +11,8 @@ export interface UserLogin {
   readonly ownThreemaIdentity?: string;
   /** Matrix room ID of this login's personal space, once created. Undefined until first portal. */
   readonly spaceRoomId?: string;
+  /** Matrix room ID of this login's bridge-provisioned management room (#43). Undefined until created. */
+  readonly managementRoomId?: string;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -30,6 +32,8 @@ export interface UserLoginStore {
   setOwnThreemaIdentity(loginId: string, ownThreemaIdentity: string): Promise<UserLogin>;
   /** Persist the Matrix room ID of this login's personal space. */
   setSpaceRoomId(loginId: string, spaceRoomId: string): Promise<UserLogin>;
+  /** Persist the Matrix room ID of this login's bridge-provisioned management room (#43). */
+  setManagementRoomId(loginId: string, managementRoomId: string): Promise<UserLogin>;
   deleteUserLogin(loginId: string): Promise<boolean>;
 }
 

@@ -4,6 +4,7 @@ import type {
   ManagementMessenger
 } from "../management/ManagementCommandHandler.js";
 import type { AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
+import type { ManagementRoomManager } from "./ManagementRoomManager.js";
 import type {
   EnsureDirectRoomOptions,
   EnsureGroupRoomOptions,
@@ -73,6 +74,8 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly failureMessenger?: ManagementMessenger;
   /** Feature toggles. Both default to enabled when omitted. */
   readonly features?: MatrixAppServiceFeatureFlags;
+  /** Provisions/tracks bridge-owned unencrypted management rooms (#43). Omit to disable handling. */
+  readonly managementRooms?: ManagementRoomManager;
 }
 
 export class MatrixAppServiceRuntime {
@@ -83,6 +86,7 @@ export class MatrixAppServiceRuntime {
   readonly #outgoingText: AppServiceTextMessageRouter;
   readonly #failureMessenger: ManagementMessenger | undefined;
   readonly #features: MatrixAppServiceFeatureFlags;
+  readonly #managementRooms: ManagementRoomManager | undefined;
   /** Per-room debounce of outgoing read receipts (m.receipt fires frequently). */
   readonly #lastReadReceiptAt = new Map<string, number>();
 
@@ -94,6 +98,76 @@ export class MatrixAppServiceRuntime {
     this.#outgoingText = options.outgoingText;
     this.#failureMessenger = options.failureMessenger;
     this.#features = options.features ?? { reactions: true, readReceipts: true };
+    this.#managementRooms = options.managementRooms;
+  }
+
+  /**
+   * A real (non-bridge) user invited the bot into a room (#43). The bridge has no E2EE yet (#26):
+   * - If the room is encrypted, the bot cannot read it — decline (leave) and instead provision a
+   *   fresh UNENCRYPTED management room and invite the owner.
+   * - Otherwise adopt the room as the owner's management room (mautrix behaviour: the DM you start
+   *   with the bot becomes the management room) and welcome them.
+   *
+   * Internal invites (ghost-created portals) are auto-joined by the bridge controller and never
+   * reach here.
+   */
+  public async handleBotInvite(params: {
+    readonly roomId: string;
+    readonly inviter: string;
+    readonly isEncryptedHint: boolean;
+  }): Promise<void> {
+    const mgmt = this.#managementRooms;
+    if (mgmt === undefined) return;
+
+    // Decline invites from users not allowed to use the bridge — never sit in their rooms.
+    if (!(await this.#isAllowedUser(params.inviter))) {
+      await mgmt.leaveRoom(params.roomId).catch(() => {});
+      return;
+    }
+
+    // Encrypted per the invite's stripped state: do not even join — decline and provision instead.
+    if (params.isEncryptedHint) {
+      await mgmt.leaveRoom(params.roomId).catch(() => {});
+      await mgmt.ensureManagementRoom({ ownerMatrixUserId: params.inviter });
+      return;
+    }
+
+    // Looks unencrypted: join, then double-check (encryption may have been enabled post-invite).
+    await mgmt.joinRoom(params.roomId).catch(() => {});
+    if (await mgmt.isRoomEncrypted(params.roomId)) {
+      await mgmt.leaveRoom(params.roomId).catch(() => {});
+      await mgmt.ensureManagementRoom({ ownerMatrixUserId: params.inviter });
+      return;
+    }
+    await mgmt.adoptManagementRoom({ ownerMatrixUserId: params.inviter, roomId: params.roomId });
+  }
+
+  /**
+   * A room the bot is in gained `m.room.encryption` (#43). Portals (rooms with ghost members) are
+   * left alone — there the ghosts bridge, not the bot. For a bot+owner-only room (a management
+   * room) the bot leaves it and re-provisions a fresh unencrypted one for the owner.
+   */
+  public async handleRoomEncryption(params: { readonly roomId: string }): Promise<void> {
+    const mgmt = this.#managementRooms;
+    if (mgmt === undefined) return;
+
+    const members = await mgmt.getJoinedMembers(params.roomId).catch(() => [] as readonly string[]);
+    // A portal carries ghost members — out of scope here; do not disturb it.
+    if (members.some((member) => this.#isGhostUser(member))) return;
+
+    let owner: string | undefined;
+    for (const member of members) {
+      if (member === this.#botUserId) continue;
+      if (await this.#isAllowedUser(member)) {
+        owner = member;
+        break;
+      }
+    }
+
+    await mgmt.leaveRoom(params.roomId).catch(() => {});
+    if (owner !== undefined) {
+      await mgmt.ensureManagementRoom({ ownerMatrixUserId: owner });
+    }
   }
 
   public async handleMatrixEvent(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
@@ -281,6 +355,10 @@ export interface MatrixAppServiceIntent {
   setRoomAvatar?(roomId: string, avatarUrl: string, extraContent?: MatrixEventContent): Promise<void>;
   /** Current m.room.avatar state event content, or undefined when unset/unreadable. */
   getRoomAvatarContent?(roomId: string): Promise<MatrixEventContent | undefined>;
+  /** Arbitrary room state event content, or undefined when unset/unreadable (e.g. m.room.encryption). */
+  getRoomStateContent?(roomId: string, eventType: string, stateKey: string): Promise<MatrixEventContent | undefined>;
+  /** User IDs currently joined to a room, or empty when unreadable. */
+  getJoinedMembers?(roomId: string): Promise<readonly string[]>;
   /** Invite a user to a room. */
   invite?(roomId: string, target: string): Promise<void>;
   /** Kick a user from a room. */
@@ -596,6 +674,69 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       uploaded.content_uri,
       contentSha256 !== undefined ? { [ROOM_AVATAR_SHA256_CONTENT_KEY]: contentSha256 } : undefined
     );
+  }
+
+  // --- Management room (#43) ---
+
+  /**
+   * Create an UNENCRYPTED management room owned by the bot (creator → PL 100) and invite the owner.
+   * The bridge has no E2EE yet (#26), so the management room must never carry m.room.encryption —
+   * we simply never request it (trusted_private_chat does not enable server-side encryption).
+   */
+  public async createManagementRoom(options: {
+    readonly name: string;
+    readonly ownerMatrixUserId: string;
+  }): Promise<string> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.createRoom === undefined) {
+      throw new Error("Matrix AppService intent does not support room creation");
+    }
+    const room = await intent.createRoom({
+      invite: [options.ownerMatrixUserId],
+      is_direct: true,
+      preset: "trusted_private_chat",
+      name: options.name
+    });
+    return room.room_id;
+  }
+
+  /** True if the room carries an m.room.encryption state event (i.e. the bot cannot operate in it). */
+  public async isRoomEncrypted(roomId: string): Promise<boolean> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.getRoomStateContent === undefined) return false;
+    const content = await intent.getRoomStateContent(roomId, "m.room.encryption", "").catch(() => undefined);
+    return content !== undefined;
+  }
+
+  /**
+   * A stored management room is reusable only if it is unencrypted, the bot is joined, and the owner
+   * is still joined or invited. Otherwise the caller provisions a fresh one.
+   */
+  public async isManagementRoomUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (await this.isRoomEncrypted(roomId)) return false;
+    const botMembership = await intent.getRoomMembership?.(roomId, this.#botMatrixUserId).catch(() => undefined);
+    if (botMembership !== "join") return false;
+    const ownerMembership = await intent.getRoomMembership?.(roomId, ownerMatrixUserId).catch(() => undefined);
+    return ownerMembership === "join" || ownerMembership === "invite";
+  }
+
+  /** Bot leaves a room (e.g. to decline/abandon an encrypted room it cannot operate in). */
+  public async leaveRoom(roomId: string): Promise<void> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    await intent.leave?.(roomId);
+  }
+
+  /** Bot joins a room it was invited to (AppService direct join). */
+  public async joinRoom(roomId: string): Promise<void> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    await intent.join?.(roomId);
+  }
+
+  /** User IDs currently joined to a room (used to discover the owner of an existing room). */
+  public async getJoinedMembers(roomId: string): Promise<readonly string[]> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    return (await intent.getJoinedMembers?.(roomId).catch(() => [])) ?? [];
   }
 }
 
