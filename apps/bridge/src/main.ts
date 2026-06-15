@@ -416,6 +416,7 @@ async function main(): Promise<void> {
             preset: string;
             name: string;
             creation_content?: Record<string, unknown>;
+            power_level_content_override?: Record<string, unknown>;
           }) {
             await intent.ensureRegistered();
             return await intent.createRoom({
@@ -425,7 +426,10 @@ async function main(): Promise<void> {
                 ...(options.is_direct !== undefined && { is_direct: options.is_direct }),
                 preset: options.preset,
                 name: options.name,
-                ...(options.creation_content !== undefined && { creation_content: options.creation_content })
+                ...(options.creation_content !== undefined && { creation_content: options.creation_content }),
+                ...(options.power_level_content_override !== undefined && {
+                  power_level_content_override: options.power_level_content_override
+                })
               }
             });
           },
@@ -567,7 +571,9 @@ async function main(): Promise<void> {
       resolveDefaultLoginId: async (ownerMatrixUserId) =>
         (await sessionManager.getOrCreateDefaultLogin(ownerMatrixUserId)).loginId,
       roomName: config.bridge.management_room_text.name,
-      welcomeText: config.bridge.management_room_text.welcome
+      welcomeText: config.bridge.management_room_text.welcome,
+      onManagementRoomReady: ({ ownerMatrixUserId, loginId }) =>
+        spaceManager.ensureManagementRoomInSpace({ ownerMatrixUserId, loginId })
     });
 
     // --- Incoming text router (assigned to the closure variable used by clientFactory) ---
@@ -616,7 +622,7 @@ async function main(): Promise<void> {
           for (const portal of portals) {
             try {
               if (bridgeInstance === undefined) continue;
-              const inviterGhostUserId = ghostUserIdForPortalRepair(
+              const inviterGhostUserId = ghostUserIdForConversation(
                 portal.threemaConversationId,
                 config.homeserver.domain
               );
@@ -652,23 +658,6 @@ async function main(): Promise<void> {
           }
         }
 
-        function ghostUserIdForPortalRepair(
-          threemaConversationId: string,
-          homeserverDomain: string
-        ): string | undefined {
-          if (threemaConversationId.startsWith("contact-")) {
-            return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
-          }
-
-          if (threemaConversationId.startsWith("group-")) {
-            const creatorIdentity = threemaConversationId.slice("group-".length).split("-", 1)[0];
-            return creatorIdentity === undefined || creatorIdentity === ""
-              ? undefined
-              : createGhostMatrixUserId(creatorIdentity, homeserverDomain);
-          }
-
-          return undefined;
-        }
         return { repairedCount };
       }
     });
@@ -852,6 +841,12 @@ async function main(): Promise<void> {
         void (async () => {
           const portals = await portalStore.listPortalsForLogin(session.ownerMatrixUserId, session.loginId);
           for (const portal of portals) {
+            // Back-fill bot power so the m.space.parent write below can succeed in older portals
+            // where the bot is still PL 0 (#44). The portal's creator ghost re-keys the levels.
+            const ghostUserId = ghostUserIdForConversation(portal.threemaConversationId, config.homeserver.domain);
+            if (ghostUserId !== undefined) {
+              await roomService.ensureBotPowerInRoom(portal.matrixRoomId, ghostUserId).catch(() => {});
+            }
             await spaceManager
               .ensurePortalInSpace({
                 ownerMatrixUserId: session.ownerMatrixUserId,
@@ -1051,6 +1046,25 @@ async function main(): Promise<void> {
     bootstrapLogger.error({ err: error }, "Bridge startup failed");
     process.exitCode = 1;
   }
+}
+
+/**
+ * Derive the Matrix ghost user id of the portal "owner" ghost from a stored threema_conversation_id
+ * (`contact-<ID>` → that contact; `group-<CREATOR>-<suffix>` → the group creator). This ghost is the
+ * portal room's creator/admin (PL 100), so it is the intent that can re-key power levels. Returns
+ * undefined for unrecognised ids.
+ */
+function ghostUserIdForConversation(threemaConversationId: string, homeserverDomain: string): string | undefined {
+  if (threemaConversationId.startsWith("contact-")) {
+    return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
+  }
+  if (threemaConversationId.startsWith("group-")) {
+    const creatorIdentity = threemaConversationId.slice("group-".length).split("-", 1)[0];
+    return creatorIdentity === undefined || creatorIdentity === ""
+      ? undefined
+      : createGhostMatrixUserId(creatorIdentity, homeserverDomain);
+  }
+  return undefined;
 }
 
 await main();

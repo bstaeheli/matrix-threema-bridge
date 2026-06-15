@@ -388,6 +388,8 @@ export interface MatrixCreateRoomOptions {
   readonly preset: "trusted_private_chat";
   readonly name: string;
   readonly creation_content?: Readonly<Record<string, unknown>>;
+  /** Overlaid onto the room's initial m.room.power_levels (e.g. to grant the bot PL 100). */
+  readonly power_level_content_override?: Readonly<Record<string, unknown>>;
 }
 
 export class MatrixAppServiceMessenger implements ManagementMessenger {
@@ -455,7 +457,14 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: options.suggestedName
+      name: options.suggestedName,
+      // The ghost stays the creator so the DM still reads as a chat *with the contact*, but the bot
+      // is granted PL 100 so it can write the m.space.parent back-link into the portal (#44). The
+      // ghost (room admin, for name/avatar sync) and owner are kept at 100 too — without an explicit
+      // users map the override would drop the preset's invitee power levels.
+      power_level_content_override: {
+        users: this.#portalPowerUsers([options.ghostMatrixUserId, options.ownerMatrixUserId])
+      }
     });
     return room.room_id;
   }
@@ -470,9 +479,21 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     const room = await ghostIntent.createRoom({
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId, ...additionalMembers],
       preset: "trusted_private_chat",
-      name: options.roomName
+      name: options.roomName,
+      power_level_content_override: {
+        users: this.#portalPowerUsers([options.ghostMatrixUserId, options.ownerMatrixUserId, ...additionalMembers])
+      }
     });
     return room.room_id;
+  }
+
+  /** Power-level users map for a portal: every participant plus the bot at PL 100. */
+  #portalPowerUsers(participants: readonly string[]): Record<string, number> {
+    const users: Record<string, number> = { [this.#botMatrixUserId]: 100 };
+    for (const participant of participants) {
+      users[participant] = 100;
+    }
+    return users;
   }
 
   public async setRoomAvatar(
@@ -651,13 +672,55 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }): Promise<void> {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
     if (intent.sendRoomState === undefined) return;
-    // Only the m.space.child event (in the space room, where the bot is the creator → PL100) is
-    // needed for clients to nest the portal under the space. The reverse m.space.parent back-link
-    // would have to be written *inside the portal room*, where the bot is typically PL0 / not a
-    // member, so it is intentionally omitted (it is optional per the Matrix spec).
+
+    // m.space.child lives in the space room, where the bot is the creator (PL 100). This alone is
+    // enough for clients to nest the child under the space.
     await intent.sendRoomState(options.spaceRoomId, "m.space.child", options.childRoomId, {
       via: [...options.via]
     });
+
+    // m.space.parent is the back-link, written *inside* the child room. The bot now holds PL 100
+    // there (granted at portal creation, or back-filled for existing portals), so it can write it.
+    // Ensure the bot is joined first (portals invite the bot; auto-join is async) — in its own
+    // try/catch so a redundant-join hiccup never skips the parent write.
+    try {
+      await intent.join?.(options.childRoomId);
+    } catch {
+      // Already joined / transient — the parent write below still attempts.
+    }
+    // Best-effort, with one retry: a freshly back-filled power-level grant may not be visible to the
+    // very next write, so retry once before giving up. A failure here must not undo the child wiring.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await intent.sendRoomState(options.childRoomId, "m.space.parent", options.spaceRoomId, {
+          via: [...options.via],
+          canonical: true
+        });
+        return;
+      } catch {
+        if (attempt === 0) await delay(750);
+      }
+    }
+  }
+
+  /**
+   * Back-fill: raise the bridge bot to PL 100 in an existing portal so it can write m.space.parent
+   * (#44). Older portals were created with the bot at PL 0 (added post-hoc via repair-rooms). The
+   * ghost is the room admin (PL 100), so it rewrites m.room.power_levels granting the bot 100.
+   * Idempotent and best-effort.
+   */
+  public async ensureBotPowerInRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
+    const ghostIntent = this.#intents.getIntent(ghostMatrixUserId);
+    if (ghostIntent.getRoomStateContent === undefined || ghostIntent.sendRoomState === undefined) return;
+
+    const current = await ghostIntent.getRoomStateContent(roomId, "m.room.power_levels", "").catch(() => undefined);
+    if (current === undefined) return;
+
+    const users = { ...((current["users"] as Record<string, number> | undefined) ?? {}) };
+    if (users[this.#botMatrixUserId] === 100) return; // already elevated — nothing to do
+
+    users[this.#botMatrixUserId] = 100;
+    await ghostIntent.sendRoomState(roomId, "m.room.power_levels", "", { ...current, users }).catch(() => {});
   }
 
   public async setSpaceAvatar(spaceRoomId: string, avatarBytes: Uint8Array, contentSha256?: string): Promise<void> {
@@ -738,6 +801,10 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
     return (await intent.getJoinedMembers?.(roomId).catch(() => [])) ?? [];
   }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/png" {

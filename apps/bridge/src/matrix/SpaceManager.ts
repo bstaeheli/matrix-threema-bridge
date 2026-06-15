@@ -58,6 +58,36 @@ export class SpaceManager {
     });
   }
 
+  /**
+   * File this login's bridge-provisioned management room (#43) under its personal space, the same
+   * way portals are filed (#44). No-op when spaces are disabled, the space cannot be ensured, or the
+   * login has no management room yet. Idempotent — dedups against the per-login wired-room set.
+   */
+  public async ensureManagementRoomInSpace(options: {
+    readonly ownerMatrixUserId: string;
+    readonly loginId: string;
+  }): Promise<void> {
+    if (!this.#enabled) return;
+
+    const spaceRoomId = await this.#ensureSpace(options.loginId, options.ownerMatrixUserId);
+    if (spaceRoomId === undefined) return;
+
+    const login = await this.#logins.getUserLogin(options.loginId);
+    const managementRoomId = login?.managementRoomId;
+    if (managementRoomId === undefined) return;
+
+    const wired = this.#wiredPortals.get(options.loginId) ?? new Set<string>();
+    if (wired.has(managementRoomId)) return;
+    wired.add(managementRoomId);
+    this.#wiredPortals.set(options.loginId, wired);
+
+    await this.#rooms.addRoomToSpace({
+      spaceRoomId,
+      childRoomId: managementRoomId,
+      via: [this.#homeserverDomain]
+    });
+  }
+
   async #ensureSpace(loginId: string, ownerMatrixUserId: string): Promise<string | undefined> {
     const cached = this.#spaceRoomByLogin.get(loginId);
     if (cached !== undefined) return cached;
