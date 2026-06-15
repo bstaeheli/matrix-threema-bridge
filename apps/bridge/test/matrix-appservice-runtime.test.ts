@@ -280,14 +280,7 @@ void test("dispatches management commands, Matrix text, and incoming Threema tex
       invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "NEWSENDER",
-      power_level_content_override: {
-        users: {
-          "@threema_newsender:localhost": 100,
-          "@alice:localhost": 100,
-          "@bridgebot:localhost": 100
-        }
-      }
+      name: "NEWSENDER"
     }
   ]);
   assert.deepEqual(ghostIntent.sentEvents, [
@@ -383,14 +376,7 @@ void test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeCl
       invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "NEWSENDER",
-      power_level_content_override: {
-        users: {
-          "@threema_newsender:localhost": 100,
-          "@alice:localhost": 100,
-          "@bridgebot:localhost": 100
-        }
-      }
+      name: "NEWSENDER"
     }
   ]);
   assert.deepEqual(ghostIntent.sentEvents, [

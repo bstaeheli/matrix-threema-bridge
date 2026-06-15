@@ -336,14 +336,7 @@ void test("proves G6 multi-user isolation across session ownership, portal routi
       invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "ALICEIN",
-      power_level_content_override: {
-        users: {
-          "@threema_alicein:localhost": 100,
-          "@alice:localhost": 100,
-          "@bridgebot:localhost": 100
-        }
-      }
+      name: "ALICEIN"
     }
   ]);
   assert.deepEqual(bobGhostIntent.createdRooms, [
@@ -351,14 +344,7 @@ void test("proves G6 multi-user isolation across session ownership, portal routi
       invite: ["@bob:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "BOBIN",
-      power_level_content_override: {
-        users: {
-          "@threema_bobin:localhost": 100,
-          "@bob:localhost": 100,
-          "@bridgebot:localhost": 100
-        }
-      }
+      name: "BOBIN"
     }
   ]);
   assert.deepEqual(aliceGhostIntent.sentEvents, [
