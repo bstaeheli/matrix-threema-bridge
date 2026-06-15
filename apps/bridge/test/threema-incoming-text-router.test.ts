@@ -30,6 +30,11 @@ class FakeMatrixRoomService implements MatrixRoomService {
   public readonly clearedRoomAvatars: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
   public readonly invitedGhosts: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
   public readonly kickedGhosts: Array<{ roomId: string; ghostMatrixUserId: string }> = [];
+  public readonly ensuredOwnerInvites: Array<{
+    roomId: string;
+    inviterGhostMatrixUserId: string;
+    ownerMatrixUserId: string;
+  }> = [];
 
   public ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
     this.ensuredRooms.push(options);
@@ -101,6 +106,15 @@ class FakeMatrixRoomService implements MatrixRoomService {
 
   public kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
     this.kickedGhosts.push({ roomId, ghostMatrixUserId });
+    return Promise.resolve();
+  }
+
+  public ensureOwnerInvited(
+    roomId: string,
+    inviterGhostMatrixUserId: string,
+    ownerMatrixUserId: string
+  ): Promise<void> {
+    this.ensuredOwnerInvites.push({ roomId, inviterGhostMatrixUserId, ownerMatrixUserId });
     return Promise.resolve();
   }
 
@@ -208,6 +222,14 @@ void test("reuses an existing portal for subsequent incoming messages", async ()
       { roomId: "!room-1:localhost", text: "second" }
     ]
   );
+  // The reused-portal message re-invites the owner in case they left (#51).
+  assert.deepEqual(matrixRooms.ensuredOwnerInvites, [
+    {
+      roomId: "!room-1:localhost",
+      inviterGhostMatrixUserId: "@threema_echoecho:localhost",
+      ownerMatrixUserId: "@alice:localhost"
+    }
+  ]);
 });
 
 void test("keeps incoming routes isolated by owning Matrix user and login", async () => {

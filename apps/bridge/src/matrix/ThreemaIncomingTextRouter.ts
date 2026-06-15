@@ -91,6 +91,11 @@ export interface MatrixRoomService {
   clearRoomAvatar(roomId: string, ghostMatrixUserId: string): Promise<void>;
   /** Invite a ghost to an existing room (idempotent — no-op if already joined). */
   inviteGhostToRoom(roomId: string, ghostMatrixUserId: string): Promise<void>;
+  /**
+   * Re-invite the portal owner if they have left the room (#51). Best-effort, throttled per room.
+   * The inviterGhost (room creator) issues the invite. No-op when the owner is already joined/invited.
+   */
+  ensureOwnerInvited(roomId: string, inviterGhostMatrixUserId: string, ownerMatrixUserId: string): Promise<void>;
   /** Remove a ghost from a room (they have left the Threema group). Non-fatal if it fails. */
   kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void>;
   /** Send an `m.reaction` (annotation) from a ghost, relating to an existing event. */
@@ -574,8 +579,13 @@ export class ThreemaIncomingTextRouter {
     );
     const portal = existingPortal ?? (await this.#createDirectPortalRecovering(event, remoteUser));
 
-    // Update the DM room name when the contact's display name changes.
+    // Update the DM room name when the contact's display name changes; and re-invite the owner if they
+    // have left the existing portal (#51) so new activity pulls them back in rather than vanishing into
+    // an abandoned room. Both run in the background — never block message delivery.
     if (existingPortal !== undefined) {
+      void this.#matrixRooms
+        .ensureOwnerInvited(portal.matrixRoomId, remoteUser.matrixUserId, event.ownerMatrixUserId)
+        .catch(() => {});
       const cachedName = this.#knownDisplayNames.get(remoteUser.matrixUserId);
       if (cachedName !== formattedDisplayName) {
         await this.#matrixRooms
@@ -645,6 +655,14 @@ export class ThreemaIncomingTextRouter {
     roomAlreadyExisted: boolean,
     event: ThreemaIncomingGroupBaseEvent
   ): Promise<void> {
+    // Re-invite the owner if they have left the existing group portal (#51) so new activity pulls them
+    // back in rather than vanishing into an abandoned room. Best-effort, throttled in the room service.
+    if (roomAlreadyExisted) {
+      await this.#matrixRooms
+        .ensureOwnerInvited(portal.matrixRoomId, ghostMatrixUserId, event.ownerMatrixUserId)
+        .catch(() => {});
+    }
+
     // Group name sync: optimistic update first to prevent concurrent fires from double-renaming.
     const cachedGroupName = this.#knownGroupNames.get(portalKey);
     if (cachedGroupName !== event.groupName) {

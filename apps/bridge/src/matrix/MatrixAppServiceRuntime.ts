@@ -330,6 +330,20 @@ export class MatrixAppServiceRuntime {
 
 const READ_RECEIPT_DEBOUNCE_MS = 1500;
 
+/** Re-invite membership check is done at most once per room per this window (#51). */
+const OWNER_INVITE_CHECK_THROTTLE_MS = 60_000;
+
+/**
+ * True for room versions whose creators hold implicit, immutable power (MSC4291, room v12+). There the
+ * trusted_private_chat preset makes every invitee an additional_creator, so the bot is already supreme
+ * and post-creation power_levels writes naming it would be rejected. Unknown / unstable version strings
+ * are treated as non-privileged (the safe default for the legacy bot-power back-fill).
+ */
+function hasPrivilegedCreator(roomVersion: string): boolean {
+  const numeric = Number.parseInt(roomVersion, 10);
+  return Number.isInteger(numeric) && numeric >= 12 && String(numeric) === roomVersion;
+}
+
 /**
  * Custom field in m.room.avatar content carrying the SHA-256 of the source Threema avatar bytes.
  * Lets the bridge skip re-uploading an unchanged group avatar after a restart (the in-memory
@@ -441,6 +455,8 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #botMatrixUserId: string;
   /** Last display name written per ghost — avoids redundant profile PUTs on every message. */
   readonly #knownGhostDisplayNames = new Map<string, string>();
+  /** Last time the owner's membership was checked per room — throttles the re-invite GET (Part B, #51). */
+  readonly #ownerInviteCheckedAt = new Map<string, number>();
 
   public constructor(options: { readonly intents: MatrixAppServiceIntentProvider; readonly botMatrixUserId: string }) {
     this.#intents = options.intents;
@@ -454,18 +470,17 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
 
     // No power_level_content_override: the trusted_private_chat preset already grants every invitee
-    // (owner + bot) the creator's power level (100). We must NOT hand-roll a users map — the rules for
-    // whether the creator may appear in it are room-version-specific and contradictory across Synapse
+    // (owner + bot) the creator's power level. We must NOT hand-roll a users map at creation — the rules
+    // for whether the creator may appear in it are room-version-specific and contradictory across Synapse
     // configs (v11 requires the creator in users; v12/MSC4291 rejects it as implicitly privileged), so
-    // any explicit map breaks on one or the other. The bot's PL 100 (needed for the m.space.parent
-    // back-link, #44) is then guaranteed version-agnostically via ensureBotPowerInRoom below.
+    // any explicit map breaks on one or the other. The bot's authority for the m.space.parent back-link
+    // (#44) is the creator's PL 100 (v11) or an implicit additional_creator (v12) — both from the preset.
     const room = await ghostIntent.createRoom({
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       is_direct: true,
       preset: "trusted_private_chat",
       name: options.suggestedName
     });
-    await this.ensureBotPowerInRoom(room.room_id, options.ghostMatrixUserId);
     return room.room_id;
   }
 
@@ -476,14 +491,14 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
 
     // See ensureDirectRoom: no power_level_content_override — the preset grants invitees (owner, bot,
-    // additional ghosts) the creator's PL, and the bot's PL 100 is secured via ensureBotPowerInRoom.
+    // additional ghosts) the creator's PL (v11) or makes them additional_creators (v12); either way the
+    // bot has the authority it needs for the m.space.parent back-link (#44).
     const additionalMembers = options.initialMemberGhostUserIds ?? [];
     const room = await ghostIntent.createRoom({
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId, ...additionalMembers],
       preset: "trusted_private_chat",
       name: options.roomName
     });
-    await this.ensureBotPowerInRoom(room.room_id, options.ghostMatrixUserId);
     return room.room_id;
   }
 
@@ -695,14 +710,28 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   /**
-   * Back-fill: raise the bridge bot to PL 100 in an existing portal so it can write m.space.parent
-   * (#44). Older portals were created with the bot at PL 0 (added post-hoc via repair-rooms). The
-   * ghost is the room admin (PL 100), so it rewrites m.room.power_levels granting the bot 100.
+   * Back-fill the bridge bot to PL 100 in a portal so it can write the m.space.parent back-link (#44).
+   * Older portals were created with the bot at PL 0; the creator ghost (room admin) re-keys the levels.
    * Idempotent and best-effort.
+   *
+   * Skipped on room versions with privileged creators (v12+ / MSC4291): there the trusted_private_chat
+   * preset makes every invitee — including the bot — an additional_creator with implicit infinite power,
+   * so the bot is already supreme and MUST NOT appear in content.users (Synapse would reject the write).
+   * On older versions the bot is a normal invitee that the preset already grants the creator's PL 100, so
+   * this only does real work for legacy portals created before the bot was invited at creation.
+   *
+   * (A mautrix-style owner=50 demotion is not attempted: on v12 the owner is likewise an immutable
+   * additional_creator, and on older versions the creator ghost sits at the owner's PL 100 and cannot
+   * demote a same-level user. Strict owner least-privilege would require creating the owner as a normal
+   * member — tracked as a #51 follow-up.)
    */
   public async ensureBotPowerInRoom(roomId: string, ghostMatrixUserId: string): Promise<void> {
     const ghostIntent = this.#intents.getIntent(ghostMatrixUserId);
     if (ghostIntent.getRoomStateContent === undefined || ghostIntent.sendRoomState === undefined) return;
+
+    const createContent = await ghostIntent.getRoomStateContent(roomId, "m.room.create", "").catch(() => undefined);
+    const roomVersion = typeof createContent?.["room_version"] === "string" ? createContent["room_version"] : "1";
+    if (hasPrivilegedCreator(roomVersion)) return; // v12+: the bot is already a supreme additional_creator
 
     const current = await ghostIntent.getRoomStateContent(roomId, "m.room.power_levels", "").catch(() => undefined);
     if (current === undefined) return;
@@ -712,6 +741,31 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
 
     users[this.#botMatrixUserId] = 100;
     await ghostIntent.sendRoomState(roomId, "m.room.power_levels", "", { ...current, users }).catch(() => {});
+  }
+
+  /**
+   * Re-invite the portal owner when they have left the room and new activity arrives (#51). Matches
+   * mautrix: the durable portal↔room mapping is kept and the owner is pulled back into the existing room
+   * (history intact) rather than provisioning a new one. The inviter is the creator ghost (always has
+   * invite power). Throttled per room and best-effort so it never blocks message delivery.
+   */
+  public async ensureOwnerInvited(
+    roomId: string,
+    inviterGhostMatrixUserId: string,
+    ownerMatrixUserId: string
+  ): Promise<void> {
+    const now = Date.now();
+    const last = this.#ownerInviteCheckedAt.get(roomId);
+    if (last !== undefined && now - last < OWNER_INVITE_CHECK_THROTTLE_MS) return;
+    this.#ownerInviteCheckedAt.set(roomId, now);
+
+    const ghostIntent = this.#intents.getIntent(inviterGhostMatrixUserId);
+    if (ghostIntent.getRoomMembership === undefined || ghostIntent.invite === undefined) return;
+
+    const membership = await ghostIntent.getRoomMembership(roomId, ownerMatrixUserId).catch(() => undefined);
+    if (membership === "join" || membership === "invite") return;
+
+    await ghostIntent.invite(roomId, ownerMatrixUserId).catch(() => {});
   }
 
   public async setSpaceAvatar(spaceRoomId: string, avatarBytes: Uint8Array, contentSha256?: string): Promise<void> {

@@ -236,6 +236,42 @@ void test("repairs portal rooms and reports the repaired count", async () => {
   assert.equal(messenger.notices[0]?.body, "✅ Repaired 2 portal room(s) and ensured the bridge bot is present.");
 });
 
+void test("reset-portal in an owned portal room drops the mapping and confirms", async () => {
+  const messenger = new RecordingMessenger();
+  const calls: { matrixUserId: string; roomId: string }[] = [];
+  const handler = new ManagementCommandHandler({
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+    commandPrefix: "!threema",
+    messenger,
+    resetPortalForRoom: (matrixUserId, roomId) => {
+      calls.push({ matrixUserId, roomId });
+      return Promise.resolve(true);
+    }
+  });
+
+  assert.equal(
+    await handler.handle({ body: "reset-portal", roomId: "!portal:localhost", sender: "@alice:localhost" }),
+    true
+  );
+
+  assert.deepEqual(calls, [{ matrixUserId: "@alice:localhost", roomId: "!portal:localhost" }]);
+  assert.match(messenger.notices[0]?.body ?? "", /Portal reset/);
+});
+
+void test("reset-portal outside an owned portal room reports usage", async () => {
+  const messenger = new RecordingMessenger();
+  const handler = new ManagementCommandHandler({
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+    commandPrefix: "!threema",
+    messenger,
+    resetPortalForRoom: () => Promise.resolve(false)
+  });
+
+  await handler.handle({ body: "reset-portal", roomId: "!mgmt:localhost", sender: "@alice:localhost" });
+
+  assert.match(messenger.notices[0]?.body ?? "", /inside one of your own portal rooms/);
+});
+
 void test("reports pairing errors to the management room", async () => {
   const messenger = new RecordingMessenger();
   const errorState: PairingState = {

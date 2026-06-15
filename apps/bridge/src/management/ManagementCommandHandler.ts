@@ -30,6 +30,12 @@ export interface ManagementCommandHandlerOptions {
   readonly onPairingComplete?: (matrixUserId: string) => Promise<void>;
   readonly unpairUser?: (matrixUserId: string) => Promise<boolean>;
   readonly repairRoomsForUser?: (matrixUserId: string) => Promise<{ repairedCount: number }>;
+  /**
+   * Reset the portal for the room the command was sent in (#51): drop the portal↔room mapping so the
+   * next inbound Threema message provisions a fresh room. Returns false when roomId is not one of the
+   * sender's own portal rooms.
+   */
+  readonly resetPortalForRoom?: (matrixUserId: string, roomId: string) => Promise<boolean>;
 }
 
 export interface ManagementUserStatus {
@@ -50,6 +56,7 @@ export class ManagementCommandHandler {
   readonly #onPairingComplete: (matrixUserId: string) => Promise<void>;
   readonly #unpairUser: (matrixUserId: string) => Promise<boolean>;
   readonly #repairRoomsForUser: (matrixUserId: string) => Promise<{ repairedCount: number }>;
+  readonly #resetPortalForRoom: (matrixUserId: string, roomId: string) => Promise<boolean>;
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -62,6 +69,7 @@ export class ManagementCommandHandler {
     this.#onPairingComplete = options.onPairingComplete ?? (() => Promise.resolve());
     this.#unpairUser = options.unpairUser ?? (() => Promise.resolve(false));
     this.#repairRoomsForUser = options.repairRoomsForUser ?? (() => Promise.resolve({ repairedCount: 0 }));
+    this.#resetPortalForRoom = options.resetPortalForRoom ?? (() => Promise.resolve(false));
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -100,6 +108,11 @@ export class ManagementCommandHandler {
       return true;
     }
 
+    if (command === "reset-portal") {
+      await this.#resetPortal(event);
+      return true;
+    }
+
     await this.#messenger.sendNotice(event.roomId, `Unknown command: ${this.#commandPrefix} ${command}`);
     return true;
   }
@@ -118,7 +131,8 @@ export class ManagementCommandHandler {
         `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
         `${this.#commandPrefix} unpair - remove Threema session and login`,
         `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`,
-        `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`
+        `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`,
+        `${this.#commandPrefix} reset-portal - (run inside a portal room) drop it so the next message opens a fresh room`
       ].join("\n")
     );
   }
@@ -158,6 +172,16 @@ export class ManagementCommandHandler {
     }
 
     await this.#messenger.sendNotice(event.roomId, "No Threema login exists to remove.");
+  }
+
+  async #resetPortal(event: ManagementCommandEvent): Promise<void> {
+    const wasReset = await this.#resetPortalForRoom(event.sender, event.roomId);
+    await this.#messenger.sendNotice(
+      event.roomId,
+      wasReset
+        ? "✅ Portal reset. This room is no longer bridged — the next message from this contact will open a fresh room."
+        : "Run `reset-portal` inside one of your own portal rooms to reset it."
+    );
   }
 
   async #repairRooms(event: ManagementCommandEvent): Promise<void> {
@@ -240,5 +264,13 @@ export class ManagementCommandHandler {
     return undefined;
   }
 
-  readonly #knownCommands = new Set(["pair", "help", "status", "stop-pairing", "unpair", "repair-rooms"]);
+  readonly #knownCommands = new Set([
+    "pair",
+    "help",
+    "status",
+    "stop-pairing",
+    "unpair",
+    "repair-rooms",
+    "reset-portal"
+  ]);
 }

@@ -651,6 +651,9 @@ async function main(): Promise<void> {
               } catch (error) {
                 throw inviteError ?? error;
               }
+
+              // Back-fill bot power so it can write m.space.parent in older portals (#44).
+              await roomService.ensureBotPowerInRoom(portal.matrixRoomId, inviterGhostUserId).catch(() => {});
               repairedCount++;
             } catch (err) {
               logger.warn({ err, roomId: portal.matrixRoomId }, "repair-rooms: failed to join room");
@@ -659,6 +662,18 @@ async function main(): Promise<void> {
         }
 
         return { repairedCount };
+      },
+      resetPortalForRoom: async (matrixUserId, roomId) => {
+        const portal = await portalStore.getPortalByMatrixRoomId(roomId);
+        if (portal === undefined || portal.ownerMatrixUserId !== matrixUserId) {
+          return false;
+        }
+        await portalStore.deletePortal(portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId);
+        logger.info(
+          { roomId, loginId: portal.loginId, threemaConversationId: portal.threemaConversationId },
+          "reset-portal: dropped portal mapping; next inbound message will provision a fresh room"
+        );
+        return true;
       }
     });
 

@@ -16,11 +16,14 @@ interface RoomStateCall {
   readonly content: MatrixEventContent;
 }
 
-/** Minimal recording intent — only the methods the space-wiring paths touch. */
+/** Minimal recording intent — only the methods the space-wiring / power-level / re-invite paths touch. */
 class FakeIntent implements MatrixAppServiceIntent {
   public readonly roomState: RoomStateCall[] = [];
   public readonly joined: string[] = [];
+  public readonly invited: Array<{ readonly roomId: string; readonly target: string }> = [];
   public stateContent: Record<string, MatrixEventContent | undefined> = {};
+  /** Membership returned by getRoomMembership, keyed by `${roomId}|${userId}`. */
+  public membership: Record<string, string | undefined> = {};
 
   public sendEvent(): Promise<{ readonly event_id: string }> {
     return Promise.resolve({ event_id: "$evt:localhost" });
@@ -37,6 +40,13 @@ class FakeIntent implements MatrixAppServiceIntent {
   public join(roomId: string): Promise<void> {
     this.joined.push(roomId);
     return Promise.resolve();
+  }
+  public invite(roomId: string, target: string): Promise<void> {
+    this.invited.push({ roomId, target });
+    return Promise.resolve();
+  }
+  public getRoomMembership(roomId: string, userId: string): Promise<string | undefined> {
+    return Promise.resolve(this.membership[`${roomId}|${userId}`]);
   }
   public getRoomStateContent(
     roomId: string,
@@ -85,10 +95,11 @@ void test("addRoomToSpace writes m.space.child in the space and m.space.parent i
   assert.ok(bot.joined.includes("!portal:localhost"), "bot ensure-joins the portal before writing parent");
 });
 
-void test("ensureBotPowerInRoom raises the bot to PL 100 via the ghost, preserving other levels", async () => {
+void test("ensureBotPowerInRoom raises the bot to PL 100 via the ghost on a pre-v12 room, preserving other levels", async () => {
   const intents = new FakeIntentProvider();
   const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
   const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.stateContent["!portal:localhost|m.room.create|"] = { room_version: "11" };
   ghost.stateContent["!portal:localhost|m.room.power_levels|"] = {
     users: { "@threema_echo:localhost": 100, "@alice:localhost": 100 },
     users_default: 0,
@@ -107,10 +118,29 @@ void test("ensureBotPowerInRoom raises the bot to PL 100 via the ghost, preservi
   assert.equal((write?.content as { state_default?: number }).state_default, 50, "other keys preserved");
 });
 
+void test("ensureBotPowerInRoom skips v12 rooms (the bot is already a supreme additional_creator)", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+  const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.stateContent["!portal:localhost|m.room.create|"] = { room_version: "12" };
+  ghost.stateContent["!portal:localhost|m.room.power_levels|"] = {
+    users: { "@threema_echo:localhost": 100 }
+  };
+
+  await rooms.ensureBotPowerInRoom("!portal:localhost", "@threema_echo:localhost");
+
+  assert.equal(
+    ghost.roomState.filter((s) => s.eventType === "m.room.power_levels").length,
+    0,
+    "no write attempted on a room version with privileged creators"
+  );
+});
+
 void test("ensureBotPowerInRoom is a no-op when the bot already holds PL 100", async () => {
   const intents = new FakeIntentProvider();
   const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
   const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.stateContent["!portal:localhost|m.room.create|"] = { room_version: "11" };
   ghost.stateContent["!portal:localhost|m.room.power_levels|"] = {
     users: { "@threema_echo:localhost": 100, [BOT]: 100 }
   };
@@ -122,4 +152,32 @@ void test("ensureBotPowerInRoom is a no-op when the bot already holds PL 100", a
     0,
     "no rewrite when already elevated"
   );
+});
+
+void test("ensureOwnerInvited re-invites the owner when they have left, and is a no-op when joined", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+  const ghost = intents.getIntent("@threema_echo:localhost");
+
+  // Owner has left → ghost re-invites.
+  ghost.membership["!left:localhost|@alice:localhost"] = "leave";
+  await rooms.ensureOwnerInvited("!left:localhost", "@threema_echo:localhost", "@alice:localhost");
+  assert.deepEqual(ghost.invited, [{ roomId: "!left:localhost", target: "@alice:localhost" }]);
+
+  // Owner already joined → no invite, and the throttle prevents a repeat membership check besides.
+  ghost.membership["!joined:localhost|@alice:localhost"] = "join";
+  await rooms.ensureOwnerInvited("!joined:localhost", "@threema_echo:localhost", "@alice:localhost");
+  assert.equal(ghost.invited.length, 1, "no re-invite when the owner is already joined");
+});
+
+void test("ensureOwnerInvited throttles repeated checks for the same room", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+  const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.membership["!room:localhost|@alice:localhost"] = "leave";
+
+  await rooms.ensureOwnerInvited("!room:localhost", "@threema_echo:localhost", "@alice:localhost");
+  await rooms.ensureOwnerInvited("!room:localhost", "@threema_echo:localhost", "@alice:localhost");
+
+  assert.equal(ghost.invited.length, 1, "second call within the throttle window is skipped");
 });
