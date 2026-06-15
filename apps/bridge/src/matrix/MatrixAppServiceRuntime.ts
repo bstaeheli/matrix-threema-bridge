@@ -453,19 +453,19 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       throw new Error("Matrix AppService intent does not support room creation");
     }
 
+    // No power_level_content_override: the trusted_private_chat preset already grants every invitee
+    // (owner + bot) the creator's power level (100). We must NOT hand-roll a users map — the rules for
+    // whether the creator may appear in it are room-version-specific and contradictory across Synapse
+    // configs (v11 requires the creator in users; v12/MSC4291 rejects it as implicitly privileged), so
+    // any explicit map breaks on one or the other. The bot's PL 100 (needed for the m.space.parent
+    // back-link, #44) is then guaranteed version-agnostically via ensureBotPowerInRoom below.
     const room = await ghostIntent.createRoom({
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: options.suggestedName,
-      // The ghost stays the creator so the DM still reads as a chat *with the contact*, but the bot
-      // is granted PL 100 so it can write the m.space.parent back-link into the portal (#44). The
-      // ghost (room admin, for name/avatar sync) and owner are kept at 100 too — without an explicit
-      // users map the override would drop the preset's invitee power levels.
-      power_level_content_override: {
-        users: this.#portalPowerUsers([options.ghostMatrixUserId, options.ownerMatrixUserId])
-      }
+      name: options.suggestedName
     });
+    await this.ensureBotPowerInRoom(room.room_id, options.ghostMatrixUserId);
     return room.room_id;
   }
 
@@ -475,25 +475,16 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       throw new Error("Matrix AppService intent does not support room creation");
     }
 
+    // See ensureDirectRoom: no power_level_content_override — the preset grants invitees (owner, bot,
+    // additional ghosts) the creator's PL, and the bot's PL 100 is secured via ensureBotPowerInRoom.
     const additionalMembers = options.initialMemberGhostUserIds ?? [];
     const room = await ghostIntent.createRoom({
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId, ...additionalMembers],
       preset: "trusted_private_chat",
-      name: options.roomName,
-      power_level_content_override: {
-        users: this.#portalPowerUsers([options.ghostMatrixUserId, options.ownerMatrixUserId, ...additionalMembers])
-      }
+      name: options.roomName
     });
+    await this.ensureBotPowerInRoom(room.room_id, options.ghostMatrixUserId);
     return room.room_id;
-  }
-
-  /** Power-level users map for a portal: every participant plus the bot at PL 100. */
-  #portalPowerUsers(participants: readonly string[]): Record<string, number> {
-    const users: Record<string, number> = { [this.#botMatrixUserId]: 100 };
-    for (const participant of participants) {
-      users[participant] = 100;
-    }
-    return users;
   }
 
   public async setRoomAvatar(
