@@ -22,6 +22,11 @@ export interface ManagementRoomManagerOptions {
   readonly resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
   readonly roomName: string;
   readonly welcomeText: string;
+  /** Called after a management room is created/adopted so it can be filed into the personal space (#44). */
+  readonly onManagementRoomReady?: (options: {
+    readonly ownerMatrixUserId: string;
+    readonly loginId: string;
+  }) => Promise<void>;
 }
 
 /**
@@ -40,6 +45,9 @@ export class ManagementRoomManager {
   readonly #resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
   readonly #roomName: string;
   readonly #welcomeText: string;
+  readonly #onManagementRoomReady:
+    | ((options: { readonly ownerMatrixUserId: string; readonly loginId: string }) => Promise<void>)
+    | undefined;
 
   /** In-progress ensure promises per loginId — de-dupes concurrent provisioning. */
   readonly #ensuring = new Map<string, Promise<string>>();
@@ -51,6 +59,7 @@ export class ManagementRoomManager {
     this.#resolveDefaultLoginId = options.resolveDefaultLoginId;
     this.#roomName = options.roomName;
     this.#welcomeText = options.welcomeText;
+    this.#onManagementRoomReady = options.onManagementRoomReady;
   }
 
   /**
@@ -77,13 +86,20 @@ export class ManagementRoomManager {
     const login = await this.#logins.getUserLogin(loginId);
     const existing = login?.managementRoomId;
     if (existing !== undefined && (await this.#rooms.isManagementRoomUsable(existing, ownerMatrixUserId))) {
+      // Reused across restarts — re-file into the space (idempotent) so the link survives.
+      await this.#fileInSpace(ownerMatrixUserId, loginId);
       return existing;
     }
 
     const roomId = await this.#rooms.createManagementRoom({ name: this.#roomName, ownerMatrixUserId });
     await this.#logins.setManagementRoomId(loginId, roomId);
     await this.#messenger.sendNotice(roomId, this.#welcomeText).catch(() => {});
+    await this.#fileInSpace(ownerMatrixUserId, loginId);
     return roomId;
+  }
+
+  async #fileInSpace(ownerMatrixUserId: string, loginId: string): Promise<void> {
+    await this.#onManagementRoomReady?.({ ownerMatrixUserId, loginId }).catch(() => {});
   }
 
   /**
@@ -102,6 +118,7 @@ export class ManagementRoomManager {
 
     await this.#logins.setManagementRoomId(loginId, options.roomId);
     await this.#messenger.sendNotice(options.roomId, this.#welcomeText).catch(() => {});
+    await this.#fileInSpace(options.ownerMatrixUserId, loginId);
   }
 
   // --- Thin pass-throughs so callers only depend on the manager, not the room service. ---

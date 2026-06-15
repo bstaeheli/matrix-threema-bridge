@@ -129,6 +129,28 @@ void test("coalesces concurrent first-portal calls into a single space creation"
   assert.equal(rooms.addRoomToSpaceCalls.length, 2);
 });
 
+void test("files the login's management room under the space (#44)", async () => {
+  const logins = await seedLogin({ ownThreemaIdentity: "ABCD1234" });
+  await logins.setManagementRoomId(LOGIN, "!mgmt:localhost");
+  const rooms = new FakeSpaceRoomService();
+  const manager = makeManager(logins, rooms);
+
+  await manager.ensureManagementRoomInSpace({ ownerMatrixUserId: OWNER, loginId: LOGIN });
+
+  assert.equal(rooms.addRoomToSpaceCalls.length, 1, "management room filed under the space");
+  assert.equal(rooms.addRoomToSpaceCalls[0]?.childRoomId, "!mgmt:localhost");
+});
+
+void test("does not file a management room when the login has none yet", async () => {
+  const logins = await seedLogin({ ownThreemaIdentity: "ABCD1234" });
+  const rooms = new FakeSpaceRoomService();
+  const manager = makeManager(logins, rooms);
+
+  await manager.ensureManagementRoomInSpace({ ownerMatrixUserId: OWNER, loginId: LOGIN });
+
+  assert.equal(rooms.addRoomToSpaceCalls.length, 0);
+});
+
 void test("ignores a portal for a login that no longer exists", async () => {
   const logins = await seedLogin({ ownThreemaIdentity: "ABCD1234" });
   const rooms = new FakeSpaceRoomService();

@@ -57,14 +57,20 @@ async function seedLogin(managementRoomId?: string): Promise<InMemoryUserLoginSt
   return logins;
 }
 
-function makeManager(logins: InMemoryUserLoginStore, rooms: ManagementRoomService, messenger: ManagementMessenger) {
+function makeManager(
+  logins: InMemoryUserLoginStore,
+  rooms: ManagementRoomService,
+  messenger: ManagementMessenger,
+  onManagementRoomReady?: (o: { ownerMatrixUserId: string; loginId: string }) => Promise<void>
+) {
   return new ManagementRoomManager({
     logins,
     rooms,
     messenger,
     resolveDefaultLoginId: async () => LOGIN,
     roomName: ROOM_NAME,
-    welcomeText: WELCOME
+    welcomeText: WELCOME,
+    onManagementRoomReady
   });
 }
 
@@ -123,6 +129,21 @@ void test("ensureManagementRoom coalesces concurrent calls into a single creatio
 
   assert.equal(a, b, "both callers get the same room");
   assert.equal(rooms.createCalls.length, 1, "only one room is created");
+});
+
+void test("fires onManagementRoomReady after creating and after adopting (to file into the space)", async () => {
+  const logins = await seedLogin();
+  const rooms = new FakeManagementRoomService();
+  const messenger = new RecordingMessenger();
+  const ready: string[] = [];
+  const manager = makeManager(logins, rooms, messenger, async ({ loginId }) => {
+    ready.push(loginId);
+  });
+
+  await manager.ensureManagementRoom({ ownerMatrixUserId: OWNER, loginId: LOGIN });
+  await manager.adoptManagementRoom({ ownerMatrixUserId: OWNER, roomId: "!chat:localhost", loginId: LOGIN });
+
+  assert.deepEqual(ready, [LOGIN, LOGIN], "callback fires for both the created and adopted room");
 });
 
 void test("adoptManagementRoom records a new room once and welcomes, but is a no-op on re-adopt", async () => {

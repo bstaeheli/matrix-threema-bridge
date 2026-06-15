@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  MatrixAppServiceRoomService,
+  type MatrixAppServiceIntent,
+  type MatrixAppServiceIntentProvider,
+  type MatrixEventContent
+} from "../src/matrix/MatrixAppServiceRuntime.js";
+
+const BOT = "@bridgebot:localhost";
+
+interface RoomStateCall {
+  readonly roomId: string;
+  readonly eventType: string;
+  readonly stateKey: string;
+  readonly content: MatrixEventContent;
+}
+
+/** Minimal recording intent — only the methods the space-wiring paths touch. */
+class FakeIntent implements MatrixAppServiceIntent {
+  public readonly roomState: RoomStateCall[] = [];
+  public readonly joined: string[] = [];
+  public stateContent: Record<string, MatrixEventContent | undefined> = {};
+
+  public sendEvent(): Promise<{ readonly event_id: string }> {
+    return Promise.resolve({ event_id: "$evt:localhost" });
+  }
+  public sendRoomState(
+    roomId: string,
+    eventType: string,
+    stateKey: string,
+    content: MatrixEventContent
+  ): Promise<void> {
+    this.roomState.push({ roomId, eventType, stateKey, content });
+    return Promise.resolve();
+  }
+  public join(roomId: string): Promise<void> {
+    this.joined.push(roomId);
+    return Promise.resolve();
+  }
+  public getRoomStateContent(
+    roomId: string,
+    eventType: string,
+    stateKey: string
+  ): Promise<MatrixEventContent | undefined> {
+    return Promise.resolve(this.stateContent[`${roomId}|${eventType}|${stateKey}`]);
+  }
+}
+
+class FakeIntentProvider implements MatrixAppServiceIntentProvider {
+  readonly #intents = new Map<string, FakeIntent>();
+  public getIntent(matrixUserId = BOT): FakeIntent {
+    const existing = this.#intents.get(matrixUserId);
+    if (existing !== undefined) return existing;
+    const intent = new FakeIntent();
+    this.#intents.set(matrixUserId, intent);
+    return intent;
+  }
+}
+
+void test("addRoomToSpace writes m.space.child in the space and m.space.parent in the portal", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+
+  await rooms.addRoomToSpace({
+    spaceRoomId: "!space:localhost",
+    childRoomId: "!portal:localhost",
+    via: ["localhost"]
+  });
+
+  const bot = intents.getIntent(BOT);
+  const child = bot.roomState.find((s) => s.eventType === "m.space.child");
+  const parent = bot.roomState.find((s) => s.eventType === "m.space.parent");
+
+  assert.ok(child, "m.space.child written");
+  assert.equal(child?.roomId, "!space:localhost");
+  assert.equal(child?.stateKey, "!portal:localhost");
+  assert.deepEqual(child?.content, { via: ["localhost"] });
+
+  assert.ok(parent, "m.space.parent written");
+  assert.equal(parent?.roomId, "!portal:localhost", "parent lives inside the portal");
+  assert.equal(parent?.stateKey, "!space:localhost");
+  assert.deepEqual(parent?.content, { via: ["localhost"], canonical: true });
+
+  assert.ok(bot.joined.includes("!portal:localhost"), "bot ensure-joins the portal before writing parent");
+});
+
+void test("ensureBotPowerInRoom raises the bot to PL 100 via the ghost, preserving other levels", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+  const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.stateContent["!portal:localhost|m.room.power_levels|"] = {
+    users: { "@threema_echo:localhost": 100, "@alice:localhost": 100 },
+    users_default: 0,
+    state_default: 50
+  };
+
+  await rooms.ensureBotPowerInRoom("!portal:localhost", "@threema_echo:localhost");
+
+  const write = ghost.roomState.find((s) => s.eventType === "m.room.power_levels");
+  assert.ok(write, "power levels rewritten");
+  assert.deepEqual(write?.content["users"], {
+    "@threema_echo:localhost": 100,
+    "@alice:localhost": 100,
+    [BOT]: 100
+  });
+  assert.equal((write?.content as { state_default?: number }).state_default, 50, "other keys preserved");
+});
+
+void test("ensureBotPowerInRoom is a no-op when the bot already holds PL 100", async () => {
+  const intents = new FakeIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: BOT });
+  const ghost = intents.getIntent("@threema_echo:localhost");
+  ghost.stateContent["!portal:localhost|m.room.power_levels|"] = {
+    users: { "@threema_echo:localhost": 100, [BOT]: 100 }
+  };
+
+  await rooms.ensureBotPowerInRoom("!portal:localhost", "@threema_echo:localhost");
+
+  assert.equal(
+    ghost.roomState.filter((s) => s.eventType === "m.room.power_levels").length,
+    0,
+    "no rewrite when already elevated"
+  );
+});
