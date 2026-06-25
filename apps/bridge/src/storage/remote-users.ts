@@ -64,6 +64,28 @@ export function createGhostMatrixUserId(threemaIdentity: string, homeserverDomai
   return `@threema_${sanitizeLocalpart(threemaIdentity)}:${homeserverDomain}`;
 }
 
+/**
+ * Derive the Matrix ghost user id of the portal "owner" ghost from a stored threema_conversation_id
+ * (`contact-<ID>` → that contact; `group-<CREATOR>-<suffix>` → the group creator). This ghost is the
+ * portal room's creator/admin (PL 100), so it is the intent that can re-key power levels. Returns
+ * undefined for unrecognised ids.
+ */
+export function ghostUserIdForConversation(
+  threemaConversationId: string,
+  homeserverDomain: string
+): string | undefined {
+  if (threemaConversationId.startsWith("contact-")) {
+    return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
+  }
+  if (threemaConversationId.startsWith("group-")) {
+    const creatorIdentity = threemaConversationId.slice("group-".length).split("-", 1)[0];
+    return creatorIdentity === undefined || creatorIdentity === ""
+      ? undefined
+      : createGhostMatrixUserId(creatorIdentity, homeserverDomain);
+  }
+  return undefined;
+}
+
 function remoteUserKey(ownerMatrixUserId: string, loginId: string, threemaIdentity: string): string {
   return `${ownerMatrixUserId}\0${loginId}\0${threemaIdentity}`;
 }

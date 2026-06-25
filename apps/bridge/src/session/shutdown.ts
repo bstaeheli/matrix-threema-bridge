@@ -1,0 +1,96 @@
+import { rm } from "node:fs/promises";
+import process from "node:process";
+import type { Logger } from "pino";
+import type { BridgeInstance } from "../matrix/createDeferredIntentProvider.js";
+import type { BridgeSessionManager } from "./BridgeSessionManager.js";
+import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
+import { GracefulShutdown } from "./GracefulShutdown.js";
+
+export function registerShutdownHandlers(deps: {
+  logger: Logger;
+  bootstrapLogger: Logger;
+  getBridgeInstance: () => BridgeInstance | undefined;
+  database: { close(): void | Promise<void> };
+  sessionManager: BridgeSessionManager;
+  reconnectSupervisor: ReconnectSupervisor;
+  runtimeArtifactDir: () => string | undefined;
+}): void {
+  const {
+    logger,
+    bootstrapLogger,
+    getBridgeInstance,
+    database,
+    sessionManager,
+    reconnectSupervisor,
+    runtimeArtifactDir
+  } = deps;
+
+  const shutdown = new GracefulShutdown();
+  shutdown.addTask({
+    name: "cleanup-runtime-artifact",
+    run: async () => {
+      const artifactDir = runtimeArtifactDir();
+      if (artifactDir !== undefined) {
+        await rm(artifactDir, { recursive: true, force: true });
+      }
+    }
+  });
+  shutdown.addTask({
+    name: "close-database",
+    run: async () => {
+      await database.close();
+    }
+  });
+  shutdown.addTask({
+    name: "stop-threema-sessions",
+    run: async () => {
+      // Cancel pending reconnects first so none fires mid-teardown.
+      reconnectSupervisor.cancelAll();
+      await sessionManager.stopAllSessions();
+    }
+  });
+  shutdown.addTask({
+    name: "close-matrix-listener",
+    run: async () => {
+      await getBridgeInstance()?.close();
+    }
+  });
+
+  const handleShutdownSignal = async (signal: string) => {
+    logger.info({ signal }, "Shutdown signal received");
+    const results = await shutdown.run();
+    for (const result of results) {
+      if (result.ok) {
+        logger.debug({ task: result.taskName }, "Shutdown task completed");
+      } else {
+        logger.error({ task: result.taskName, error: result.error }, "Shutdown task failed");
+      }
+    }
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", () => {
+    void handleShutdownSignal("SIGTERM");
+  });
+  process.on("SIGINT", () => {
+    void handleShutdownSignal("SIGINT");
+  });
+  process.on("SIGABRT", () => {
+    bootstrapLogger.fatal("Process received SIGABRT (WASM abort?)");
+    process.exit(134);
+  });
+  process.on("uncaughtException", (err) => {
+    bootstrapLogger.fatal({ err }, "Uncaught exception");
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    // Non-fatal by design: known Threema connection rejections (Duplicate connection, device
+    // limit, …) are handled and deregistered per session inside the headless runtime. This
+    // global handler only logs genuinely unexpected rejections — killing the process here
+    // would tear down every user's session for a single stray rejection.
+    bootstrapLogger.error({ reason }, "Unhandled rejection in main process");
+  });
+  process.on("exit", (code) => {
+    bootstrapLogger.info({ code }, "Process exiting");
+  });
+}

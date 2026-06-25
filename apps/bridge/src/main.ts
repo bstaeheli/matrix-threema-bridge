@@ -1,105 +1,42 @@
-import { access, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
-import pino, { type Logger } from "pino";
+import { writeFile } from "node:fs/promises";
 import { ZodError } from "zod";
-import { createAllowedUserMatcher, loadConfig, type BridgeConfig } from "./config.js";
-import { BOT_AVATAR_CONTENT_TYPE, BOT_AVATAR_FILENAME, BOT_AVATAR_PNG, BOT_DISPLAY_NAME } from "./botProfile.js";
-import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
-import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
+import { createAllowedUserMatcher, loadConfig } from "./config.js";
+import { createLogger } from "./logging.js";
+import { workspaceRoot, BRIDGE_VERSION, resolveConfigPath, hasArgument, openDatabase } from "./bootstrap.js";
+import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
 import {
   isBridgeGhostUser,
   MatrixAppServiceMessenger,
   MatrixAppServiceRoomService,
   MatrixAppServiceRuntime
 } from "./matrix/MatrixAppServiceRuntime.js";
-import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
 import { MembershipCache, runMatrixAppServiceBridge } from "./matrix/MatrixAppServiceBridgeServer.js";
 import { ThreemaIncomingTextRouter } from "./matrix/ThreemaIncomingTextRouter.js";
 import { SpaceManager } from "./matrix/SpaceManager.js";
 import { ManagementRoomManager } from "./matrix/ManagementRoomManager.js";
+import { createDeferredIntentProvider } from "./matrix/createDeferredIntentProvider.js";
+import type { BridgeInstance } from "./matrix/createDeferredIntentProvider.js";
+import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
+import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
-import { GracefulShutdown } from "./session/GracefulShutdown.js";
-import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
+import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
+import { createClientFactory } from "./session/liveDispatch.js";
+import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
 import { SqlReactionStore } from "./storage/SqlReactionStore.js";
-import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
 import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
-import { createGhostMatrixUserId } from "./storage/remote-users.js";
-import type { SqlExecutor } from "./storage/sql.js";
-import type { ThreemaBridgeClient } from "./threema/ThreemaBridgeClient.js";
+import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
-import { ChildWorkerClient } from "./worker/ChildWorkerClient.js";
-import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
-
-const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
-const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
-
-// Bridge release version, injected at image build time via the BRIDGE_VERSION
-// build-arg/env. Falls back to "dev" for local runs. This is the bridge's own
-// version and is intentionally separate from the Threema client BUILD_VERSION.
-const BRIDGE_VERSION = process.env.BRIDGE_VERSION ?? "dev";
-
-function createLogger(level = "info") {
-  return pino({
-    level,
-    serializers: {
-      err: pino.stdSerializers.err
-    },
-    redact: {
-      paths: [
-        "database.uri",
-        "config.database.uri",
-        "appservice.asToken",
-        "appservice.hsToken",
-        "appservice.as_token",
-        "appservice.hs_token",
-        "config.appservice.as_token",
-        "config.appservice.hs_token",
-        "joinUri",
-        "qrCode.payload",
-        "qrCode.svg",
-        "qrCode.terminal"
-      ],
-      remove: true
-    }
-  });
-}
-
-async function resolveConfigPath(): Promise<string> {
-  if (process.env.BRIDGE_CONFIG !== undefined) {
-    return process.env.BRIDGE_CONFIG;
-  }
-
-  try {
-    await access(defaultConfigPath);
-    return defaultConfigPath;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-  }
-
-  return exampleConfigPath;
-}
-
-function hasArgument(name: string): boolean {
-  return process.argv.includes(name);
-}
-
-async function openDatabase(
-  config: BridgeConfig,
-  logger: Logger
-): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
-  if (config.database.type === "sqlite") {
-    return await SqliteBridgeDatabase.open(config.database.uri);
-  }
-  return await PostgresBridgeDatabase.connect({ connectionString: config.database.uri, logger });
-}
+import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
+import {
+  backfillOfflineMessages,
+  backfillPortalsIntoSpaces,
+  ensureManagementRoomsForRunning
+} from "./startup/backfill.js";
 
 async function main(): Promise<void> {
   const configPath = await resolveConfigPath();
@@ -186,195 +123,12 @@ async function main(): Promise<void> {
     // closure (used only at runtime); assigned right after sessionManager.
     let reconnectSupervisor: ReconnectSupervisor;
 
-    const clientFactory = (login: {
-      profileDir: string;
-      ownerMatrixUserId: string;
-      loginId: string;
-    }): ThreemaBridgeClient =>
-      new ChildWorkerClient({
-        loginId: login.loginId,
-        profileDir: login.profileDir,
-        environment: config.threema.environment,
-        tlsPinning: config.threema.tls_pinning,
-        logger,
-        onIncomingMessage: (message) => {
-          if (message.senderIdentity === undefined) {
-            return;
-          }
-          const isGroup = message.conversationTag.startsWith("group-");
-          if (message.media !== undefined) {
-            if (isGroup && message.groupName !== undefined) {
-              logger.info(
-                {
-                  loginId: login.loginId,
-                  from: message.senderIdentity,
-                  tag: message.conversationTag,
-                  mimeType: message.media.mimeType
-                },
-                "Routing incoming Threema group media to Matrix"
-              );
-              void incomingText
-                .routeIncomingGroupMedia({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaMessageId: message.messageId,
-                  threemaConversationId: message.conversationTag,
-                  senderThreemaIdentity: message.senderIdentity,
-                  senderName: message.senderName,
-                  senderAvatarBytes: message.senderAvatarBytes,
-                  groupName: message.groupName,
-                  groupMembers: message.groupMembers,
-                  groupAvatarBytes: message.groupAvatarBytes,
-                  media: message.media
-                })
-                .catch((error) => {
-                  logger.error(
-                    { err: error, login: login.loginId },
-                    "Failed to route incoming Threema group media to Matrix"
-                  );
-                });
-            } else if (!isGroup) {
-              logger.info(
-                {
-                  loginId: login.loginId,
-                  from: message.senderIdentity,
-                  tag: message.conversationTag,
-                  mimeType: message.media.mimeType
-                },
-                "Routing incoming Threema media to Matrix"
-              );
-              void incomingText
-                .routeIncomingMedia({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaMessageId: message.messageId,
-                  threemaConversationId: message.conversationTag,
-                  senderThreemaIdentity: message.senderIdentity,
-                  senderName: message.senderName,
-                  senderAvatarBytes: message.senderAvatarBytes,
-                  media: message.media
-                })
-                .catch((error) => {
-                  logger.error(
-                    { err: error, login: login.loginId },
-                    "Failed to route incoming Threema media to Matrix"
-                  );
-                });
-            }
-          } else if (message.body !== undefined) {
-            if (isGroup && message.groupName !== undefined) {
-              logger.info(
-                { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
-                "Routing incoming Threema group text to Matrix"
-              );
-              void incomingText
-                .routeIncomingGroupText({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaMessageId: message.messageId,
-                  threemaConversationId: message.conversationTag,
-                  senderThreemaIdentity: message.senderIdentity,
-                  senderName: message.senderName,
-                  senderAvatarBytes: message.senderAvatarBytes,
-                  groupName: message.groupName,
-                  groupMembers: message.groupMembers,
-                  groupAvatarBytes: message.groupAvatarBytes,
-                  text: message.body
-                })
-                .catch((error) => {
-                  logger.error(
-                    { err: error, login: login.loginId },
-                    "Failed to route incoming Threema group text to Matrix"
-                  );
-                });
-            } else if (!isGroup) {
-              logger.info(
-                { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
-                "Routing incoming Threema text to Matrix"
-              );
-              void incomingText
-                .routeIncomingText({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaMessageId: message.messageId,
-                  threemaConversationId: message.conversationTag,
-                  senderThreemaIdentity: message.senderIdentity,
-                  senderName: message.senderName,
-                  senderAvatarBytes: message.senderAvatarBytes,
-                  text: message.body
-                })
-                .catch((error) => {
-                  logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
-                });
-            }
-          } else {
-            logger.warn(
-              {
-                loginId: login.loginId,
-                messageId: message.messageId,
-                tag: message.conversationTag,
-                from: message.senderIdentity,
-                hasBody: message.body !== undefined,
-                hasMedia: message.media !== undefined
-              },
-              "Incoming Threema message dropped (no media, no body)"
-            );
-          }
-        },
-        onIncomingReaction: config.bridge.features.reactions
-          ? (reaction) => {
-              logger.info(
-                {
-                  loginId: login.loginId,
-                  from: reaction.senderIdentity,
-                  tag: reaction.conversationTag,
-                  action: reaction.action
-                },
-                "Routing incoming Threema reaction to Matrix"
-              );
-              void incomingText
-                .routeIncomingReaction({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaConversationId: reaction.conversationTag,
-                  senderThreemaIdentity: reaction.senderIdentity,
-                  targetThreemaMessageId: reaction.targetMessageId,
-                  emoji: reaction.emoji,
-                  action: reaction.action
-                })
-                .catch((error) => {
-                  logger.error(
-                    { err: error, login: login.loginId },
-                    "Failed to route incoming Threema reaction to Matrix"
-                  );
-                });
-            }
-          : undefined,
-        onIncomingReadReceipt: config.bridge.features.read_receipts
-          ? (receipt) => {
-              void incomingText
-                .routeIncomingReadReceipt({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaConversationId: receipt.conversationTag,
-                  threemaMessageId: receipt.messageId
-                })
-                .catch((error) => {
-                  logger.error(
-                    { err: error, login: login.loginId },
-                    "Failed to route incoming Threema read receipt to Matrix"
-                  );
-                });
-            }
-          : undefined,
-        onConnectionError: (error) => {
-          logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — scheduling reconnect");
-          reconnectSupervisor.notifyConnectionLost({
-            ownerMatrixUserId: login.ownerMatrixUserId,
-            loginId: login.loginId
-          });
-        }
-      });
+    const clientFactory = createClientFactory({
+      config,
+      logger,
+      getIncomingText: () => incomingText,
+      getReconnectSupervisor: () => reconnectSupervisor
+    });
 
     const sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
@@ -397,157 +151,9 @@ async function main(): Promise<void> {
     // --- Placeholder intent provider (real intents come from bridge lib) ---
     // We'll use the bridge's getIntent after it starts, but we need the runtime before run()
     // So we use a deferred approach.
-    let bridgeInstance: Awaited<ReturnType<typeof runMatrixAppServiceBridge>> | undefined;
+    let bridgeInstance: BridgeInstance | undefined;
 
-    const deferredIntentProvider = {
-      getIntent(matrixUserId?: string) {
-        if (bridgeInstance === undefined) {
-          throw new Error("Bridge not yet started");
-        }
-        const intent = matrixUserId === undefined ? bridgeInstance.getIntent() : bridgeInstance.getIntent(matrixUserId);
-        return {
-          async sendEvent(roomId: string, eventType: string, content: Record<string, unknown>) {
-            await intent.ensureRegistered();
-            return await intent.sendEvent(roomId, eventType, content);
-          },
-          async createRoom(options: {
-            invite: readonly string[];
-            is_direct?: boolean;
-            preset: string;
-            name: string;
-            creation_content?: Record<string, unknown>;
-            power_level_content_override?: Record<string, unknown>;
-          }) {
-            await intent.ensureRegistered();
-            return await intent.createRoom({
-              createAsClient: true,
-              options: {
-                invite: [...options.invite],
-                ...(options.is_direct !== undefined && { is_direct: options.is_direct }),
-                preset: options.preset,
-                name: options.name,
-                ...(options.creation_content !== undefined && { creation_content: options.creation_content }),
-                ...(options.power_level_content_override !== undefined && {
-                  power_level_content_override: options.power_level_content_override
-                })
-              }
-            });
-          },
-          async uploadContent(data: string | Buffer, opts: { name: string; type: string }) {
-            await intent.ensureRegistered();
-            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
-            const uploaded = await intent.uploadContent(buf, {
-              name: opts.name,
-              type: opts.type
-            });
-            return { content_uri: uploaded };
-          },
-          async register() {
-            // Force a real /register call. The bot's (sender_localpart) intent
-            // is otherwise assumed pre-registered and never actually creates the
-            // user/profile row, which makes later profile writes fail.
-            await intent.ensureRegistered(true);
-          },
-          async setDisplayName(displayName: string) {
-            await intent.ensureRegistered();
-            await intent.setDisplayName(displayName);
-          },
-          async setAvatarUrl(url: string) {
-            await intent.ensureRegistered();
-            await intent.setAvatarUrl(url);
-          },
-          async getProfileInfo() {
-            await intent.ensureRegistered();
-            return await intent.getProfileInfo(intent.userId);
-          },
-          async setRoomName(roomId: string, name: string) {
-            await intent.ensureRegistered();
-            await intent.sendStateEvent(roomId, "m.room.name", "", { name });
-          },
-          async setRoomAvatar(roomId: string, avatarUrl: string, extraContent?: Readonly<Record<string, unknown>>) {
-            await intent.ensureRegistered();
-            // sendStateEvent instead of intent.setRoomAvatar so extraContent (avatar hash) survives.
-            // An empty avatarUrl removes the avatar: per spec the url key is omitted then.
-            const content = avatarUrl === "" ? { ...extraContent } : { url: avatarUrl, ...extraContent };
-            await intent.sendStateEvent(roomId, "m.room.avatar", "", content);
-          },
-          async getRoomAvatarContent(roomId: string) {
-            await intent.ensureRegistered();
-            try {
-              return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, "m.room.avatar", "")) as
-                | Record<string, unknown>
-                | undefined;
-            } catch {
-              return undefined; // no avatar set yet
-            }
-          },
-          async getRoomStateContent(roomId: string, eventType: string, stateKey: string) {
-            await intent.ensureRegistered();
-            try {
-              return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, eventType, stateKey)) as
-                | Record<string, unknown>
-                | undefined;
-            } catch {
-              return undefined; // state not set / not readable
-            }
-          },
-          async getJoinedMembers(roomId: string) {
-            await intent.ensureRegistered();
-            try {
-              return await intent.botSdkIntent.underlyingClient.getJoinedRoomMembers(roomId);
-            } catch {
-              return []; // not in the room / unreadable
-            }
-          },
-          async invite(roomId: string, target: string) {
-            await intent.ensureRegistered();
-            await intent.invite(roomId, target);
-          },
-          async kick(roomId: string, target: string) {
-            await intent.ensureRegistered();
-            await intent.kick(roomId, target);
-          },
-          async join(roomIdOrAlias: string) {
-            await intent.ensureRegistered();
-            await intent.join(roomIdOrAlias);
-          },
-          async leave(roomId: string) {
-            await intent.ensureRegistered();
-            await intent.leave(roomId);
-          },
-          async getRoomMembership(roomId: string, userId: string) {
-            await intent.ensureRegistered();
-            try {
-              const member = (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(
-                roomId,
-                "m.room.member",
-                userId
-              )) as { membership?: string } | undefined;
-              return member?.membership;
-            } catch {
-              return undefined; // not in the room / no state yet — caller decides what to do
-            }
-          },
-          async redactEvent(roomId: string, eventId: string) {
-            await intent.ensureRegistered();
-            await intent.botSdkIntent.underlyingClient.redactEvent(roomId, eventId);
-          },
-          async sendReadReceipt(roomId: string, eventId: string) {
-            await intent.ensureRegistered();
-            await intent.sendReadReceipt(roomId, eventId);
-          },
-          async sendRoomState(
-            roomId: string,
-            eventType: string,
-            stateKey: string,
-            content: Readonly<Record<string, unknown>>
-          ) {
-            await intent.ensureRegistered();
-            await intent.sendStateEvent(roomId, eventType, stateKey, content);
-          }
-        };
-      }
-    };
+    const deferredIntentProvider = createDeferredIntentProvider(() => bridgeInstance);
 
     const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
     const roomService = new MatrixAppServiceRoomService({
@@ -730,31 +336,7 @@ async function main(): Promise<void> {
     );
 
     // --- Pre-warm the appservice-bridge membership cache ---
-    // Intent._ensureJoined issues a raw AS /join the first time each (room, ghost) pair acts
-    // after a restart (the cache starts empty). That redundant join rewrites m.room.member
-    // without displayname/avatar — clients render it as "changed their display name" noise.
-    // Seed every joined ghost/bot membership from homeserver state instead (best-effort).
-    try {
-      const botClient = bridgeInstance.getIntent(botUserId).botSdkIntent.underlyingClient;
-      const joinedRooms = await botClient.getJoinedRooms();
-      let seededMembers = 0;
-      for (const roomId of joinedRooms) {
-        try {
-          const members = await botClient.getJoinedRoomMembers(roomId);
-          for (const userId of members) {
-            if (isGhostUser(userId) || userId === botUserId) {
-              membershipCache.setMemberEntry(roomId, userId, "join", {});
-              seededMembers += 1;
-            }
-          }
-        } catch {
-          // Best-effort per room — a single unreadable room must not block startup.
-        }
-      }
-      logger.info({ rooms: joinedRooms.length, members: seededMembers }, "Pre-warmed AppService membership cache");
-    } catch (error) {
-      logger.warn({ err: error }, "Could not pre-warm AppService membership cache");
-    }
+    await prewarmMembershipCache({ bridgeInstance, membershipCache, isGhostUser, botUserId, logger });
 
     // --- Health endpoint ---
     bridgeInstance.addAppServicePath({
@@ -768,55 +350,7 @@ async function main(): Promise<void> {
     });
 
     // --- Ensure management bot profile (display name + avatar) ---
-    // Applied on every startup so existing installs pick up the bundled avatar
-    // and name on their next restart/upgrade — no operator action required.
-    // Idempotent and leak-free: we read the current profile first and only
-    // write when something is missing or changed, so the bundled icon is
-    // uploaded at most once (not on every restart). Best-effort: a transient
-    // homeserver hiccup here must not prevent the bridge from starting.
-    try {
-      const botIntent = deferredIntentProvider.getIntent(botUserId);
-      const desiredDisplayName = config.appservice.bot_displayname ?? BOT_DISPLAY_NAME;
-
-      // Force-register the bot first. Unlike ghost users, the AS sender is
-      // assumed pre-registered, so its user/profile row is never created — and
-      // a profile write against a missing row fails (Synapse even 500s on it).
-      await botIntent.register();
-
-      // Read the current profile so we only write what's missing/changed. A
-      // homeserver returns 404 when the bot has no profile row yet (fresh
-      // install — the common case): treat that as an empty profile and fall
-      // through to set both fields, rather than aborting the whole step.
-      let currentProfile: { readonly displayname?: string; readonly avatar_url?: string } = {};
-      try {
-        currentProfile = await botIntent.getProfileInfo();
-      } catch (error) {
-        if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
-      }
-
-      if (currentProfile.displayname !== desiredDisplayName) {
-        await botIntent.setDisplayName(desiredDisplayName);
-        logger.info({ displayName: desiredDisplayName }, "Set management bot display name");
-      }
-
-      if (config.appservice.bot_avatar !== undefined) {
-        // Explicit mxc:// override: apply only when it differs from the current avatar.
-        if (currentProfile.avatar_url !== config.appservice.bot_avatar) {
-          await botIntent.setAvatarUrl(config.appservice.bot_avatar);
-          logger.info({ avatarUrl: config.appservice.bot_avatar }, "Set management bot avatar (configured)");
-        }
-      } else if (!currentProfile.avatar_url) {
-        // No override and no avatar yet: upload the bundled Threema icon once.
-        const uploaded = await botIntent.uploadContent(BOT_AVATAR_PNG, {
-          name: BOT_AVATAR_FILENAME,
-          type: BOT_AVATAR_CONTENT_TYPE
-        });
-        await botIntent.setAvatarUrl(uploaded.content_uri);
-        logger.info({ avatarUrl: uploaded.content_uri }, "Set management bot avatar (bundled)");
-      }
-    } catch (error) {
-      logger.warn({ err: error }, "Failed to set management bot profile (continuing without it)");
-    }
+    await ensureBotProfile({ intentProvider: deferredIntentProvider, config, botUserId, logger });
 
     // --- Prebuild the headless runtime artifact once (WI-9) ---
     // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
@@ -853,24 +387,14 @@ async function main(): Promise<void> {
     // correctly. Idempotent: SpaceManager reuses a persisted space_room_id and dedups children.
     if (config.spaces.enabled) {
       for (const session of running) {
-        void (async () => {
-          const portals = await portalStore.listPortalsForLogin(session.ownerMatrixUserId, session.loginId);
-          for (const portal of portals) {
-            // Back-fill bot power so the m.space.parent write below can succeed in older portals
-            // where the bot is still PL 0 (#44). The portal's creator ghost re-keys the levels.
-            const ghostUserId = ghostUserIdForConversation(portal.threemaConversationId, config.homeserver.domain);
-            if (ghostUserId !== undefined) {
-              await roomService.ensureBotPowerInRoom(portal.matrixRoomId, ghostUserId).catch(() => {});
-            }
-            await spaceManager
-              .ensurePortalInSpace({
-                ownerMatrixUserId: session.ownerMatrixUserId,
-                loginId: session.loginId,
-                portalRoomId: portal.matrixRoomId
-              })
-              .catch(() => {});
-          }
-        })().catch(() => {});
+        void backfillPortalsIntoSpaces({
+          session,
+          portalStore,
+          roomService,
+          spaceManager,
+          homeserverDomain: config.homeserver.domain,
+          logger
+        }).catch(() => {});
       }
     }
 
@@ -879,166 +403,23 @@ async function main(): Promise<void> {
     // chat with the bot may be encrypted and unreadable) a usable bridge-owned room on boot.
     // Idempotent: ManagementRoomManager reuses a persisted, still-usable management_room_id.
     for (const session of running) {
-      void managementRoomManager
-        .ensureManagementRoom({ ownerMatrixUserId: session.ownerMatrixUserId, loginId: session.loginId })
-        .catch((err) => logger.warn({ err, loginId: session.loginId }, "Failed to ensure management room"));
+      void ensureManagementRoomsForRunning({ session, managementRoomManager, logger }).catch(() => {});
     }
 
     // --- Backfill offline messages for running sessions ---
     for (const session of running) {
-      void (async () => {
-        try {
-          const client = await sessionManager.getClient(session.ownerMatrixUserId, session.loginId);
-          const anchor = await eventStore.getLatestEventTimestamp(session.ownerMatrixUserId, session.loginId);
-          // Default backfill window: 7 days if no prior events exist
-          const sinceMs = anchor?.getTime() ?? Date.now() - 7 * 24 * 3600 * 1000;
-          const messages = await client.backfillMessagesSince(sinceMs);
-          if (messages.length === 0) return;
-          logger.info({ loginId: session.loginId, count: messages.length }, "Backfilling offline Threema messages");
-          let bridged = 0;
-          for (const msg of messages) {
-            if (msg.senderIdentity === undefined) continue;
-            if (await eventStore.hasEventForThreemaMessage(session.ownerMatrixUserId, session.loginId, msg.messageId))
-              continue;
-            const isGroup = msg.conversationTag.startsWith("group-");
-            try {
-              if (msg.media !== undefined) {
-                if (isGroup && msg.groupName !== undefined) {
-                  await incomingText.routeIncomingGroupMedia({
-                    ownerMatrixUserId: session.ownerMatrixUserId,
-                    loginId: session.loginId,
-                    threemaMessageId: msg.messageId,
-                    threemaConversationId: msg.conversationTag,
-                    senderThreemaIdentity: msg.senderIdentity,
-                    senderName: msg.senderName,
-                    senderAvatarBytes: msg.senderAvatarBytes,
-                    groupName: msg.groupName,
-                    groupMembers: msg.groupMembers,
-                    groupAvatarBytes: msg.groupAvatarBytes,
-                    media: msg.media
-                  });
-                } else if (!isGroup) {
-                  await incomingText.routeIncomingMedia({
-                    ownerMatrixUserId: session.ownerMatrixUserId,
-                    loginId: session.loginId,
-                    threemaMessageId: msg.messageId,
-                    threemaConversationId: msg.conversationTag,
-                    senderThreemaIdentity: msg.senderIdentity,
-                    senderName: msg.senderName,
-                    senderAvatarBytes: msg.senderAvatarBytes,
-                    media: msg.media
-                  });
-                }
-              } else if (msg.body !== undefined) {
-                if (isGroup && msg.groupName !== undefined) {
-                  await incomingText.routeIncomingGroupText({
-                    ownerMatrixUserId: session.ownerMatrixUserId,
-                    loginId: session.loginId,
-                    threemaMessageId: msg.messageId,
-                    threemaConversationId: msg.conversationTag,
-                    senderThreemaIdentity: msg.senderIdentity,
-                    senderName: msg.senderName,
-                    senderAvatarBytes: msg.senderAvatarBytes,
-                    groupName: msg.groupName,
-                    groupMembers: msg.groupMembers,
-                    groupAvatarBytes: msg.groupAvatarBytes,
-                    text: msg.body
-                  });
-                } else if (!isGroup) {
-                  await incomingText.routeIncomingText({
-                    ownerMatrixUserId: session.ownerMatrixUserId,
-                    loginId: session.loginId,
-                    threemaMessageId: msg.messageId,
-                    threemaConversationId: msg.conversationTag,
-                    senderThreemaIdentity: msg.senderIdentity,
-                    senderName: msg.senderName,
-                    senderAvatarBytes: msg.senderAvatarBytes,
-                    text: msg.body
-                  });
-                }
-              }
-              bridged++;
-            } catch (err) {
-              logger.error({ err, loginId: session.loginId, messageId: msg.messageId }, "Backfill routing failed");
-            }
-          }
-          logger.info({ loginId: session.loginId, bridged, total: messages.length }, "Backfill complete");
-        } catch (err) {
-          logger.error({ err, loginId: session.loginId }, "Backfill failed");
-        }
-      })();
+      void backfillOfflineMessages({ session, sessionManager, eventStore, incomingText, logger });
     }
 
     // --- Graceful shutdown ---
-    // Tasks run in reverse add-order (see GracefulShutdown.run), so add them so that the
-    // Matrix HTTP listener closes first (stop accepting new events), then the Threema sessions
-    // disconnect cleanly, then the database closes.
-    const shutdown = new GracefulShutdown();
-    shutdown.addTask({
-      name: "cleanup-runtime-artifact",
-      run: async () => {
-        if (runtimeArtifactDir !== undefined) {
-          await rm(runtimeArtifactDir, { recursive: true, force: true });
-        }
-      }
-    });
-    shutdown.addTask({
-      name: "close-database",
-      run: async () => {
-        await database.close();
-      }
-    });
-    shutdown.addTask({
-      name: "stop-threema-sessions",
-      run: async () => {
-        // Cancel pending reconnects first so none fires mid-teardown.
-        reconnectSupervisor.cancelAll();
-        await sessionManager.stopAllSessions();
-      }
-    });
-    shutdown.addTask({
-      name: "close-matrix-listener",
-      run: async () => {
-        await bridgeInstance?.close();
-      }
-    });
-
-    const handleShutdownSignal = async (signal: string) => {
-      logger.info({ signal }, "Shutdown signal received");
-      const results = await shutdown.run();
-      for (const result of results) {
-        if (result.ok) {
-          logger.debug({ task: result.taskName }, "Shutdown task completed");
-        } else {
-          logger.error({ task: result.taskName, error: result.error }, "Shutdown task failed");
-        }
-      }
-      process.exit(0);
-    };
-
-    process.on("SIGTERM", () => {
-      void handleShutdownSignal("SIGTERM");
-    });
-    process.on("SIGINT", () => {
-      void handleShutdownSignal("SIGINT");
-    });
-    process.on("SIGABRT", () => {
-      bootstrapLogger.fatal("Process received SIGABRT (WASM abort?)");
-      process.exit(134);
-    });
-    process.on("uncaughtException", (err) => {
-      bootstrapLogger.fatal({ err }, "Uncaught exception");
-      process.exit(1);
-    });
-    process.on("unhandledRejection", (reason) => {
-      // Non-fatal by design: known Threema connection rejections (Duplicate connection, device
-      // limit, …) are handled and deregistered per session inside the headless runtime. This
-      // global handler only logs genuinely unexpected rejections — killing the process here
-      // would tear down every user's session for a single stray rejection.
-      bootstrapLogger.error({ reason }, "Unhandled rejection in main process");
-    });
-    process.on("exit", (code) => {
-      bootstrapLogger.info({ code }, "Process exiting");
+    registerShutdownHandlers({
+      logger,
+      bootstrapLogger,
+      getBridgeInstance: () => bridgeInstance,
+      database,
+      sessionManager,
+      reconnectSupervisor,
+      runtimeArtifactDir: () => runtimeArtifactDir
     });
 
     logger.info("Matrix-Threema bridge is running");
@@ -1061,25 +442,6 @@ async function main(): Promise<void> {
     bootstrapLogger.error({ err: error }, "Bridge startup failed");
     process.exitCode = 1;
   }
-}
-
-/**
- * Derive the Matrix ghost user id of the portal "owner" ghost from a stored threema_conversation_id
- * (`contact-<ID>` → that contact; `group-<CREATOR>-<suffix>` → the group creator). This ghost is the
- * portal room's creator/admin (PL 100), so it is the intent that can re-key power levels. Returns
- * undefined for unrecognised ids.
- */
-function ghostUserIdForConversation(threemaConversationId: string, homeserverDomain: string): string | undefined {
-  if (threemaConversationId.startsWith("contact-")) {
-    return createGhostMatrixUserId(threemaConversationId.slice("contact-".length), homeserverDomain);
-  }
-  if (threemaConversationId.startsWith("group-")) {
-    const creatorIdentity = threemaConversationId.slice("group-".length).split("-", 1)[0];
-    return creatorIdentity === undefined || creatorIdentity === ""
-      ? undefined
-      : createGhostMatrixUserId(creatorIdentity, homeserverDomain);
-  }
-  return undefined;
 }
 
 await main();
