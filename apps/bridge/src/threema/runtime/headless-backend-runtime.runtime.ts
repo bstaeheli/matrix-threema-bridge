@@ -487,7 +487,10 @@
       const wantsMessages = !!options?.onIncomingMessage;
       const wantsReactions = !!options?.onIncomingReaction;
       const wantsReadReceipts = !!options?.onIncomingReadReceipt;
-      if (!wantsMessages && !wantsReactions && !wantsReadReceipts) return () => {};
+      const wantsEdits = !!options?.onIncomingEdit;
+      const wantsDeletes = !!options?.onIncomingDelete;
+      const wantsStateChanges = wantsReactions || wantsReadReceipts || wantsEdits || wantsDeletes;
+      if (!wantsMessages && !wantsStateChanges) return () => {};
       const DELTA_ADDED = 0; // DeltaUpdateType.ADDED
       const GRACE_MS = 10000;
       // Only watch reactions/read-state on reasonably recent messages so we don't subscribe to the
@@ -504,17 +507,19 @@
       let ownIdentity;
       try { ownIdentity = handle.model.user.identity; } catch {}
 
-      // Per-message dedup state for reaction/read observation.
+      // Per-message dedup state for reaction/read/edit/delete observation.
       const watchedMessageIds = new Set();            // messageId -> subscribed
       const seenReactionKeys = new Map();             // messageId -> Set("senderIdentity|emoji")
       const reportedReadMessageIds = new Set();       // outbound messageIds already reported read
+      const seenEditTimestamps = new Map();           // messageId -> lastEditedAt epoch ms
+      const reportedDeletedMessageIds = new Set();    // inbound messageIds already reported deleted
 
       // Subscribe to a single message store to observe reaction additions/removals and (for outbound
       // messages) the readAt transition. The first subscriber callback is treated as a baseline that
       // seeds current state without emitting, so existing reactions/reads are not re-bridged on
       // (re)start; only subsequent changes are emitted.
       function watchMessage(conversationTag, receiverType, msgStore) {
-        if (disposed || (!wantsReactions && !wantsReadReceipts)) return;
+        if (disposed || !wantsStateChanges) return;
         let msg;
         try { msg = msgStore.get(); } catch { return; }
         const messageId = msg?.view?.id?.toString();
@@ -564,6 +569,70 @@
               options.onIncomingReadReceipt({ conversationTag, messageId });
             }
           }
+        }
+        // --- Inbound edit/delete (remote changed a message they sent to us) ---
+        // Only inbound messages: an outbound message mutating here is the bridge applying a
+        // Matrix→Threema edit/delete, which must not echo back to Matrix.
+        if ((wantsEdits || wantsDeletes) && view.direction !== 1) {
+          const senderIdentity = resolveStateChangeSender(conversationTag, receiverType, m);
+          if (senderIdentity !== undefined) {
+            // Delete: message became a "deleted" model (or carries deletedAt). Report once.
+            const isDeleted = m.type === "deleted" || view.deletedAt !== undefined;
+            if (wantsDeletes && isDeleted) {
+              if (!reportedDeletedMessageIds.has(messageId)) {
+                reportedDeletedMessageIds.add(messageId);
+                if (!isBaseline) {
+                  options.onIncomingDelete({ conversationTag, targetMessageId: messageId, senderIdentity });
+                }
+              }
+            } else if (wantsEdits) {
+              // Edit: lastEditedAt advanced. Seed on baseline; emit on later changes only.
+              const editedAt = view.lastEditedAt?.getTime?.();
+              if (editedAt !== undefined) {
+                const previous = seenEditTimestamps.get(messageId);
+                seenEditTimestamps.set(messageId, editedAt);
+                if (!isBaseline && previous !== editedAt) {
+                  options.onIncomingEdit({
+                    conversationTag,
+                    targetMessageId: messageId,
+                    senderIdentity,
+                    newText: view.text ?? ""
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Emit an inbound delete when a "deleted" model is (re-)added to the conversation set. Only
+      // inbound messages: an outbound deleted model is the bridge applying a Matrix→Threema delete,
+      // which must not echo back. Deduped per message id (shared with the state-change path).
+      function maybeEmitDelete(conversationTag, receiverType, msgStore) {
+        if (!wantsDeletes) return;
+        let m, view;
+        try { m = msgStore.get(); view = m?.view; } catch { return; }
+        if (!view) return;
+        if (m.type !== "deleted" && view.deletedAt === undefined) return;
+        if (view.direction === 1) return; // outbound — bridge's own delete
+        const messageId = view.id?.toString();
+        if (!messageId || reportedDeletedMessageIds.has(messageId)) return;
+        const senderIdentity = resolveStateChangeSender(conversationTag, receiverType, m);
+        if (senderIdentity === undefined) return;
+        reportedDeletedMessageIds.add(messageId);
+        options.onIncomingDelete({ conversationTag, targetMessageId: messageId, senderIdentity });
+      }
+
+      // Resolve the identity of a watched message's sender: the contact for 1:1, the message
+      // sender for groups.
+      function resolveStateChangeSender(conversationTag, receiverType, m) {
+        if (receiverType === 0) {
+          return conversationTag.startsWith("contact-") ? conversationTag.slice(8) : conversationTag;
+        }
+        try {
+          return m.controller.sender().get().view.identity;
+        } catch {
+          return undefined;
         }
       }
 
@@ -654,6 +723,11 @@
           const unsub = messagesSet.delta.subscribe((delta) => {
             if (disposed || !delta || delta[0] !== DELTA_ADDED) return;
             for (const msgStore of (delta[1] ?? [])) {
+              // A delete-for-everyone deactivates the original message store and RE-ADDS a new
+              // "deleted" model to the set (so it arrives here as a DELTA_ADDED, not as a mutation
+              // on the store we per-message subscribe). Detect it before handleNewMessage, which
+              // skips deleted/historical messages.
+              maybeEmitDelete(conversationTag, receiverType, msgStore);
               if (wantsMessages) {
                 void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore)
                   .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
@@ -1228,6 +1302,24 @@
         }
       }
 
+      async function editMessage(conversationTag, targetMessageId, newText) {
+        const conversation = getConversationByTag(conversationTag);
+        const messageStore = conversation.get().controller.getMessage(BigInt(targetMessageId));
+        if (!messageStore) {
+          throw new Error(`Message not found for edit: ${conversationTag}/${targetMessageId}`);
+        }
+        // editMessage.fromLocal exists only on the OUTBOUND controller; the bridge only ever edits
+        // messages it sent, so the resolved message is outbound. Empty text is dropped by the vendor.
+        await messageStore.get().controller.editMessage.fromLocal({ newText, lastEditedAt: new Date() });
+      }
+
+      async function deleteMessage(conversationTag, targetMessageId) {
+        // Delete-for-everyone. markMessageAsDeleted asserts the message is OUTBOUND and guards an
+        // already-deleted message, so redelivery is safe.
+        const conversation = getConversationByTag(conversationTag);
+        await conversation.get().controller.markMessageAsDeleted.fromLocal(BigInt(targetMessageId), new Date());
+      }
+
       async function markConversationRead(conversationTag) {
         const conversation = getConversationByTag(conversationTag);
         await conversation.get().controller.read.fromLocal(new Date());
@@ -1239,7 +1331,7 @@
       }
 
       const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, markConversationRead, backfillMessagesSince, ownThreemaIdentity };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, backfillMessagesSince, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

@@ -6,6 +6,10 @@ import path from "node:path";
 import type pino from "pino";
 import type {
   BackfillMessage,
+  DeleteMessageOptions,
+  EditMessageOptions,
+  IncomingThreemaDeleteEvent,
+  IncomingThreemaEditEvent,
   IncomingThreemaMessageEvent,
   IncomingThreemaReactionEvent,
   IncomingThreemaReadReceiptEvent,
@@ -25,7 +29,9 @@ import type {
   BackfillCommand,
   ChildEvent,
   ChildToParentMessage,
+  DeleteMessageCommand,
   DisconnectCommand,
+  EditMessageCommand,
   MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
@@ -130,6 +136,8 @@ export interface ChildWorkerClientOptions {
   readonly tlsPinning?: boolean;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
+  readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
   readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly logger?: pino.Logger;
@@ -192,6 +200,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #tlsPinning: boolean;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingEdit: ((edit: IncomingThreemaEditEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingDelete: ((deletion: IncomingThreemaDeleteEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #logger: pino.Logger | undefined;
@@ -216,6 +226,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#tlsPinning = options.tlsPinning ?? true;
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onIncomingEdit = options.onIncomingEdit;
+    this.#onIncomingDelete = options.onIncomingDelete;
     this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
     this.#onConnectionError = options.onConnectionError;
     this.#logger = options.logger;
@@ -325,6 +337,14 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               void this.#onIncomingReaction?.(event.event);
               break;
 
+            case "incomingEdit":
+              void this.#onIncomingEdit?.(event.event);
+              break;
+
+            case "incomingDelete":
+              void this.#onIncomingDelete?.(event.event);
+              break;
+
             case "incomingReadReceipt":
               void this.#onIncomingReadReceipt?.(event.event);
               break;
@@ -424,6 +444,22 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       return Promise.reject(this.#notLoadedError());
     }
     return endpoint.request<SendReactionCommand>({ type: "sendReaction", options });
+  }
+
+  public editMessage(options: EditMessageOptions): Promise<void> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<EditMessageCommand>({ type: "editMessage", options });
+  }
+
+  public deleteMessage(options: DeleteMessageOptions): Promise<void> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<DeleteMessageCommand>({ type: "deleteMessage", options });
   }
 
   public markRead(options: MarkReadOptions): Promise<void> {

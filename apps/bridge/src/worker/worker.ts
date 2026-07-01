@@ -3,7 +3,9 @@ import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import type {
   BackfillCommand,
   ChildToParentMessage,
+  DeleteMessageCommand,
   DisconnectCommand,
+  EditMessageCommand,
   HasIdentityCommand,
   LoadCommand,
   MarkReadCommand,
@@ -92,6 +94,16 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result: undefined });
   }
 
+  async function handleEditMessage(command: EditMessageCommand): Promise<void> {
+    await client.editMessage(command.options);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  async function handleDeleteMessage(command: DeleteMessageCommand): Promise<void> {
+    await client.deleteMessage(command.options);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
   async function handleMarkRead(command: MarkReadCommand): Promise<void> {
     await client.markRead(command.options);
     send({ kind: "response", id: command.id, ok: true, result: undefined });
@@ -136,6 +148,12 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
             break;
           case "sendReaction":
             await handleSendReaction(command);
+            break;
+          case "editMessage":
+            await handleEditMessage(command);
+            break;
+          case "deleteMessage":
+            await handleDeleteMessage(command);
             break;
           case "markRead":
             await handleMarkRead(command);
@@ -263,6 +281,12 @@ async function bootstrap(): Promise<void> {
     },
     onIncomingReaction: (reaction) => {
       send({ kind: "event", type: "incomingReaction", event: reaction });
+    },
+    onIncomingEdit: (edit) => {
+      send({ kind: "event", type: "incomingEdit", event: edit });
+    },
+    onIncomingDelete: (deletion) => {
+      send({ kind: "event", type: "incomingDelete", event: deletion });
     },
     onIncomingReadReceipt: (receipt) => {
       send({ kind: "event", type: "incomingReadReceipt", event: receipt });

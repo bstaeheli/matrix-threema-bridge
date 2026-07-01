@@ -6,6 +6,7 @@ import type {
 import type { AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
 import type { ManagementRoomManager } from "./ManagementRoomManager.js";
 import type {
+  EditTextAsGhostOptions,
   EnsureDirectRoomOptions,
   EnsureGroupRoomOptions,
   MatrixRoomService,
@@ -41,6 +42,8 @@ export interface MatrixAppServiceMessageEvent {
       /** Rich-reply target (nested `m.in_reply_to.event_id`). */
       readonly inReplyToEventId?: string;
     };
+    /** Replacement plain-text body from `m.new_content.body` (present on `m.replace` edits). */
+    readonly newContentBody?: string;
   };
   /** Present on `m.room.redaction` events: the event id being redacted. */
   readonly redacts?: string;
@@ -194,6 +197,13 @@ export class MatrixAppServiceRuntime {
       return await this.#handleRedaction(event);
     }
 
+    // An m.replace edit rides inside an m.room.message; route it as a Threema edit before the
+    // body is treated as a plain message or a management command.
+    const relatesTo = event.content.relatesTo;
+    if (relatesTo?.rel_type === "m.replace" && typeof relatesTo.event_id === "string") {
+      return await this.#handleEdit(event, relatesTo.event_id);
+    }
+
     const body = event.content.body;
     if (typeof body !== "string") {
       return { kind: "ignored", reason: "unsupported-event" };
@@ -281,8 +291,38 @@ export class MatrixAppServiceRuntime {
     return { kind: "matrix-to-threema" };
   }
 
+  async #handleEdit(
+    event: MatrixAppServiceMessageEvent,
+    targetEventId: string
+  ): Promise<MatrixAppServiceRuntimeResult> {
+    // Prefer the clean m.new_content body; fall back to stripping the "* " reply-fallback prefix.
+    const newText = event.content.newContentBody ?? stripEditFallback(event.content.body);
+    if (typeof newText !== "string" || newText.length === 0) {
+      return { kind: "ignored", reason: "unsupported-event" };
+    }
+
+    let routed;
+    try {
+      routed = await this.#outgoingText.routeMatrixEdit({
+        eventId: event.eventId,
+        roomId: event.roomId,
+        sender: event.sender,
+        targetEventId,
+        newText
+      });
+    } catch (error) {
+      await this.#failureMessenger?.sendNotice(event.roomId, `Threema edit failed: ${errorMessage(error)}`);
+      throw error;
+    }
+    return routed.unknownTarget === true
+      ? { kind: "ignored", reason: "unsupported-event" }
+      : { kind: "matrix-to-threema" };
+  }
+
   async #handleRedaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
-    if (!this.#features.reactions || typeof event.redacts !== "string") {
+    // Message deletion works regardless of the reaction toggle; reaction-withdraw is naturally
+    // gated (no reaction is ever recorded when reactions are off).
+    if (typeof event.redacts !== "string") {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
@@ -586,6 +626,21 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     return { matrixEventId: sent.event_id };
   }
 
+  public async editTextAsGhost(options: EditTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
+    // m.replace edit: the fallback body ("* …") shows on clients that don't apply the edit;
+    // m.new_content carries the replacement.
+    const content: Record<string, unknown> = {
+      msgtype: "m.text",
+      body: `* ${options.newText}`,
+      "m.new_content": { msgtype: "m.text", body: options.newText },
+      "m.relates_to": { rel_type: "m.replace", event_id: options.targetEventId }
+    };
+    const sent = await this.#intents
+      .getIntent(options.ghostMatrixUserId)
+      .sendEvent(options.roomId, "m.room.message", content);
+    return { matrixEventId: sent.event_id };
+  }
+
   public async uploadAndSendMediaAsGhost(
     options: SendMediaAsGhostOptions
   ): Promise<{ readonly matrixEventId: string }> {
@@ -883,6 +938,12 @@ function stripReplyFallback(body: string): string {
   while (i < lines.length && lines[i]!.startsWith("> ")) i++;
   if (i < lines.length && lines[i] === "") i++; // drop the separating blank line
   return lines.slice(i).join("\n");
+}
+
+/** Strip the `* ` prefix Matrix clients prepend to an edit's plain-text fallback body. */
+function stripEditFallback(body: string | undefined): string | undefined {
+  if (typeof body !== "string") return undefined;
+  return body.startsWith("* ") ? body.slice(2) : body;
 }
 
 function escapeHtml(value: string): string {

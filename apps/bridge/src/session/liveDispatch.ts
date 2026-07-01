@@ -218,6 +218,41 @@ export function createClientFactory(deps: {
               });
           }
         : undefined,
+      onIncomingEdit: (edit) => {
+        logger.info(
+          { loginId: login.loginId, from: edit.senderIdentity, tag: edit.conversationTag },
+          "Routing incoming Threema edit to Matrix"
+        );
+        void getIncomingText()
+          .routeIncomingEdit({
+            ownerMatrixUserId: login.ownerMatrixUserId,
+            loginId: login.loginId,
+            threemaConversationId: edit.conversationTag,
+            senderThreemaIdentity: edit.senderIdentity,
+            targetThreemaMessageId: edit.targetMessageId,
+            newText: edit.newText
+          })
+          .catch((error) => {
+            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema edit to Matrix");
+          });
+      },
+      onIncomingDelete: (deletion) => {
+        logger.info(
+          { loginId: login.loginId, from: deletion.senderIdentity, tag: deletion.conversationTag },
+          "Routing incoming Threema delete to Matrix"
+        );
+        void getIncomingText()
+          .routeIncomingDelete({
+            ownerMatrixUserId: login.ownerMatrixUserId,
+            loginId: login.loginId,
+            threemaConversationId: deletion.conversationTag,
+            senderThreemaIdentity: deletion.senderIdentity,
+            targetThreemaMessageId: deletion.targetMessageId
+          })
+          .catch((error) => {
+            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema delete to Matrix");
+          });
+      },
       onIncomingReadReceipt: config.bridge.features.read_receipts
         ? (receipt) => {
             void getIncomingText()

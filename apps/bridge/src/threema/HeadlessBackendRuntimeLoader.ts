@@ -99,6 +99,8 @@ export class HeadlessBackendRuntimeLoader {
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage,
       onIncomingReaction: input.onIncomingReaction,
+      onIncomingEdit: input.onIncomingEdit,
+      onIncomingDelete: input.onIncomingDelete,
       onIncomingReadReceipt: input.onIncomingReadReceipt,
       onConnectionError: input.onConnectionError,
       ...(onLog ? { onLog } : {})
@@ -135,6 +137,8 @@ export class HeadlessBackendRuntimeLoader {
         emoji: string,
         action: "apply" | "withdraw"
       ) => Promise<void>;
+      editMessage?: (conversationTag: string, targetMessageId: string, newText: string) => Promise<void>;
+      deleteMessage?: (conversationTag: string, targetMessageId: string) => Promise<void>;
       markConversationRead?: (conversationTag: string) => Promise<void>;
       backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
       disconnect?: () => Promise<void>;
@@ -150,6 +154,8 @@ export class HeadlessBackendRuntimeLoader {
       sendGroupTextMessage: result.sendGroupTextMessage,
       sendGroupMediaMessage: result.sendGroupMediaMessage,
       sendReaction: result.sendReaction,
+      editMessage: result.editMessage,
+      deleteMessage: result.deleteMessage,
       markConversationRead: result.markConversationRead,
       backfillMessagesSince: result.backfillMessagesSince
         ? async (sinceMs: number, maxMessages?: number) =>

@@ -69,6 +69,22 @@ export interface MatrixRedactionEvent {
   readonly redactsEventId: string;
 }
 
+export interface MatrixEditEvent {
+  readonly eventId: string;
+  readonly roomId: string;
+  readonly sender: string;
+  /** The original Matrix event id being replaced (m.replace target). */
+  readonly targetEventId: string;
+  /** The replacement plain-text body (from m.new_content). */
+  readonly newText: string;
+}
+
+export interface RoutedMatrixEdit {
+  readonly portal: Portal;
+  /** True when the edited message has no Threema counterpart and was dropped (no-op). */
+  readonly unknownTarget?: true;
+}
+
 export interface MatrixReadReceipt {
   readonly roomId: string;
   readonly sender: string;
@@ -233,9 +249,9 @@ export class AppServiceTextMessageRouter {
   }
 
   /**
-   * Handle a Matrix `m.room.redaction`. Only acts when it redacts a reaction the bridge previously
-   * applied on Threema (withdraws it). Message deletion is out of scope. Returns `handled: false`
-   * when the redaction targets something the bridge does not own.
+   * Handle a Matrix `m.room.redaction`. Two cases, tried in order: (1) it redacts a reaction the
+   * bridge applied on Threema → withdraw it; (2) it redacts a bridged message → delete-for-everyone
+   * on Threema. Returns `handled: false` when the redaction targets something the bridge does not own.
    */
   public async routeMatrixRedaction(event: MatrixRedactionEvent): Promise<{ readonly handled: boolean }> {
     const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
@@ -247,19 +263,66 @@ export class AppServiceTextMessageRouter {
       portal.loginId,
       event.redactsEventId
     );
-    if (reaction === undefined || reaction.direction !== "matrix-to-threema") {
+    if (reaction !== undefined && reaction.direction === "matrix-to-threema") {
+      const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+      await client.sendReaction({
+        conversationId: portal.threemaConversationId,
+        targetMessageId: reaction.targetThreemaMessageId,
+        emoji: reaction.emoji,
+        action: "withdraw"
+      });
+      await this.#reactions.deleteByContent(reaction);
+      return { handled: true };
+    }
+
+    // Not a bridged reaction — try message deletion. Redelivery is safe: Threema's delete task
+    // guards an already-deleted message, so no dedup claim is needed here.
+    const targetThreemaMessageId = await this.#events.getThreemaMessageIdForMatrixEvent(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.redactsEventId
+    );
+    if (targetThreemaMessageId === undefined) {
       return { handled: false };
+    }
+    const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
+    await client.deleteMessage({
+      conversationId: portal.threemaConversationId,
+      threemaMessageId: targetThreemaMessageId
+    });
+    return { handled: true };
+  }
+
+  /**
+   * Apply a Matrix `m.replace` edit on the mapped message's Threema counterpart. Degrades to a
+   * no-op when the edited message has no Threema mapping (pre-bridge history). Edits are naturally
+   * idempotent, so no dedup claim is taken.
+   */
+  public async routeMatrixEdit(event: MatrixEditEvent): Promise<RoutedMatrixEdit> {
+    const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
+    if (portal === undefined) {
+      throw new MatrixPortalNotFoundError(event.roomId);
+    }
+    if (event.sender !== portal.ownerMatrixUserId) {
+      throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
+    }
+
+    const targetThreemaMessageId = await this.#events.getThreemaMessageIdForMatrixEvent(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.targetEventId
+    );
+    if (targetThreemaMessageId === undefined) {
+      return { portal, unknownTarget: true };
     }
 
     const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
-    await client.sendReaction({
+    await client.editMessage({
       conversationId: portal.threemaConversationId,
-      targetMessageId: reaction.targetThreemaMessageId,
-      emoji: reaction.emoji,
-      action: "withdraw"
+      threemaMessageId: targetThreemaMessageId,
+      newText: event.newText
     });
-    await this.#reactions.deleteByContent(reaction);
-    return { handled: true };
+    return { portal };
   }
 
   /**

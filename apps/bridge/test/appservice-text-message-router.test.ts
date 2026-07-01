@@ -11,6 +11,8 @@ import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import type {
+  DeleteMessageOptions,
+  EditMessageOptions,
   MarkReadOptions,
   SendMediaMessageOptions,
   LoadedThreemaIdentity,
@@ -24,6 +26,8 @@ class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentMedia: SendMediaMessageOptions[] = [];
   public readonly sentReactions: SendReactionOptions[] = [];
   public readonly markedRead: MarkReadOptions[] = [];
+  public readonly edits: EditMessageOptions[] = [];
+  public readonly deletes: DeleteMessageOptions[] = [];
 
   public hasIdentity(): Promise<boolean> {
     return Promise.resolve(true);
@@ -54,6 +58,16 @@ class FakeTextClient implements ThreemaBridgeClient {
 
   public markRead(options: MarkReadOptions) {
     this.markedRead.push(options);
+    return Promise.resolve();
+  }
+
+  public editMessage(options: EditMessageOptions) {
+    this.edits.push(options);
+    return Promise.resolve();
+  }
+
+  public deleteMessage(options: DeleteMessageOptions) {
+    this.deletes.push(options);
     return Promise.resolve();
   }
 }
@@ -807,6 +821,68 @@ void test("Matrix rich reply → Threema quote when the original is mapped", asy
   assert.deepEqual(aliceClient.sentTexts, [
     { conversationId: "ECHOECHO", text: "my reply", quotedMessageId: "threema-original" }
   ]);
+});
+
+// --- Outgoing edits / deletes (Matrix → Threema) ---
+
+void test("routes a Matrix m.replace edit to a Threema edit on the mapped message", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixEdit({
+    eventId: "$edit-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$orig-1",
+    newText: "edited text"
+  });
+
+  assert.equal(routed.unknownTarget, undefined);
+  assert.deepEqual(client.edits, [{ conversationId: "ECHOECHO", threemaMessageId: "tmid-1", newText: "edited text" }]);
+});
+
+void test("a Matrix edit of an unmapped message is a no-op", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixEdit({
+    eventId: "$edit-x",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$unmapped",
+    newText: "edited text"
+  });
+
+  assert.equal(routed.unknownTarget, true);
+  assert.equal(client.edits.length, 0);
+});
+
+void test("a cross-user Matrix edit is rejected", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  await assert.rejects(
+    router.routeMatrixEdit({
+      eventId: "$edit-1",
+      roomId: "!alice-threema:localhost",
+      sender: "@mallory:localhost",
+      targetEventId: "$orig-1",
+      newText: "hijack"
+    }),
+    MatrixEventOwnershipError
+  );
+  assert.equal(client.edits.length, 0);
+});
+
+void test("redacting a bridged Matrix message deletes it on Threema", async () => {
+  const { router, client } = await outgoingReactionFixture();
+
+  const routed = await router.routeMatrixRedaction({
+    eventId: "$redact-msg",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    redactsEventId: "$orig-1"
+  });
+
+  assert.equal(routed.handled, true);
+  assert.deepEqual(client.deletes, [{ conversationId: "ECHOECHO", threemaMessageId: "tmid-1" }]);
 });
 
 void test("Matrix rich reply to an unmapped original degrades to a plain Threema message", async () => {

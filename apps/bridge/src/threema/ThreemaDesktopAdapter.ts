@@ -2,6 +2,10 @@ import { access } from "node:fs/promises";
 import path from "node:path";
 import {
   type BackfillMessage,
+  type DeleteMessageOptions,
+  type EditMessageOptions,
+  type IncomingThreemaDeleteEvent,
+  type IncomingThreemaEditEvent,
   type IncomingThreemaMessageEvent,
   type IncomingThreemaReactionEvent,
   type IncomingThreemaReadReceiptEvent,
@@ -30,6 +34,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingEdit: ((edit: IncomingThreemaEditEvent) => void | Promise<void>) | undefined;
+  readonly #onIncomingDelete: ((deletion: IncomingThreemaDeleteEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
@@ -39,6 +45,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onIncomingEdit = options.onIncomingEdit;
+    this.#onIncomingDelete = options.onIncomingDelete;
     this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
     this.#onConnectionError = options.onConnectionError;
   }
@@ -63,6 +71,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       profileDir: this.#profileDir,
       onIncomingMessage: this.#onIncomingMessage,
       onIncomingReaction: this.#onIncomingReaction,
+      onIncomingEdit: this.#onIncomingEdit,
+      onIncomingDelete: this.#onIncomingDelete,
       onIncomingReadReceipt: this.#onIncomingReadReceipt,
       onConnectionError: this.#onConnectionError
     });
@@ -133,6 +143,26 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       );
     }
     await sendFn(options.conversationId, options.targetMessageId, options.emoji, options.action);
+  }
+
+  public async editMessage(options: EditMessageOptions): Promise<void> {
+    const editFn = this.#loadedIdentity?.editMessage;
+    if (editFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot edit: Threema identity not loaded or editMessage not available"
+      );
+    }
+    await editFn(options.conversationId, options.threemaMessageId, options.newText);
+  }
+
+  public async deleteMessage(options: DeleteMessageOptions): Promise<void> {
+    const deleteFn = this.#loadedIdentity?.deleteMessage;
+    if (deleteFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot delete: Threema identity not loaded or deleteMessage not available"
+      );
+    }
+    await deleteFn(options.conversationId, options.threemaMessageId);
   }
 
   public async markRead(options: MarkReadOptions): Promise<void> {

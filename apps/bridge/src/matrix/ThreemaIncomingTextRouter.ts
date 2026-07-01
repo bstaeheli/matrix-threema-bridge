@@ -104,7 +104,9 @@ export interface MatrixRoomService {
   kickGhostFromRoom(roomId: string, ghostMatrixUserId: string): Promise<void>;
   /** Send an `m.reaction` (annotation) from a ghost, relating to an existing event. */
   sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
-  /** Redact an event previously sent by a ghost (used to withdraw a reaction). */
+  /** Send an `m.replace` edit from a ghost, replacing a previously sent event's text. */
+  editTextAsGhost(options: EditTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
+  /** Redact an event previously sent by a ghost (used to withdraw a reaction or delete a message). */
   redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void>;
   /** Advance a ghost's read receipt to an event (Threema read → Matrix read marker). */
   sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void>;
@@ -115,6 +117,14 @@ export interface SendReactionAsGhostOptions {
   readonly ghostMatrixUserId: string;
   readonly targetEventId: string;
   readonly emoji: string;
+}
+
+export interface EditTextAsGhostOptions {
+  readonly roomId: string;
+  readonly ghostMatrixUserId: string;
+  /** The original event id being replaced. */
+  readonly targetEventId: string;
+  readonly newText: string;
 }
 
 export interface RedactEventAsGhostOptions {
@@ -169,6 +179,31 @@ export interface ThreemaIncomingReactionEvent {
   readonly targetThreemaMessageId: string;
   readonly emoji: string;
   readonly action: ReactionAction;
+}
+
+/** Incoming Threema edit targeting a previously bridged message (Threema → Matrix). */
+export interface ThreemaIncomingEditEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** Threema identity of the original message's sender (their ghost applies the edit). */
+  readonly senderThreemaIdentity: string;
+  readonly senderName?: string;
+  /** The Threema message id being edited. */
+  readonly targetThreemaMessageId: string;
+  readonly newText: string;
+}
+
+/** Incoming Threema delete (delete-for-everyone) targeting a previously bridged message. */
+export interface ThreemaIncomingDeleteEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** Threema identity of the original message's sender (their ghost redacts the event). */
+  readonly senderThreemaIdentity: string;
+  readonly senderName?: string;
+  /** The Threema message id being deleted. */
+  readonly targetThreemaMessageId: string;
 }
 
 /** Incoming Threema read receipt: the remote party read a message the bridge sent (1:1 only). */
@@ -474,6 +509,74 @@ export class ThreemaIncomingTextRouter {
       await this.#reactions.deleteByContent(key);
       throw error;
     }
+  }
+
+  /**
+   * Mirror a Threema message edit into Matrix as an `m.replace` from the original sender's ghost.
+   * Self-edits (the bridge applying a Matrix edit to its own outbound Threema message) never reach
+   * here — the observer only emits for inbound messages. No-op when the original isn't mapped.
+   */
+  public async routeIncomingEdit(event: ThreemaIncomingEditEvent): Promise<void> {
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.targetThreemaMessageId
+    );
+    if (targetEventId === undefined) return; // unknown original — drop
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      threemaIdentity: event.senderThreemaIdentity,
+      displayName: event.senderName
+    });
+    await this.#matrixRooms
+      .editTextAsGhost({
+        roomId: portal.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        targetEventId,
+        newText: event.newText
+      })
+      .catch(() => {});
+  }
+
+  /**
+   * Mirror a Threema delete-for-everyone into Matrix by redacting the mirrored event, sent by the
+   * original sender's ghost. No-op when the original isn't mapped.
+   */
+  public async routeIncomingDelete(event: ThreemaIncomingDeleteEvent): Promise<void> {
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.targetThreemaMessageId
+    );
+    if (targetEventId === undefined) return; // unknown original — drop
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      threemaIdentity: event.senderThreemaIdentity,
+      displayName: event.senderName
+    });
+    await this.#matrixRooms
+      .redactEventAsGhost({
+        roomId: portal.matrixRoomId,
+        ghostMatrixUserId: remoteUser.matrixUserId,
+        eventId: targetEventId
+      })
+      .catch(() => {});
   }
 
   /**

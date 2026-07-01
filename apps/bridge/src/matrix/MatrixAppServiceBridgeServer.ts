@@ -167,7 +167,7 @@ function inviteRoomStateHasEncryption(event: WeakEvent): boolean {
   return stripped.some((state) => (state as { type?: unknown })?.type === "m.room.encryption");
 }
 
-function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefined {
+export function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefined {
   if (event.type !== "m.room.message" && event.type !== "m.reaction" && event.type !== "m.room.redaction") {
     return undefined;
   }
@@ -183,10 +183,18 @@ function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefi
       url: typeof event.content["url"] === "string" ? event.content["url"] : undefined,
       filename: typeof event.content["filename"] === "string" ? event.content["filename"] : undefined,
       info: isMatrixMediaInfo(event.content["info"]) ? event.content["info"] : undefined,
-      relatesTo: toRelatesTo(event.content["m.relates_to"])
+      relatesTo: toRelatesTo(event.content["m.relates_to"]),
+      newContentBody: newContentBodyFrom(event.content["m.new_content"])
     },
     redacts: typeof event["redacts"] === "string" ? event["redacts"] : redactsFromContent(event.content["redacts"])
   };
+}
+
+/** Extract the plain-text `body` from an edit's `m.new_content`, if present. */
+function newContentBodyFrom(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const body = (value as Record<string, unknown>)["body"];
+  return typeof body === "string" ? body : undefined;
 }
 
 export function toRelatesTo(

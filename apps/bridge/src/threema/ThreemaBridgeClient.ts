@@ -8,6 +8,10 @@ export interface ThreemaBridgeClient {
   sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
   /** Apply or withdraw an emoji reaction on an existing Threema message. */
   sendReaction(options: SendReactionOptions): Promise<void>;
+  /** Edit the text of a message the bridge previously sent to Threema. */
+  editMessage(options: EditMessageOptions): Promise<void>;
+  /** Delete-for-everyone a message the bridge previously sent to Threema. */
+  deleteMessage(options: DeleteMessageOptions): Promise<void>;
   /** Mark a Threema conversation as read (sends a read receipt subject to Threema's privacy policy). */
   markRead(options: MarkReadOptions): Promise<void>;
   backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
@@ -78,6 +82,25 @@ export interface IncomingThreemaReactionEvent {
   readonly action: ReactionAction;
 }
 
+/** A remote edit observed on a previously bridged Threema message. */
+export interface IncomingThreemaEditEvent {
+  readonly conversationTag: string;
+  /** The Threema message id that was edited. */
+  readonly targetMessageId: string;
+  /** Threema identity of the original message's sender. */
+  readonly senderIdentity: string;
+  readonly newText: string;
+}
+
+/** A remote delete-for-everyone observed on a previously bridged Threema message. */
+export interface IncomingThreemaDeleteEvent {
+  readonly conversationTag: string;
+  /** The Threema message id that was deleted. */
+  readonly targetMessageId: string;
+  /** Threema identity of the original message's sender. */
+  readonly senderIdentity: string;
+}
+
 /** Observed when the remote party read a message the bridge sent (outbound `readAt` set). */
 export interface IncomingThreemaReadReceiptEvent {
   readonly conversationTag: string;
@@ -91,6 +114,8 @@ export interface ThreemaDesktopAdapterOptions {
   readonly loginId?: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
+  readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
   readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly backendHost?: {
@@ -99,6 +124,8 @@ export interface ThreemaDesktopAdapterOptions {
         readonly profileDir: string;
         readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
         readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+        readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
+        readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
         readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
         readonly onConnectionError?: (error: Error) => void;
       }
@@ -141,6 +168,8 @@ export interface LoadedThreemaIdentity {
     emoji: string,
     action: ReactionAction
   ) => Promise<void>;
+  readonly editMessage?: (conversationTag: string, targetMessageId: string, newText: string) => Promise<void>;
+  readonly deleteMessage?: (conversationTag: string, targetMessageId: string) => Promise<void>;
   readonly markConversationRead?: (conversationTag: string) => Promise<void>;
   readonly backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly BackfillMessage[]>;
 }
@@ -163,6 +192,19 @@ export interface SendReactionOptions {
   readonly targetMessageId: string;
   readonly emoji: string;
   readonly action: ReactionAction;
+}
+
+export interface EditMessageOptions {
+  readonly conversationId: string;
+  /** The Threema message id to edit (a message the bridge previously sent). */
+  readonly threemaMessageId: string;
+  readonly newText: string;
+}
+
+export interface DeleteMessageOptions {
+  readonly conversationId: string;
+  /** The Threema message id to delete-for-everyone (a message the bridge previously sent). */
+  readonly threemaMessageId: string;
 }
 
 export interface MarkReadOptions {

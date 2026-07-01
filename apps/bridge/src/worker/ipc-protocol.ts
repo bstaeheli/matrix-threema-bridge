@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type {
   BackfillMessage,
+  DeleteMessageOptions,
+  EditMessageOptions,
+  IncomingThreemaDeleteEvent,
+  IncomingThreemaEditEvent,
   IncomingThreemaMessageEvent,
   IncomingThreemaReactionEvent,
   IncomingThreemaReadReceiptEvent,
@@ -51,6 +55,20 @@ export interface SendReactionCommand {
   readonly options: SendReactionOptions;
 }
 
+export interface EditMessageCommand {
+  readonly kind: "command";
+  readonly type: "editMessage";
+  readonly id: string;
+  readonly options: EditMessageOptions;
+}
+
+export interface DeleteMessageCommand {
+  readonly kind: "command";
+  readonly type: "deleteMessage";
+  readonly id: string;
+  readonly options: DeleteMessageOptions;
+}
+
 export interface MarkReadCommand {
   readonly kind: "command";
   readonly type: "markRead";
@@ -85,6 +103,8 @@ export type ParentToChildMessage =
   | SendTextCommand
   | SendMediaCommand
   | SendReactionCommand
+  | EditMessageCommand
+  | DeleteMessageCommand
   | MarkReadCommand
   | BackfillCommand
   | DisconnectCommand
@@ -100,6 +120,8 @@ export type CommandResultMap = {
   sendText: SentThreemaMessage;
   sendMedia: SentThreemaMessage;
   sendReaction: void;
+  editMessage: void;
+  deleteMessage: void;
   markRead: void;
   backfill: readonly BackfillMessage[];
   disconnect: void;
@@ -150,6 +172,18 @@ export interface IncomingReactionEvent {
   readonly event: IncomingThreemaReactionEvent;
 }
 
+export interface IncomingEditEvent {
+  readonly kind: "event";
+  readonly type: "incomingEdit";
+  readonly event: IncomingThreemaEditEvent;
+}
+
+export interface IncomingDeleteEvent {
+  readonly kind: "event";
+  readonly type: "incomingDelete";
+  readonly event: IncomingThreemaDeleteEvent;
+}
+
 export interface IncomingReadReceiptEvent {
   readonly kind: "event";
   readonly type: "incomingReadReceipt";
@@ -178,6 +212,8 @@ export type ChildEvent =
   | ReadyEvent
   | IncomingMessageEvent
   | IncomingReactionEvent
+  | IncomingEditEvent
+  | IncomingDeleteEvent
   | IncomingReadReceiptEvent
   | ConnectionErrorEvent
   | PairingStateEvent

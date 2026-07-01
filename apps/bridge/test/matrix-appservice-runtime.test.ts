@@ -25,6 +25,8 @@ import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type {
+  DeleteMessageOptions,
+  EditMessageOptions,
   LoadedThreemaIdentity,
   MarkReadOptions,
   SendMediaMessageOptions,
@@ -127,6 +129,8 @@ class FakeTextClient implements ThreemaBridgeClient {
 
   public readonly sentReactions: SendReactionOptions[] = [];
   public readonly markedRead: MarkReadOptions[] = [];
+  public readonly edits: EditMessageOptions[] = [];
+  public readonly deletes: DeleteMessageOptions[] = [];
 
   public sendReaction(options: SendReactionOptions) {
     this.sentReactions.push(options);
@@ -135,6 +139,16 @@ class FakeTextClient implements ThreemaBridgeClient {
 
   public markRead(options: MarkReadOptions) {
     this.markedRead.push(options);
+    return Promise.resolve();
+  }
+
+  public editMessage(options: EditMessageOptions) {
+    this.edits.push(options);
+    return Promise.resolve();
+  }
+
+  public deleteMessage(options: DeleteMessageOptions) {
+    this.deletes.push(options);
     return Promise.resolve();
   }
 }
@@ -821,6 +835,72 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   });
   assert.deepEqual(disabledResult, { kind: "ignored", reason: "unsupported-event" });
   assert.equal(disabled.client.markedRead.length, 0);
+});
+
+void test("editTextAsGhost sends an m.replace with m.new_content from the ghost", async () => {
+  const intents = new RecordingIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: "@bridgebot:localhost" });
+
+  const sent = await rooms.editTextAsGhost({
+    roomId: "!room:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    targetEventId: "$orig",
+    newText: "edited text"
+  });
+
+  assert.equal(sent.matrixEventId, "$1:!room:localhost");
+  assert.deepEqual(intents.getIntent("@threema_echoecho:localhost").sentEvents, [
+    {
+      roomId: "!room:localhost",
+      eventType: "m.room.message",
+      content: {
+        msgtype: "m.text",
+        body: "* edited text",
+        "m.new_content": { msgtype: "m.text", body: "edited text" },
+        "m.relates_to": { rel_type: "m.replace", event_id: "$orig" }
+      }
+    }
+  ]);
+});
+
+void test("runtime routes an m.replace edit to a Threema edit on the mapped message", async () => {
+  const { runtime, client } = await makeReactionRuntime();
+
+  const result = await runtime.handleMatrixEvent({
+    eventId: "$edit-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    type: "m.room.message",
+    content: {
+      msgtype: "m.text",
+      body: "* edited text",
+      newContentBody: "edited text",
+      relatesTo: { rel_type: "m.replace", event_id: "$orig-1" }
+    }
+  });
+
+  assert.deepEqual(result, { kind: "matrix-to-threema" });
+  assert.deepEqual(client.edits, [
+    { conversationId: "contact-ECHOECHO", threemaMessageId: "tmid-1", newText: "edited text" }
+  ]);
+  // An edit is not a management command nor a plain send.
+  assert.equal(client.sentTexts.length, 0);
+});
+
+void test("runtime routes a redaction of a bridged message to a Threema delete", async () => {
+  const { runtime, client } = await makeReactionRuntime();
+
+  const result = await runtime.handleMatrixEvent({
+    eventId: "$del-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    type: "m.room.redaction",
+    redacts: "$orig-1",
+    content: {}
+  });
+
+  assert.deepEqual(result, { kind: "matrix-to-threema" });
+  assert.deepEqual(client.deletes, [{ conversationId: "contact-ECHOECHO", threemaMessageId: "tmid-1" }]);
 });
 
 void test("outgoing Matrix rich reply strips the fallback and sends a Threema quote", async () => {
