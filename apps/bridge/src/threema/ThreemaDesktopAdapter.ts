@@ -85,7 +85,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
           "Cannot send group text: Threema identity not loaded or sendGroupTextMessage not available"
         );
       }
-      const result = await sendFn(options.conversationId, options.text);
+      const result = await sendFn(options.conversationId, options.text, options.quotedMessageId);
       return { threemaMessageId: result.messageId };
     }
 
@@ -97,7 +97,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     }
 
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
-    const result = await sendFn(recipientIdentity, options.text);
+    const result = await sendFn(recipientIdentity, options.text, options.quotedMessageId);
     return { threemaMessageId: result.messageId };
   }
 

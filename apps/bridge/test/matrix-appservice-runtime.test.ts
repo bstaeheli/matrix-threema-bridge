@@ -822,3 +822,54 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   assert.deepEqual(disabledResult, { kind: "ignored", reason: "unsupported-event" });
   assert.equal(disabled.client.markedRead.length, 0);
 });
+
+void test("outgoing Matrix rich reply strips the fallback and sends a Threema quote", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.setClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "contact:ECHOECHO",
+    conversationType: "direct"
+  });
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$original",
+    threemaMessageId: "threema-original"
+  });
+  const runtime = new MatrixAppServiceRuntime({
+    botUserId: "@bridgebot:localhost",
+    isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
+    managementCommands: new ManagementCommandHandler({
+      clientForUser: () => Promise.reject(new Error("not used")),
+      commandPrefix: "!threema",
+      messenger: new MatrixAppServiceMessenger({
+        botUserId: "@bridgebot:localhost",
+        intents: new RecordingIntentProvider()
+      })
+    }),
+    outgoingText: new AppServiceTextMessageRouter({ clients, events, portals })
+  });
+
+  await runtime.handleMatrixEvent({
+    eventId: "$reply",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    type: "m.room.message",
+    content: {
+      msgtype: "m.text",
+      body: "> <@bob:localhost> original text\n\nmy reply",
+      relatesTo: { inReplyToEventId: "$original" }
+    }
+  });
+
+  assert.deepEqual(client.sentTexts, [
+    { conversationId: "contact:ECHOECHO", text: "my reply", quotedMessageId: "threema-original" }
+  ]);
+});

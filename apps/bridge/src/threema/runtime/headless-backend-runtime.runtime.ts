@@ -619,8 +619,12 @@
           try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
         }
         const type = msg.type;
+        let quotedMessageId;
         if (type === "text") {
           body = msg.view.text;
+          // Vendor already stripped the quote prefix: view.text is the comment, view.quotedMessageId
+          // (BigInt) is the target. Stringify to the decimal form the bridge stores as threema_message_id.
+          quotedMessageId = msg.view.quotedMessageId?.toString();
         } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
           media = await waitForBlobAndFetch(msgStore, 15000);
           if (!media) { hlog("warn", "[headless] observer: media not available, skipping", messageId); return; }
@@ -628,7 +632,7 @@
           return; // unsupported message type
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
-        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId });
+        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId });
       }
 
       function subscribeConversation(convStore) {
@@ -1003,7 +1007,7 @@
         }
       }
 
-      async function sendTextMessage(recipientIdentity, text) {
+      async function sendTextMessage(recipientIdentity, text, quotedMessageId) {
         if (!capturedHandle) {
           throw new Error("Backend handle not captured - cannot send messages");
         }
@@ -1021,12 +1025,14 @@
         const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
         const view = new DataView(bytes.buffer);
         const id = view.getBigUint64(0, true);
+        // Setting quotedMessageId makes the outgoing CSP task serialize a "> quote #<id>" wire prefix.
         await conversation.get().controller.addMessage.fromLocal({
           direction: 1, // MessageDirection.OUTBOUND = 1
           id,
           createdAt: new Date(),
           type: "text",
           text,
+          ...(quotedMessageId ? { quotedMessageId: BigInt(quotedMessageId) } : {}),
         });
         return { messageId: id.toString() };
       }
@@ -1116,7 +1122,7 @@
         return { conversation, receiverLookup };
       }
 
-      async function sendGroupTextMessage(conversationTag, text) {
+      async function sendGroupTextMessage(conversationTag, text, quotedMessageId) {
         const { conversation } = getGroupConversation(conversationTag);
         const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
         const view = new DataView(bytes.buffer);
@@ -1127,6 +1133,7 @@
           createdAt: new Date(),
           type: "text",
           text,
+          ...(quotedMessageId ? { quotedMessageId: BigInt(quotedMessageId) } : {}),
         });
         return { messageId: id.toString() };
       }

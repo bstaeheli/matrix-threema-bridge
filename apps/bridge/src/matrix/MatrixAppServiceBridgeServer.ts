@@ -189,13 +189,24 @@ function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent | undefi
   };
 }
 
-function toRelatesTo(value: unknown): NonNullable<MatrixAppServiceMessageEvent["content"]["relatesTo"]> | undefined {
+export function toRelatesTo(
+  value: unknown
+): NonNullable<MatrixAppServiceMessageEvent["content"]["relatesTo"]> | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const v = value as Record<string, unknown>;
+  // Rich replies nest the target under m.relates_to → m.in_reply_to → event_id (no rel_type).
+  const inReplyTo = v["m.in_reply_to"];
+  const inReplyToEventId =
+    typeof inReplyTo === "object" &&
+    inReplyTo !== null &&
+    typeof (inReplyTo as Record<string, unknown>)["event_id"] === "string"
+      ? ((inReplyTo as Record<string, unknown>)["event_id"] as string)
+      : undefined;
   return {
     rel_type: typeof v["rel_type"] === "string" ? v["rel_type"] : undefined,
     event_id: typeof v["event_id"] === "string" ? v["event_id"] : undefined,
-    key: typeof v["key"] === "string" ? v["key"] : undefined
+    key: typeof v["key"] === "string" ? v["key"] : undefined,
+    inReplyToEventId
   };
 }
 

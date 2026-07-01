@@ -63,6 +63,8 @@ export interface IncomingThreemaMessageEvent {
   readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
+  /** Decimal Threema message id this text message quotes (reply), if any. */
+  readonly quotedMessageId?: string;
 }
 
 /** A reaction observed on a Threema message (a remote party reacted to a bridged message). */
@@ -115,12 +117,20 @@ export interface LoadedThreemaIdentity {
   readonly ownThreemaIdentity?: string;
   /** Closes the connection and disables auto-reconnect for this loaded identity. */
   readonly disconnect?: () => Promise<void>;
-  readonly sendTextMessage?: (recipientIdentity: string, text: string) => Promise<{ messageId: string }>;
+  readonly sendTextMessage?: (
+    recipientIdentity: string,
+    text: string,
+    quotedMessageId?: string
+  ) => Promise<{ messageId: string }>;
   readonly sendMediaMessage?: (
     recipientIdentity: string,
     media: BackfillMessageMedia
   ) => Promise<{ messageId: string }>;
-  readonly sendGroupTextMessage?: (conversationTag: string, text: string) => Promise<{ messageId: string }>;
+  readonly sendGroupTextMessage?: (
+    conversationTag: string,
+    text: string,
+    quotedMessageId?: string
+  ) => Promise<{ messageId: string }>;
   readonly sendGroupMediaMessage?: (
     conversationTag: string,
     media: BackfillMessageMedia
@@ -138,6 +148,8 @@ export interface LoadedThreemaIdentity {
 export interface SendTextMessageOptions {
   readonly conversationId: string;
   readonly text: string;
+  /** Decimal Threema message id to quote (reply). Sent as a Threema quote when set. */
+  readonly quotedMessageId?: string;
 }
 
 export interface SendMediaMessageOptions {

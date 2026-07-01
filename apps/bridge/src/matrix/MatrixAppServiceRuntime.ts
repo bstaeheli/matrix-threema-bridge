@@ -38,6 +38,8 @@ export interface MatrixAppServiceMessageEvent {
       readonly rel_type?: string;
       readonly event_id?: string;
       readonly key?: string;
+      /** Rich-reply target (nested `m.in_reply_to.event_id`). */
+      readonly inReplyToEventId?: string;
     };
   };
   /** Present on `m.room.redaction` events: the event id being redacted. */
@@ -217,6 +219,11 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
+    const inReplyToEventId = event.content.relatesTo?.inReplyToEventId;
+    // When replying, strip the Matrix rich-reply fallback (leading "> …" lines) so Threema doesn't
+    // get a doubled quote — the vendor adds its own "> quote #…" prefix from the quoted message id.
+    const outgoingBody = inReplyToEventId !== undefined ? stripReplyFallback(body) : body;
+
     let routed;
     try {
       routed = await this.#outgoingText.routeMatrixEvent({
@@ -225,10 +232,11 @@ export class MatrixAppServiceRuntime {
         sender: event.sender,
         content: {
           msgtype,
-          body,
+          body: outgoingBody,
           url: event.content.url,
           filename: event.content.filename,
-          info: event.content.info
+          info: event.content.info,
+          inReplyToEventId
         }
       });
     } catch (error) {
@@ -559,10 +567,22 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   public async sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
-    const sent = await this.#intents.getIntent(options.ghostMatrixUserId).sendEvent(options.roomId, "m.room.message", {
+    const content: Record<string, unknown> = {
       msgtype: "m.text",
       body: options.text
-    });
+    };
+    if (options.inReplyToEventId !== undefined) {
+      // Rich reply: m.in_reply_to threads it to the original. The html fallback gives clients that
+      // don't follow the relation a clickable quote link (we don't fetch the original's body).
+      content["m.relates_to"] = { "m.in_reply_to": { event_id: options.inReplyToEventId } };
+      content["format"] = "org.matrix.custom.html";
+      content["formatted_body"] =
+        `<mx-reply><blockquote><a href="https://matrix.to/#/${options.roomId}/${options.inReplyToEventId}">In reply to</a></blockquote></mx-reply>` +
+        escapeHtml(options.text);
+    }
+    const sent = await this.#intents
+      .getIntent(options.ghostMatrixUserId)
+      .sendEvent(options.roomId, "m.room.message", content);
     return { matrixEventId: sent.event_id };
   }
 
@@ -850,6 +870,23 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Strip the Matrix rich-reply plain-text fallback: the leading block of "> …" quote lines and the
+ * blank line that separates it from the real reply. No fallback present → returned unchanged.
+ */
+function stripReplyFallback(body: string): string {
+  if (!body.startsWith("> ")) return body;
+  const lines = body.split("\n");
+  let i = 0;
+  while (i < lines.length && lines[i]!.startsWith("> ")) i++;
+  if (i < lines.length && lines[i] === "") i++; // drop the separating blank line
+  return lines.slice(i).join("\n");
+}
+
+function escapeHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
 function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/png" {

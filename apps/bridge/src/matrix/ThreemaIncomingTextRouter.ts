@@ -18,6 +18,8 @@ export interface ThreemaIncomingTextEvent {
   readonly senderName?: string;
   readonly senderAvatarBytes?: Uint8Array;
   readonly text: string;
+  /** Decimal Threema message id this message quotes (reply), if any. */
+  readonly quotedThreemaMessageId?: string;
 }
 
 export interface ThreemaIncomingMediaEvent {
@@ -50,6 +52,8 @@ export interface ThreemaIncomingGroupTextEvent {
   /** Raw bytes of the group's admin-defined avatar. */
   readonly groupAvatarBytes?: Uint8Array;
   readonly text: string;
+  /** Decimal Threema message id this message quotes (reply), if any. */
+  readonly quotedThreemaMessageId?: string;
 }
 
 export interface ThreemaIncomingGroupMediaEvent {
@@ -143,6 +147,8 @@ export interface SendTextAsGhostOptions {
   readonly roomId: string;
   readonly ghostMatrixUserId: string;
   readonly text: string;
+  /** When set, send as a Matrix rich reply (`m.in_reply_to`) to this event. */
+  readonly inReplyToEventId?: string;
 }
 
 export interface SendMediaAsGhostOptions {
@@ -265,6 +271,7 @@ export class ThreemaIncomingTextRouter {
       return undefined;
     }
     const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
+    const inReplyToEventId = await this.#resolveQuotedEvent(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
@@ -273,7 +280,8 @@ export class ThreemaIncomingTextRouter {
         this.#matrixRooms.sendTextAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
-          text: event.text
+          text: event.text,
+          ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
         })
     );
 
@@ -286,6 +294,24 @@ export class ThreemaIncomingTextRouter {
     });
 
     return { portal, remoteUser, matrixEventId: sent.matrixEventId };
+  }
+
+  /**
+   * Resolve the Matrix event a quoted Threema message maps to, for rich-reply threading. Returns
+   * undefined when there's no quote or the original isn't mapped (pre-bridge history) — the caller
+   * then sends a plain message.
+   */
+  async #resolveQuotedEvent(event: {
+    readonly ownerMatrixUserId: string;
+    readonly loginId: string;
+    readonly quotedThreemaMessageId?: string;
+  }): Promise<string | undefined> {
+    if (event.quotedThreemaMessageId === undefined) return undefined;
+    return this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.quotedThreemaMessageId
+    );
   }
 
   public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage | undefined> {
@@ -323,6 +349,7 @@ export class ThreemaIncomingTextRouter {
       return undefined;
     }
     const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
+    const inReplyToEventId = await this.#resolveQuotedEvent(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
@@ -331,7 +358,8 @@ export class ThreemaIncomingTextRouter {
         this.#matrixRooms.sendTextAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
-          text: event.text
+          text: event.text,
+          ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
         })
     );
 

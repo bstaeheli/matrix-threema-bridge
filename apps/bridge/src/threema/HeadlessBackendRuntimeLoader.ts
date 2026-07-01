@@ -103,7 +103,7 @@ export class HeadlessBackendRuntimeLoader {
       onConnectionError: input.onConnectionError,
       ...(onLog ? { onLog } : {})
     })) as {
-      sendTextMessage?: (identity: string, text: string) => Promise<{ messageId: string }>;
+      sendTextMessage?: (identity: string, text: string, quotedMessageId?: string) => Promise<{ messageId: string }>;
       sendMediaMessage?: (
         identity: string,
         media: {
@@ -114,7 +114,11 @@ export class HeadlessBackendRuntimeLoader {
           readonly bytes: Buffer;
         }
       ) => Promise<{ messageId: string }>;
-      sendGroupTextMessage?: (conversationTag: string, text: string) => Promise<{ messageId: string }>;
+      sendGroupTextMessage?: (
+        conversationTag: string,
+        text: string,
+        quotedMessageId?: string
+      ) => Promise<{ messageId: string }>;
       sendGroupMediaMessage?: (
         conversationTag: string,
         media: {

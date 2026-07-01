@@ -120,6 +120,8 @@ export interface IncomingThreemaMessage {
   readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
+  /** Decimal Threema message id this text message quotes (reply), if any. */
+  readonly quotedMessageId?: string;
 }
 
 export interface BackendLoadInput extends LoadExistingIdentityOptions {

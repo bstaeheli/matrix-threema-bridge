@@ -18,6 +18,8 @@ export interface MatrixTextMessageEvent {
       readonly w?: number;
       readonly h?: number;
     };
+    /** Matrix event this message replies to (rich reply); bridged to a Threema quote. */
+    readonly inReplyToEventId?: string;
   };
 }
 
@@ -282,9 +284,20 @@ export class AppServiceTextMessageRouter {
     event: MatrixTextMessageEvent
   ): Promise<SentThreemaMessage> {
     if (event.content.msgtype === "m.text") {
+      // Resolve a rich reply to the Threema message it quotes. Unknown original (pre-bridge
+      // history) → quotedMessageId stays undefined and we send a plain message.
+      const quotedMessageId =
+        event.content.inReplyToEventId === undefined
+          ? undefined
+          : await this.#events.getThreemaMessageIdForMatrixEvent(
+              portal.ownerMatrixUserId,
+              portal.loginId,
+              event.content.inReplyToEventId
+            );
       return await client.sendTextMessage({
         conversationId: portal.threemaConversationId,
-        text: event.content.body
+        text: event.content.body,
+        ...(quotedMessageId !== undefined ? { quotedMessageId } : {})
       });
     }
 

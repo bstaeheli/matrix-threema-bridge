@@ -1275,3 +1275,55 @@ void test("group avatar is cleared when removed in Threema, and only once", asyn
   await flushMicrotasks();
   assert.equal(matrixRooms.setRoomAvatars.length, 2, "re-added avatar uploads again");
 });
+
+void test("incoming Threema quote → Matrix rich reply when the quoted original is mapped", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  // Seed the original Threema→Matrix message mapping the reply quotes.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$original-matrix-event",
+    threemaMessageId: "threema-original"
+  });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-reply",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "the reply",
+    quotedThreemaMessageId: "threema-original"
+  });
+
+  assert.equal(matrixRooms.sentTexts.length, 1);
+  assert.equal(matrixRooms.sentTexts[0]?.text, "the reply");
+  assert.equal(matrixRooms.sentTexts[0]?.inReplyToEventId, "$original-matrix-event");
+});
+
+void test("incoming Threema quote degrades to a plain message when the original is unmapped", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  await router.routeIncomingText({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: "threema-reply",
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    text: "the reply",
+    quotedThreemaMessageId: "threema-unknown-history"
+  });
+
+  assert.equal(matrixRooms.sentTexts.length, 1);
+  assert.equal(matrixRooms.sentTexts[0]?.inReplyToEventId, undefined);
+});

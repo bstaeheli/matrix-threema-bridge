@@ -63,7 +63,8 @@ export async function dispatchIncomingThreemaMessage(args: {
         groupName: message.groupName,
         groupMembers: message.groupMembers,
         groupAvatarBytes: message.groupAvatarBytes,
-        text: message.body
+        text: message.body,
+        quotedThreemaMessageId: message.quotedMessageId
       });
     } else if (!isGroup) {
       await incomingText.routeIncomingText({
@@ -74,7 +75,8 @@ export async function dispatchIncomingThreemaMessage(args: {
         senderThreemaIdentity: message.senderIdentity!,
         senderName: message.senderName,
         senderAvatarBytes: message.senderAvatarBytes,
-        text: message.body
+        text: message.body,
+        quotedThreemaMessageId: message.quotedMessageId
       });
     }
   }

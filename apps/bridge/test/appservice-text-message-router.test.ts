@@ -773,3 +773,63 @@ void test("a read receipt from a non-owner (e.g. a ghost) does not mark Threema 
   assert.equal(routed.handled, false);
   assert.equal(client.markedRead.length, 0);
 });
+
+void test("Matrix rich reply → Threema quote when the original is mapped", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const aliceClient = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", aliceClient);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  // Seed the mapping from the Matrix event being replied to → its Threema message id.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$original-matrix-event",
+    threemaMessageId: "threema-original"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  await router.routeMatrixEvent({
+    eventId: "$matrix-reply",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "my reply", inReplyToEventId: "$original-matrix-event" }
+  });
+
+  assert.deepEqual(aliceClient.sentTexts, [
+    { conversationId: "ECHOECHO", text: "my reply", quotedMessageId: "threema-original" }
+  ]);
+});
+
+void test("Matrix rich reply to an unmapped original degrades to a plain Threema message", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const aliceClient = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", aliceClient);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  await router.routeMatrixEvent({
+    eventId: "$matrix-reply",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "my reply", inReplyToEventId: "$unmapped-history" }
+  });
+
+  assert.deepEqual(aliceClient.sentTexts, [{ conversationId: "ECHOECHO", text: "my reply" }]);
+});
