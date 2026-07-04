@@ -5,6 +5,9 @@ import type { Logger } from "pino";
 import {
   type IncomingThreemaDeleteEvent,
   type IncomingThreemaEditEvent,
+  type IncomingThreemaOwnMessageEvent,
+  type IncomingThreemaOwnReactionEvent,
+  type IncomingThreemaOwnReadReceiptEvent,
   type IncomingThreemaReactionEvent,
   type IncomingThreemaReadReceiptEvent,
   type LoadedThreemaIdentity,
@@ -130,9 +133,13 @@ export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly profileDir: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessage) => void | Promise<void>;
   readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onOwnReaction?: (reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>;
   readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
   readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
   readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
+  readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
+  /** The owner's own Threema message (phone-sent), for double-puppet mirroring (WP8/#60). */
+  readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
 }
 

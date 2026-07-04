@@ -11,6 +11,9 @@ import type {
   IncomingThreemaDeleteEvent,
   IncomingThreemaEditEvent,
   IncomingThreemaMessageEvent,
+  IncomingThreemaOwnMessageEvent,
+  IncomingThreemaOwnReactionEvent,
+  IncomingThreemaOwnReadReceiptEvent,
   IncomingThreemaReactionEvent,
   IncomingThreemaReadReceiptEvent,
   LoadedThreemaIdentity,
@@ -136,9 +139,12 @@ export interface ChildWorkerClientOptions {
   readonly tlsPinning?: boolean;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onOwnReaction?: (reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>;
   readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
   readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
   readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
+  readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
+  readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
@@ -200,9 +206,12 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #tlsPinning: boolean;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnReaction: ((reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingEdit: ((edit: IncomingThreemaEditEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingDelete: ((deletion: IncomingThreemaDeleteEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnReadReceipt: ((receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
@@ -226,9 +235,12 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#tlsPinning = options.tlsPinning ?? true;
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onOwnReaction = options.onOwnReaction;
     this.#onIncomingEdit = options.onIncomingEdit;
     this.#onIncomingDelete = options.onIncomingDelete;
     this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
+    this.#onOwnReadReceipt = options.onOwnReadReceipt;
+    this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
@@ -337,6 +349,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               void this.#onIncomingReaction?.(event.event);
               break;
 
+            case "ownReaction":
+              void this.#onOwnReaction?.(event.event);
+              break;
+
             case "incomingEdit":
               void this.#onIncomingEdit?.(event.event);
               break;
@@ -347,6 +363,14 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
             case "incomingReadReceipt":
               void this.#onIncomingReadReceipt?.(event.event);
+              break;
+
+            case "ownReadReceipt":
+              void this.#onOwnReadReceipt?.(event.event);
+              break;
+
+            case "ownMessage":
+              void this.#onOwnMessage?.(event.event);
               break;
 
             case "connectionError": {

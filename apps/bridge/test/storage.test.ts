@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
@@ -8,6 +10,8 @@ import {
 } from "../src/storage/InMemoryUserLoginStore.js";
 import { createProfileResolver } from "../src/storage/profile-paths.js";
 import { schemaStatementsFor } from "../src/storage/schema.js";
+import { SqlBridgeStateStore } from "../src/storage/SqlBridgeStateStore.js";
+import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
 import { createLoginId } from "../src/storage/user-logins.js";
 
 void test("creates stable URL-safe login IDs from Matrix user IDs", () => {
@@ -65,6 +69,36 @@ void test("creates isolated user logins with deterministic profile directories",
   assert.equal(updatedAlice.status, "paired");
   assert.equal(updatedAlice.createdAt.toISOString(), "2026-05-29T00:00:00.000Z");
   assert.equal(updatedAlice.updatedAt.toISOString(), "2026-05-29T00:01:00.000Z");
+});
+
+void test("SqlBridgeStateStore round-trips values over the bridge_state table", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-state-store-"));
+
+  try {
+    const database = await SqliteBridgeDatabase.open(path.join(tempDir, "state.sqlite"));
+    await database.migrate();
+    const store = new SqlBridgeStateStore({ executor: database });
+
+    assert.equal(await store.get("@alice:localhost", "-", "double_puppet_access_token"), undefined);
+
+    await store.set("@alice:localhost", "-", "double_puppet_access_token", "token-1");
+    assert.equal(await store.get("@alice:localhost", "-", "double_puppet_access_token"), "token-1");
+
+    // Upsert overwrites in place.
+    await store.set("@alice:localhost", "-", "double_puppet_access_token", "token-2");
+    assert.equal(await store.get("@alice:localhost", "-", "double_puppet_access_token"), "token-2");
+
+    // Scoped per owner/key.
+    assert.equal(await store.get("@bob:localhost", "-", "double_puppet_access_token"), undefined);
+    assert.equal(await store.get("@alice:localhost", "-", "other_key"), undefined);
+
+    await store.delete("@alice:localhost", "-", "double_puppet_access_token");
+    assert.equal(await store.get("@alice:localhost", "-", "double_puppet_access_token"), undefined);
+
+    database.close();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 void test("rejects duplicate and unknown user login updates explicitly", async () => {

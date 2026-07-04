@@ -282,6 +282,9 @@ async function bootstrap(): Promise<void> {
     onIncomingReaction: (reaction) => {
       send({ kind: "event", type: "incomingReaction", event: reaction });
     },
+    onOwnReaction: (reaction) => {
+      send({ kind: "event", type: "ownReaction", event: reaction });
+    },
     onIncomingEdit: (edit) => {
       send({ kind: "event", type: "incomingEdit", event: edit });
     },
@@ -290,6 +293,12 @@ async function bootstrap(): Promise<void> {
     },
     onIncomingReadReceipt: (receipt) => {
       send({ kind: "event", type: "incomingReadReceipt", event: receipt });
+    },
+    onOwnReadReceipt: (receipt) => {
+      send({ kind: "event", type: "ownReadReceipt", event: receipt });
+    },
+    onOwnMessage: (message) => {
+      send({ kind: "event", type: "ownMessage", event: message });
     },
     onConnectionError: (err) => {
       send({ kind: "event", type: "connectionError", error: { message: err.message, name: err.name } });

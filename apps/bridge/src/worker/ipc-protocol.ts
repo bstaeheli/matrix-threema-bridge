@@ -6,6 +6,9 @@ import type {
   IncomingThreemaDeleteEvent,
   IncomingThreemaEditEvent,
   IncomingThreemaMessageEvent,
+  IncomingThreemaOwnMessageEvent,
+  IncomingThreemaOwnReactionEvent,
+  IncomingThreemaOwnReadReceiptEvent,
   IncomingThreemaReactionEvent,
   IncomingThreemaReadReceiptEvent,
   LoadExistingIdentityOptions,
@@ -172,6 +175,12 @@ export interface IncomingReactionEvent {
   readonly event: IncomingThreemaReactionEvent;
 }
 
+export interface OwnReactionEvent {
+  readonly kind: "event";
+  readonly type: "ownReaction";
+  readonly event: IncomingThreemaOwnReactionEvent;
+}
+
 export interface IncomingEditEvent {
   readonly kind: "event";
   readonly type: "incomingEdit";
@@ -188,6 +197,21 @@ export interface IncomingReadReceiptEvent {
   readonly kind: "event";
   readonly type: "incomingReadReceipt";
   readonly event: IncomingThreemaReadReceiptEvent;
+}
+
+export interface OwnReadReceiptEvent {
+  readonly kind: "event";
+  readonly type: "ownReadReceipt";
+  readonly event: IncomingThreemaOwnReadReceiptEvent;
+}
+
+/** The owner's own Threema message (phone-sent), for double-puppet mirroring (WP8/#60). Media
+ * bytes cross the worker boundary the same way inbound media already does (advanced serialization
+ * over the forked child's IPC channel — Buffer survives structured clone). */
+export interface OwnMessageEvent {
+  readonly kind: "event";
+  readonly type: "ownMessage";
+  readonly event: IncomingThreemaOwnMessageEvent;
 }
 
 export interface ConnectionErrorEvent {
@@ -212,9 +236,12 @@ export type ChildEvent =
   | ReadyEvent
   | IncomingMessageEvent
   | IncomingReactionEvent
+  | OwnReactionEvent
   | IncomingEditEvent
   | IncomingDeleteEvent
   | IncomingReadReceiptEvent
+  | OwnReadReceiptEvent
+  | OwnMessageEvent
   | ConnectionErrorEvent
   | PairingStateEvent
   | FatalEvent;

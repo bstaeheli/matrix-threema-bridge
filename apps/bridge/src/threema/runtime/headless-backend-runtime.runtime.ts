@@ -485,12 +485,17 @@
     // is the bridge event store, intra-process dedup is __dispatchInbound.
     function startInboundMessageObserver(handle, options, startedAt) {
       const wantsMessages = !!options?.onIncomingMessage;
-      const wantsReactions = !!options?.onIncomingReaction;
+      // Own (outbound) phone-sent messages, for double-puppet mirroring (WP8/#60). Also fires for
+      // the reflection of bridge-sent Matrix→Threema messages — the adapter's pending-echo tracker
+      // and the router's events-store backstop both filter those out downstream.
+      const wantsOwnMessages = !!options?.onOwnMessage;
+      const wantsReactions = !!options?.onIncomingReaction || !!options?.onOwnReaction;
       const wantsReadReceipts = !!options?.onIncomingReadReceipt;
+      const wantsOwnReadReceipts = !!options?.onOwnReadReceipt;
       const wantsEdits = !!options?.onIncomingEdit;
       const wantsDeletes = !!options?.onIncomingDelete;
-      const wantsStateChanges = wantsReactions || wantsReadReceipts || wantsEdits || wantsDeletes;
-      if (!wantsMessages && !wantsStateChanges) return () => {};
+      const wantsStateChanges = wantsReactions || wantsReadReceipts || wantsOwnReadReceipts || wantsEdits || wantsDeletes;
+      if (!wantsMessages && !wantsOwnMessages && !wantsStateChanges) return () => {};
       const DELTA_ADDED = 0; // DeltaUpdateType.ADDED
       const GRACE_MS = 10000;
       // Only watch reactions/read-state on reasonably recent messages so we don't subscribe to the
@@ -511,6 +516,7 @@
       const watchedMessageIds = new Set();            // messageId -> subscribed
       const seenReactionKeys = new Map();             // messageId -> Set("senderIdentity|emoji")
       const reportedReadMessageIds = new Set();       // outbound messageIds already reported read
+      const reportedOwnReadMessageIds = new Set();    // inbound messageIds already reported read-by-owner
       const seenEditTimestamps = new Map();           // messageId -> lastEditedAt epoch ms
       const reportedDeletedMessageIds = new Set();    // inbound messageIds already reported deleted
 
@@ -567,6 +573,22 @@
             reportedReadMessageIds.add(messageId);
             if (!isBaseline) {
               options.onIncomingReadReceipt({ conversationTag, messageId });
+            }
+          }
+        }
+        // --- Own read receipt (the user read an inbound message, e.g. on the phone) — #22 ---
+        // Groups included (no receiverType restriction: the owner's read state is theirs alone).
+        // ASSUMPTION (not yet verified live, see plan WP2): the phone's read state reflects to
+        // this device as view.readAt on inbound message models. If only conversation-level state
+        // reflects, watch the conversation store's unread/read state instead.
+        // No read-echo tracking: the two residual loops (bridge markRead re-observed here; the
+        // owner's mirrored Matrix receipt EDU -> handleReadReceipt -> markRead) are both
+        // idempotent, and the Matrix receipt path is already debounced 1500 ms.
+        if (wantsOwnReadReceipts && view.direction !== 1) {
+          if (view.readAt !== undefined && !reportedOwnReadMessageIds.has(messageId)) {
+            reportedOwnReadMessageIds.add(messageId);
+            if (!isBaseline) {
+              options.onOwnReadReceipt({ conversationTag, messageId });
             }
           }
         }
@@ -640,8 +662,15 @@
         const sep = key.indexOf("|");
         const senderIdentity = key.slice(0, sep);
         const emoji = key.slice(sep + 1);
-        if (senderIdentity === ownIdentity) return; // drop self-reactions (echo prevention)
-        options.onIncomingReaction({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
+        if (senderIdentity === ownIdentity) {
+          // Own reaction: made on the phone OR the reflection of a bridge-sent reaction. Forward
+          // to the own-reaction pipe (double puppeting, #23) — the adapter's pending-echo tracker
+          // swallows the bridge echoes and forwards only genuine phone reactions. Baseline seeding
+          // in watchMessage already prevents restart replay.
+          options.onOwnReaction?.({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
+          return;
+        }
+        options.onIncomingReaction?.({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
       }
 
       async function handleNewMessage(conversationTag, receiverStore, receiverType, msgStore) {
@@ -649,24 +678,37 @@
         try { receiver = receiverStore.get ? receiverStore.get() : receiverStore; } catch { return; }
         let msg;
         try { msg = msgStore.get(); } catch { return; }
-        if (msg?.view?.direction === 1) return; // outbound — never echo our own sends
-        const receivedAt = msg?.view?.receivedAt;
-        // Skip historical messages dragged in by the post-connect reflection sync.
-        if (!receivedAt || receivedAt.getTime() < startedAt - GRACE_MS) return;
+        // Outbound: either the bridge's own Matrix→Threema send reflecting back (must not echo to
+        // Matrix — the adapter/router filter those downstream), or a message typed on the phone
+        // (double-puppet mirroring, WP8/#60). Only pursue outbound at all when onOwnMessage is wired.
+        const isOwn = msg?.view?.direction === 1;
+        if (isOwn && !wantsOwnMessages) return;
+        // Historical-skip floor: drops the post-connect reflection sync of older history. Inbound
+        // messages carry receivedAt; own (outbound) messages don't, so fall back to createdAt.
+        const messageTs = msg?.view?.receivedAt ?? msg?.view?.createdAt;
+        if (!messageTs || messageTs.getTime() < startedAt - GRACE_MS) return;
         const messageId = msg.view.id.toString();
         let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media;
         if (receiverType === 0) {
+          // Contact-conversation receiver is the counterparty regardless of message direction.
           senderIdentity = receiver.view.identity;
           senderName = receiver.view.displayName;
           senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
         } else {
           groupName = receiver.view.displayName;
-          try {
-            const sender = msg.controller.sender().get();
-            senderIdentity = sender.view.identity;
-            senderName = sender.view.displayName;
-            senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
-          } catch { return; }
+          if (isOwn) {
+            // Own group message: the sender is trivially us. Skip msg.controller.sender() — it is
+            // only exercised elsewhere for inbound (direction !== 1) messages, so its behavior on an
+            // outbound message is unproven; ownIdentity is already known and risk-free.
+            senderIdentity = ownIdentity;
+          } else {
+            try {
+              const sender = msg.controller.sender().get();
+              senderIdentity = sender.view.identity;
+              senderName = sender.view.displayName;
+              senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
+            } catch { return; }
+          }
           // Collect group members (creator + members set), excluding own identity.
           try {
             const groupView = receiver.view;
@@ -695,10 +737,17 @@
           // (BigInt) is the target. Stringify to the decimal form the bridge stores as threema_message_id.
           quotedMessageId = msg.view.quotedMessageId?.toString();
         } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
+          // waitForBlobAndFetch works the same for outbound (own) messages: the blob is already on
+          // disk from our own send (or the phone's), no network fetch needed for state=synced.
           media = await waitForBlobAndFetch(msgStore, 15000);
           if (!media) { hlog("warn", "[headless] observer: media not available, skipping", messageId); return; }
         } else {
           return; // unsupported message type
+        }
+        if (isOwn) {
+          hlog("debug", "[headless] observer dispatching own message:", conversationTag, messageId, "media:", media !== undefined);
+          options.onOwnMessage?.({ senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId });
+          return;
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
         __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId });
@@ -728,7 +777,7 @@
               // on the store we per-message subscribe). Detect it before handleNewMessage, which
               // skips deleted/historical messages.
               maybeEmitDelete(conversationTag, receiverType, msgStore);
-              if (wantsMessages) {
+              if (wantsMessages || wantsOwnMessages) {
                 void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore)
                   .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
               }
@@ -745,7 +794,7 @@
         // watchMessage seeds reaction/read baselines for recent messages without re-emitting.
         try {
           for (const msgStore of messagesSet.get()) {
-            if (wantsMessages) {
+            if (wantsMessages || wantsOwnMessages) {
               void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore).catch(() => {});
             }
             watchMessage(conversationTag, receiverType, msgStore);

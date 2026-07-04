@@ -152,6 +152,26 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
+    // Double-puppet own-message mirror (WP8/#60): the owner's own Threema message was already
+    // mirrored to this exact Matrix event id by ThreemaIncomingTextRouter.routeOwnMessage
+    // (direction="threema-to-matrix") BEFORE the homeserver replays it back through the AS
+    // transaction stream — an owner-token send is not covered by the AS-namespace suppressEcho
+    // filter, and event.sender IS portal.ownerMatrixUserId (the owner sent it as themselves), so
+    // it reaches here looking exactly like a genuine Matrix-typed message. The events idempotency
+    // index is composite on (owner, login, matrixEventId, direction) (migrations.ts
+    // events_matrix_dedup_idx), so the claim below would treat this as a brand-new
+    // matrix-to-threema event and re-send it to Threema, looping the just-arrived phone message
+    // straight back out. Guard explicitly (mirrors the reaction dedup below): any existing mapping
+    // for this matrixEventId, in either direction, means it was already bridged.
+    const alreadyBridged = await this.#events.getThreemaMessageIdForMatrixEvent(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.eventId
+    );
+    if (alreadyBridged !== undefined) {
+      return { portal, deduplicated: true };
+    }
+
     // Atomically claim this Matrix event before sending. If the claim is not inserted, a prior
     // delivery already owns it (homeserver redelivery): skip to avoid duplicate Threema sends.
     const { inserted } = await this.#events.recordEvent({
@@ -197,6 +217,20 @@ export class AppServiceTextMessageRouter {
     }
     if (event.sender !== portal.ownerMatrixUserId) {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
+    }
+
+    // Owner-token double-puppet mirrors are NOT covered by the AS suppressEcho filter (which only
+    // knows the appservice namespace): a Threema reaction the bridge just mirrored as the owner
+    // (#23) comes back through the AS transaction looking like a genuine owner reaction. If this
+    // event id is already recorded as a threema-to-matrix mirror, drop it here — otherwise it
+    // would loop straight back to Threema.
+    const mirrored = await this.#reactions.findByMatrixReactionEventId(
+      portal.ownerMatrixUserId,
+      portal.loginId,
+      event.eventId
+    );
+    if (mirrored !== undefined && mirrored.direction === "threema-to-matrix") {
+      return { portal, deduplicated: true };
     }
 
     // Claim the reaction event before sending, to dedup homeserver redelivery.

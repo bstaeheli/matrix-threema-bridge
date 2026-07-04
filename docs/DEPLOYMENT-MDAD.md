@@ -139,6 +139,31 @@ matrix_threema_bridge_registration_group: "matrix"   # group name or numeric gid
 > `matrix_threema_bridge_registration_group` to that group — otherwise Synapse
 > loses read access to the registration.
 
+### Optional: Enable double puppeting (#26)
+
+Double puppeting mirrors your own Threema-app reactions/reads into Matrix under your real account
+and auto-joins you into portals/spaces (instead of only inviting). It is off by default and every
+piece of it is best-effort — leaving it disabled, or misconfiguring it, changes nothing about the
+bridge's normal operation. See [FEATURES.md](FEATURES.md) and
+[ARCHITECTURE.md](ARCHITECTURE.md#matrix-side-double-puppeting) for what it does and does not cover.
+
+**Prerequisite:** a separate homeserver appservice registration for
+[`matrix-appservice-double-puppet`](https://github.com/Sorunome/matrix-appservice-double-puppet)
+must already be installed and registered with your homeserver — this bridge does not run or manage
+it. Follow that project's own MDAD/Synapse setup instructions first. Once it is installed, copy its
+registration's `as_token` (**not** this bridge's own `matrix_threema_bridge_as_token`) into your
+`vars.yml`:
+
+```yaml
+matrix_threema_bridge_double_puppet_enabled: true
+matrix_threema_bridge_double_puppet_as_token: "<matrix-appservice-double-puppet's as_token>"
+```
+
+`validate_config.yml` fails the playbook run if `matrix_threema_bridge_double_puppet_enabled` is
+`true` but the token is empty. If the double-puppet appservice is later removed or its registration
+breaks, the bridge logs one warning at boot (`checkLoginFlow`) and silently falls back to
+single-puppet behavior — it does not crash or block message delivery.
+
 ## Step 4: Deploy
 
 The Synapse side (registration mount + DB creation) is applied by MDAD; the

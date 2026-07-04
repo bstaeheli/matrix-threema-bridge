@@ -190,6 +190,77 @@ void test("event is delivered to onEvent and does not resolve any pending reques
   endpoint.dispose();
 });
 
+void test("ownReadReceipt and ownReaction events are delivered to onEvent", () => {
+  const receivedEvents: ChildEvent[] = [];
+  const endpoint = new RpcEndpoint({
+    send: () => {
+      /* no-op */
+    },
+    onEvent: (event) => {
+      receivedEvents.push(event);
+    }
+  });
+
+  endpoint.handleMessage({
+    kind: "event",
+    type: "ownReadReceipt",
+    event: { conversationTag: "contact-ABCD1234", messageId: "11" }
+  });
+  endpoint.handleMessage({
+    kind: "event",
+    type: "ownReaction",
+    event: {
+      conversationTag: "contact-ABCD1234",
+      targetMessageId: "11",
+      senderIdentity: "MYOWNID1",
+      emoji: "👍",
+      action: "apply"
+    }
+  });
+
+  assert.deepEqual(
+    receivedEvents.map((e) => e.type),
+    ["ownReadReceipt", "ownReaction"]
+  );
+  endpoint.dispose();
+});
+
+void test("ownMessage event (WP8/#60) is delivered to onEvent, including media bytes", () => {
+  const receivedEvents: ChildEvent[] = [];
+  const endpoint = new RpcEndpoint({
+    send: () => {
+      /* no-op */
+    },
+    onEvent: (event) => {
+      receivedEvents.push(event);
+    }
+  });
+
+  endpoint.handleMessage({
+    kind: "event",
+    type: "ownMessage",
+    event: { conversationTag: "contact-ABCD1234", messageId: "12", body: "typed on my phone" }
+  });
+  endpoint.handleMessage({
+    kind: "event",
+    type: "ownMessage",
+    event: {
+      conversationTag: "contact-ABCD1234",
+      messageId: "13",
+      media: { type: "image", mimeType: "image/jpeg", bytes: Buffer.from("fake-bytes") }
+    }
+  });
+
+  assert.deepEqual(
+    receivedEvents.map((e) => e.type),
+    ["ownMessage", "ownMessage"]
+  );
+  const mediaEvent = receivedEvents[1] as Extract<ChildEvent, { type: "ownMessage" }>;
+  assert.ok(Buffer.isBuffer(mediaEvent.event.media?.bytes));
+  assert.equal(mediaEvent.event.media?.bytes.toString(), "fake-bytes");
+  endpoint.dispose();
+});
+
 void test("dispose() rejects still-pending requests", async () => {
   const endpoint = new RpcEndpoint({
     send: () => {

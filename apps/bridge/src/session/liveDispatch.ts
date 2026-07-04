@@ -189,6 +189,71 @@ export function createClientFactory(deps: {
           );
         }
       },
+      // Own-event mirroring (double puppeting, #22/#23): only wired when the feature is enabled,
+      // so disabled deployments never even receive the IPC callbacks' dispatches.
+      onOwnReaction:
+        config.double_puppet.enabled && config.bridge.features.reactions
+          ? (reaction) => {
+              logger.info(
+                { loginId: login.loginId, tag: reaction.conversationTag, action: reaction.action },
+                "Mirroring own Threema reaction to Matrix as owner"
+              );
+              void getIncomingText()
+                .routeOwnReaction({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: reaction.conversationTag,
+                  senderThreemaIdentity: reaction.senderIdentity,
+                  targetThreemaMessageId: reaction.targetMessageId,
+                  emoji: reaction.emoji,
+                  action: reaction.action
+                })
+                .catch((error) => {
+                  logger.error({ err: error, login: login.loginId }, "Failed to mirror own Threema reaction to Matrix");
+                });
+            }
+          : undefined,
+      onOwnReadReceipt:
+        config.double_puppet.enabled && config.bridge.features.read_receipts
+          ? (receipt) => {
+              void getIncomingText()
+                .routeOwnReadReceipt({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: receipt.conversationTag,
+                  threemaMessageId: receipt.messageId
+                })
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to mirror own Threema read receipt to Matrix"
+                  );
+                });
+            }
+          : undefined,
+      // Own-message mirroring (double puppeting, WP8/#60): gated only on double_puppet.enabled — no
+      // separate feature flag (ponytail), matching the plan's explicit "no new feature flag" call.
+      onOwnMessage: config.double_puppet.enabled
+        ? (message) => {
+            logger.info(
+              { loginId: login.loginId, tag: message.conversationTag, hasMedia: message.media !== undefined },
+              "Mirroring own Threema message to Matrix as owner"
+            );
+            void getIncomingText()
+              .routeOwnMessage({
+                ownerMatrixUserId: login.ownerMatrixUserId,
+                loginId: login.loginId,
+                threemaMessageId: message.messageId,
+                threemaConversationId: message.conversationTag,
+                body: message.body,
+                media: message.media,
+                quotedThreemaMessageId: message.quotedMessageId
+              })
+              .catch((error) => {
+                logger.error({ err: error, login: login.loginId }, "Failed to mirror own Threema message to Matrix");
+              });
+          }
+        : undefined,
       onIncomingReaction: config.bridge.features.reactions
         ? (reaction) => {
             logger.info(

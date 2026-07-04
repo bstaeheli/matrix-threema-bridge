@@ -7,6 +7,9 @@ import {
   type IncomingThreemaDeleteEvent,
   type IncomingThreemaEditEvent,
   type IncomingThreemaMessageEvent,
+  type IncomingThreemaOwnMessageEvent,
+  type IncomingThreemaOwnReactionEvent,
+  type IncomingThreemaOwnReadReceiptEvent,
   type IncomingThreemaReactionEvent,
   type IncomingThreemaReadReceiptEvent,
   type LoadedThreemaIdentity,
@@ -29,14 +32,44 @@ const keyStoragePaths = [
   ["data", "keystorage.pb3"]
 ] as const;
 
+/**
+ * How long a bridge-sent reaction's expected observer echo is remembered. The reflection normally
+ * arrives within seconds; after the TTL an unconsumed entry is treated as a genuine phone reaction.
+ */
+const REACTION_ECHO_TTL_MS = 60_000;
+
+/**
+ * How long a bridge-sent message's expected observer echo is remembered (WP8/#60). Longer than the
+ * reaction TTL: a media send can take longer to reflect than a reaction. A slipped echo (TTL expiry
+ * before the reflection arrives) mirrors as one duplicate message — the events-store backstop in
+ * ThreemaIncomingTextRouter.routeOwnMessage is the second, restart-safe layer.
+ */
+const MESSAGE_ECHO_TTL_MS = 120_000;
+
 export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #profileDir: string;
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnReaction: ((reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>) | undefined;
+  /**
+   * Bridge-sent reactions whose observer echo is still expected, keyed
+   * `targetMessageId|emoji|action` → expiry epoch ms. Consume-once with a TTL: the runtime
+   * reflects our own sendReaction back as an own-reaction, which must not be mirrored to Matrix
+   * again (#23). Anything not registered here is a genuine phone reaction and is forwarded.
+   */
+  readonly #pendingReactionEchoes = new Map<string, number>();
   readonly #onIncomingEdit: ((edit: IncomingThreemaEditEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingDelete: ((deletion: IncomingThreemaDeleteEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReadReceipt: ((receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnReadReceipt: ((receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>) | undefined;
+  readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
+  /**
+   * Bridge-sent messages whose observer echo is still expected, keyed by the `threemaMessageId`
+   * returned from the send (consume-once, ~2 min TTL) — same seam as {@link #pendingReactionEchoes}
+   * (WP1/#23), applied to own-message mirroring (WP8/#60).
+   */
+  readonly #pendingMessageEchoes = new Map<string, number>();
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
 
@@ -45,9 +78,12 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onIncomingReaction = options.onIncomingReaction;
+    this.#onOwnReaction = options.onOwnReaction;
     this.#onIncomingEdit = options.onIncomingEdit;
     this.#onIncomingDelete = options.onIncomingDelete;
     this.#onIncomingReadReceipt = options.onIncomingReadReceipt;
+    this.#onOwnReadReceipt = options.onOwnReadReceipt;
+    this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
   }
 
@@ -71,9 +107,12 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       profileDir: this.#profileDir,
       onIncomingMessage: this.#onIncomingMessage,
       onIncomingReaction: this.#onIncomingReaction,
+      onOwnReaction: (reaction) => this.#handleOwnReaction(reaction),
       onIncomingEdit: this.#onIncomingEdit,
       onIncomingDelete: this.#onIncomingDelete,
       onIncomingReadReceipt: this.#onIncomingReadReceipt,
+      onOwnReadReceipt: this.#onOwnReadReceipt,
+      onOwnMessage: (message) => this.#handleOwnMessage(message),
       onConnectionError: this.#onConnectionError
     });
     this.#loadedIdentity = identity;
@@ -88,6 +127,9 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   }
 
   public async sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {
+    // Register the expected observer echo BEFORE forwarding (content-keyed, since the
+    // threemaMessageId isn't known yet) so a fast reflection cannot race the registration (#60).
+    this.#registerPendingMessageEcho(messageEchoContentKey(options.conversationId, options.text, undefined));
     if (isGroupConversation(options.conversationId)) {
       const sendFn = this.#loadedIdentity?.sendGroupTextMessage;
       if (sendFn === undefined) {
@@ -96,6 +138,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
         );
       }
       const result = await sendFn(options.conversationId, options.text, options.quotedMessageId);
+      this.#registerPendingMessageEcho(result.messageId);
       return { threemaMessageId: result.messageId };
     }
 
@@ -108,10 +151,12 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
 
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
     const result = await sendFn(recipientIdentity, options.text, options.quotedMessageId);
+    this.#registerPendingMessageEcho(result.messageId);
     return { threemaMessageId: result.messageId };
   }
 
   public async sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage> {
+    this.#registerPendingMessageEcho(messageEchoContentKey(options.conversationId, undefined, options.media));
     if (isGroupConversation(options.conversationId)) {
       const sendFn = this.#loadedIdentity?.sendGroupMediaMessage;
       if (sendFn === undefined) {
@@ -120,6 +165,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
         );
       }
       const result = await sendFn(options.conversationId, options.media);
+      this.#registerPendingMessageEcho(result.messageId);
       return { threemaMessageId: result.messageId };
     }
 
@@ -132,6 +178,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
 
     const recipientIdentity = extractIdentityFromConversationId(options.conversationId);
     const result = await sendFn(recipientIdentity, options.media);
+    this.#registerPendingMessageEcho(result.messageId);
     return { threemaMessageId: result.messageId };
   }
 
@@ -142,7 +189,84 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
         "Cannot send reaction: Threema identity not loaded or sendReaction not available"
       );
     }
+    // Register the expected observer echo BEFORE forwarding, so a fast reflection cannot race the
+    // registration and leak back to Matrix as a phone reaction (#23).
+    this.#pendingReactionEchoes.set(
+      reactionEchoKey(options.targetMessageId, options.emoji, options.action),
+      Date.now() + REACTION_ECHO_TTL_MS
+    );
+    this.#pruneExpiredReactionEchoes();
     await sendFn(options.conversationId, options.targetMessageId, options.emoji, options.action);
+  }
+
+  /**
+   * Own-reaction seam (#23): swallow the pending echo of a bridge-sent reaction (consume-once),
+   * forward everything else (genuine reactions made on the owner's phone).
+   */
+  #handleOwnReaction(reaction: IncomingThreemaOwnReactionEvent): void | Promise<void> {
+    const key = reactionEchoKey(reaction.targetMessageId, reaction.emoji, reaction.action);
+    const expiry = this.#pendingReactionEchoes.get(key);
+    if (expiry !== undefined) {
+      this.#pendingReactionEchoes.delete(key);
+      if (expiry > Date.now()) {
+        return; // bridge echo — already applied from Matrix, do not mirror back
+      }
+    }
+    return this.#onOwnReaction?.(reaction);
+  }
+
+  #pruneExpiredReactionEchoes(): void {
+    const now = Date.now();
+    for (const [key, expiry] of this.#pendingReactionEchoes) {
+      if (expiry <= now) {
+        this.#pendingReactionEchoes.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Register the expected observer echo of a just-sent message (WP8/#60), consume-once with a TTL.
+   * Registered AFTER the send resolves — the threemaMessageId is only known then (unlike reactions,
+   * whose target key is known upfront). A same-process race is possible if the observer's delta
+   * fires before this registration lands; the events-store backstop in
+   * ThreemaIncomingTextRouter.routeOwnMessage is the restart-safe second layer for that case. A
+   * slipped echo mirrors as one duplicate message — accepted per plan.
+   */
+  #registerPendingMessageEcho(key: string): void {
+    this.#pendingMessageEchoes.set(key, Date.now() + MESSAGE_ECHO_TTL_MS);
+    this.#pruneExpiredMessageEchoes();
+  }
+
+  /**
+   * Own-message seam (WP8/#60): swallow the pending echo of a bridge-sent message (consume-once),
+   * forward everything else (genuine messages typed on the owner's phone).
+   */
+  #handleOwnMessage(message: IncomingThreemaOwnMessageEvent): void | Promise<void> {
+    // Match either the content key (registered pre-send) or the threemaMessageId (post-send); the
+    // former wins the reflection race, the latter is a belt-and-suspenders fallback.
+    // One send registers two keys (content + threemaMessageId); consume BOTH on the first echo so a
+    // single send swallows exactly one observation (consume-once), not two.
+    const keys = [messageEchoContentKey(message.conversationTag, message.body, message.media), message.messageId];
+    const now = Date.now();
+    let isEcho = false;
+    for (const key of keys) {
+      const expiry = this.#pendingMessageEchoes.get(key);
+      if (expiry !== undefined) {
+        this.#pendingMessageEchoes.delete(key);
+        if (expiry > now) isEcho = true;
+      }
+    }
+    if (isEcho) return; // bridge echo — already sent from Matrix, do not mirror back
+    return this.#onOwnMessage?.(message);
+  }
+
+  #pruneExpiredMessageEchoes(): void {
+    const now = Date.now();
+    for (const [key, expiry] of this.#pendingMessageEchoes) {
+      if (expiry <= now) {
+        this.#pendingMessageEchoes.delete(key);
+      }
+    }
   }
 
   public async editMessage(options: EditMessageOptions): Promise<void> {
@@ -202,6 +326,22 @@ export function extractIdentityFromConversationId(conversationId: string): strin
 
 function isGroupConversation(conversationId: string): boolean {
   return conversationId.startsWith("group-");
+}
+
+function reactionEchoKey(targetMessageId: string, emoji: string, action: string): string {
+  return `${targetMessageId}|${emoji}|${action}`;
+}
+
+// Content-derived echo key, computable *before* a send (unlike the threemaMessageId, only known
+// after). Registered before forwarding to the vendor so a fast observer reflection cannot race the
+// registration (the threemaMessageId-keyed entry alone loses that race — WP8/#60 echo bug).
+function messageEchoContentKey(
+  conversationId: string,
+  body: string | undefined,
+  media: { readonly bytes: { readonly length: number }; readonly mimeType: string } | undefined
+): string {
+  if (media !== undefined) return `${conversationId}|m|${media.bytes.length}|${media.mimeType}`;
+  return `${conversationId}|t|${body ?? ""}`;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

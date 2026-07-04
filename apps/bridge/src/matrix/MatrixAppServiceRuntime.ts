@@ -498,17 +498,45 @@ export class MatrixAppServiceMessenger implements ManagementMessenger {
   }
 }
 
+/**
+ * Narrow owner-join surface of the DoublePuppetService (#26) — kept local so this file depends
+ * only on what it calls (pattern: ThreemaIncomingTextRouter's OwnerPuppetService).
+ */
+export interface RoomJoinPuppetService {
+  isEnabled(): boolean;
+  joinRoomAsOwner(ownerMatrixUserId: string, roomId: string): Promise<boolean>;
+}
+
 export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #intents: MatrixAppServiceIntentProvider;
   readonly #botMatrixUserId: string;
+  readonly #doublePuppet: RoomJoinPuppetService | undefined;
   /** Last display name written per ghost — avoids redundant profile PUTs on every message. */
   readonly #knownGhostDisplayNames = new Map<string, string>();
   /** Last time the owner's membership was checked per room — throttles the re-invite GET (Part B, #51). */
   readonly #ownerInviteCheckedAt = new Map<string, number>();
 
-  public constructor(options: { readonly intents: MatrixAppServiceIntentProvider; readonly botMatrixUserId: string }) {
+  public constructor(options: {
+    readonly intents: MatrixAppServiceIntentProvider;
+    readonly botMatrixUserId: string;
+    /** Owner auto-join via double puppeting (#26). Omit/disabled → invite-only, unchanged from today. */
+    readonly doublePuppet?: RoomJoinPuppetService;
+  }) {
     this.#intents = options.intents;
     this.#botMatrixUserId = options.botMatrixUserId;
+    this.#doublePuppet = options.doublePuppet;
+  }
+
+  /**
+   * Best-effort, fire-and-forget owner auto-join (#26): the invite from createRoom already covers
+   * clients that surface it, but some clients hide space/group invites, so join the owner directly
+   * on top when double puppeting is available. Never blocks or throws — a failure here must not
+   * affect room creation, which already invited the owner.
+   */
+  #joinOwnerInBackground(roomId: string, ownerMatrixUserId: string): void {
+    const doublePuppet = this.#doublePuppet;
+    if (doublePuppet === undefined || !doublePuppet.isEnabled()) return;
+    void doublePuppet.joinRoomAsOwner(ownerMatrixUserId, roomId).catch(() => {});
   }
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
@@ -529,6 +557,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       preset: "trusted_private_chat",
       name: options.suggestedName
     });
+    this.#joinOwnerInBackground(room.room_id, options.ownerMatrixUserId);
     return room.room_id;
   }
 
@@ -547,6 +576,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       preset: "trusted_private_chat",
       name: options.roomName
     });
+    this.#joinOwnerInBackground(room.room_id, options.ownerMatrixUserId);
     return room.room_id;
   }
 
@@ -743,6 +773,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       name: options.name,
       creation_content: { type: "m.space" }
     });
+    this.#joinOwnerInBackground(room.room_id, options.ownerMatrixUserId);
     return room.room_id;
   }
 
@@ -839,6 +870,14 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
 
     const membership = await ghostIntent.getRoomMembership(roomId, ownerMatrixUserId).catch(() => undefined);
     if (membership === "join" || membership === "invite") return;
+
+    // Double puppeting (#26): prefer joining the owner directly — this also lazily adopts
+    // portals/spaces created before double puppeting was enabled, bounded by the throttle above.
+    // Fall back to the existing ghost invite when disabled or the join attempt fails.
+    if (this.#doublePuppet !== undefined && this.#doublePuppet.isEnabled()) {
+      const joined = await this.#doublePuppet.joinRoomAsOwner(ownerMatrixUserId, roomId).catch(() => false);
+      if (joined) return;
+    }
 
     await ghostIntent.invite(roomId, ownerMatrixUserId).catch(() => {});
   }

@@ -99,9 +99,12 @@ export class HeadlessBackendRuntimeLoader {
       profileDir: input.profileDir,
       onIncomingMessage: input.onIncomingMessage,
       onIncomingReaction: input.onIncomingReaction,
+      onOwnReaction: input.onOwnReaction,
       onIncomingEdit: input.onIncomingEdit,
       onIncomingDelete: input.onIncomingDelete,
       onIncomingReadReceipt: input.onIncomingReadReceipt,
+      onOwnReadReceipt: input.onOwnReadReceipt,
+      onOwnMessage: input.onOwnMessage,
       onConnectionError: input.onConnectionError,
       ...(onLog ? { onLog } : {})
     })) as {

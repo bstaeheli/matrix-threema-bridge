@@ -73,6 +73,15 @@ threema:
   # SPKI certificate pinning for Threema servers (defaults to true). Kill-switch only.
   # tls_pinning: true
 
+# Appservice double puppeting (#26): opt-in, off by default. Mirrors the owner's own Threema-side
+# reactions/reads into Matrix under their real account (instead of dropping them), and auto-joins
+# the owner into portals/spaces instead of only inviting. Requires a dedicated homeserver
+# appservice registration (e.g. matrix-appservice-double-puppet) whose as_token is set below.
+# On any failure the bridge silently falls back to today's single-puppet behavior.
+# double_puppet:
+#   enabled: true
+#   as_token: REPLACE_WITH_DOUBLE_PUPPET_APPSERVICE_AS_TOKEN
+
 # Directory where per-user Threema Desktop profiles (key storage) are stored.
 # Each user login gets an isolated subdirectory.
 # When running via the Docker bridge service in docker-compose, use: /data/profiles

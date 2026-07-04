@@ -215,6 +215,70 @@ export interface ThreemaIncomingReadReceiptEvent {
   readonly threemaMessageId: string;
 }
 
+/** The owner's own Threema reaction (made on the phone) to mirror into Matrix as the owner (#23). */
+export interface ThreemaOwnReactionEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** The owner's own Threema identity — the dedup key in the reactions store. */
+  readonly senderThreemaIdentity: string;
+  readonly targetThreemaMessageId: string;
+  readonly emoji: string;
+  readonly action: ReactionAction;
+}
+
+/** The owner read an inbound Threema message (e.g. on the phone); mirror as an owner receipt (#22). */
+export interface ThreemaOwnReadReceiptEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  /** The Threema message id the owner read. */
+  readonly threemaMessageId: string;
+}
+
+/**
+ * The owner's own Threema message (typed/sent on the phone) to mirror into Matrix as the owner via
+ * double puppeting (WP8/#60). Own message CREATE only (text + media) — edits/deletes are WP8b.
+ */
+export interface ThreemaOwnMessageEvent {
+  readonly ownerMatrixUserId: string;
+  readonly loginId: string;
+  readonly threemaConversationId: string;
+  readonly threemaMessageId: string;
+  readonly body?: string;
+  readonly media?: IncomingThreemaMediaContent;
+  /** Decimal Threema message id this message quotes (reply), if any. */
+  readonly quotedThreemaMessageId?: string;
+}
+
+/**
+ * Narrow owner-attribution surface of the DoublePuppetService (#26) — kept local so the router
+ * depends only on what it calls (pattern: SpaceManager's SpaceRoomService).
+ */
+export interface OwnerPuppetService {
+  isEnabled(): boolean;
+  sendReadReceiptAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void>;
+  sendReactionAsOwner(
+    ownerMatrixUserId: string,
+    roomId: string,
+    targetEventId: string,
+    emoji: string
+  ): Promise<{ readonly matrixEventId: string } | undefined>;
+  redactAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void>;
+  /** Send a text message as the owner (double puppeting, WP8/#60). */
+  sendMessageAsOwner(
+    ownerMatrixUserId: string,
+    roomId: string,
+    options: { readonly text: string; readonly inReplyToEventId?: string }
+  ): Promise<{ readonly matrixEventId: string } | undefined>;
+  /** Upload and send a media message as the owner (double puppeting, WP8/#60). */
+  sendMediaAsOwner(
+    ownerMatrixUserId: string,
+    roomId: string,
+    media: IncomingThreemaMediaContent
+  ): Promise<{ readonly matrixEventId: string } | undefined>;
+}
+
 export interface ThreemaIncomingTextRouterOptions {
   readonly portals: PortalStore;
   readonly remoteUsers: RemoteUserStore;
@@ -226,6 +290,8 @@ export interface ThreemaIncomingTextRouterOptions {
   readonly displaynameTemplate?: string;
   /** Space manager for filing portal rooms under the login's personal space. */
   readonly spaces?: SpaceManager;
+  /** Double-puppet owner attribution (#26). Omit/disabled → own-event routes are no-ops. */
+  readonly doublePuppet?: OwnerPuppetService;
 }
 
 /**
@@ -274,6 +340,7 @@ export class ThreemaIncomingTextRouter {
   readonly #reactions: ReactionStore;
   readonly #displaynameTemplate: string;
   readonly #spaces: SpaceManager | undefined;
+  readonly #doublePuppet: OwnerPuppetService | undefined;
   /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
   readonly #knownDisplayNames = new Map<string, string>();
   /** Cache of last-known avatar hash per ghost user, to avoid redundant uploads within a session. */
@@ -299,6 +366,7 @@ export class ThreemaIncomingTextRouter {
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
     this.#spaces = options.spaces;
+    this.#doublePuppet = options.doublePuppet;
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
@@ -611,6 +679,174 @@ export class ThreemaIncomingTextRouter {
         eventId: targetEventId
       })
       .catch(() => {});
+  }
+
+  /**
+   * Mirror the owner's own Threema read (phone) into Matrix as an owner read receipt via double
+   * puppeting (#22). Best-effort: no-op on unknown mapping, unknown portal, or disabled service.
+   */
+  public async routeOwnReadReceipt(event: ThreemaOwnReadReceiptEvent): Promise<void> {
+    const doublePuppet = this.#doublePuppet;
+    if (doublePuppet === undefined || !doublePuppet.isEnabled()) return;
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaMessageId
+    );
+    if (targetEventId === undefined) return;
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    await doublePuppet
+      .sendReadReceiptAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, targetEventId)
+      .catch(() => {});
+  }
+
+  /**
+   * Mirror the owner's own Threema reaction (phone) into Matrix as an owner m.reaction via double
+   * puppeting (#23). Mirrors {@link routeIncomingReaction}: deduped through the reactions store
+   * keyed by the owner's own Threema identity (no collision with the MATRIX_SELF_REACTOR
+   * sentinel). Known millisecond race: the mirrored reaction's AS redelivery can arrive before
+   * setMatrixReactionEventId persists — worst case one idempotent duplicate re-apply to Threema.
+   */
+  public async routeOwnReaction(event: ThreemaOwnReactionEvent): Promise<void> {
+    const doublePuppet = this.#doublePuppet;
+    if (doublePuppet === undefined || !doublePuppet.isEnabled()) return;
+    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.targetThreemaMessageId
+    );
+    if (targetEventId === undefined) return; // unknown original — drop
+    const portal = await this.#portals.getPortalByConversation(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaConversationId
+    );
+    if (portal === undefined) return;
+
+    const key = {
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      targetThreemaMessageId: event.targetThreemaMessageId,
+      senderIdentity: event.senderThreemaIdentity,
+      emoji: event.emoji
+    };
+
+    if (event.action === "withdraw") {
+      const existing = await this.#reactions.findByContent(key);
+      if (existing?.matrixReactionEventId !== undefined) {
+        await doublePuppet
+          .redactAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, existing.matrixReactionEventId)
+          .catch(() => {});
+      }
+      await this.#reactions.deleteByContent(key);
+      return;
+    }
+
+    const { inserted } = await this.#reactions.recordReaction({ ...key, direction: "threema-to-matrix" });
+    if (!inserted) return; // already mirrored (observer re-fire / restart)
+
+    try {
+      const sent = await doublePuppet.sendReactionAsOwner(
+        event.ownerMatrixUserId,
+        portal.matrixRoomId,
+        targetEventId,
+        event.emoji
+      );
+      if (sent === undefined) {
+        // Degraded single-puppet fallback: roll back the dedup row so a later retry can re-send.
+        await this.#reactions.deleteByContent(key);
+        return;
+      }
+      await this.#reactions.setMatrixReactionEventId(key, sent.matrixEventId);
+    } catch (error) {
+      await this.#reactions.deleteByContent(key);
+      throw error;
+    }
+  }
+
+  /**
+   * Mirror the owner's own Threema message (typed/sent on the phone) into Matrix as the owner via
+   * double puppeting (WP8/#60). Own message CREATE only — edits/deletes are WP8b.
+   *
+   * Echo defense, two layers (layer 1 is the adapter's pending-set; this is the restart-safe
+   * backstop): a bridge-sent Matrix→Threema message already has a mapping row for this
+   * threemaMessageId (recorded by AppServiceTextMessageRouter, threema_message_id attached once the
+   * send resolves) — {@link BridgeEventStore.getMatrixEventIdForThreemaMessage} is direction-agnostic
+   * and finds it regardless of which side created the row, so it doubles as the right check here (NOT
+   * {@link BridgeEventStore.hasEventForThreemaMessage}, which filters to threema-to-matrix rows only
+   * and would never match a bridge-sent message's matrix-to-threema row). A phone-typed message has
+   * no such mapping and proceeds.
+   *
+   * Best-effort; no-op when doublePuppet is absent/disabled. Handles both 1:1 (`contact-`) and group
+   * (`group-`) conversation tags.
+   */
+  public async routeOwnMessage(event: ThreemaOwnMessageEvent): Promise<void> {
+    const doublePuppet = this.#doublePuppet;
+    if (doublePuppet === undefined || !doublePuppet.isEnabled()) return;
+    if (event.body === undefined && event.media === undefined) return;
+
+    const alreadyBridged = await this.#events.getMatrixEventIdForThreemaMessage(
+      event.ownerMatrixUserId,
+      event.loginId,
+      event.threemaMessageId
+    );
+    if (alreadyBridged !== undefined) return; // bridge-sent echo (Matrix→Threema round trip)
+
+    let portal: Portal | undefined;
+    if (event.threemaConversationId.startsWith("group-")) {
+      // ponytail: own-message events carry no group name/member metadata (unlike inbound), so a
+      // brand-new group whose very first bridge-visible activity is a phone-typed own message
+      // cannot have its portal created here. Rare edge case — the portal is created normally as
+      // soon as any inbound group activity arrives. No-op rather than synthesizing a ghost-of-owner
+      // as the room creator.
+      portal = await this.#portals.getPortalByConversation(
+        event.ownerMatrixUserId,
+        event.loginId,
+        event.threemaConversationId
+      );
+      if (portal === undefined) return;
+    } else {
+      // 1:1: the contact identity is parseable straight from the tag and is safe to use as the
+      // ghost/portal key regardless of message direction (same as the inbound 1:1 path, where
+      // "senderThreemaIdentity" is always the counterparty, never literally who typed the message).
+      const contactIdentity = event.threemaConversationId.slice("contact-".length);
+      const ensured = await this.#ensureGhostAndPortal({
+        ownerMatrixUserId: event.ownerMatrixUserId,
+        loginId: event.loginId,
+        threemaConversationId: event.threemaConversationId,
+        senderThreemaIdentity: contactIdentity
+      });
+      portal = ensured.portal;
+    }
+
+    const inReplyToEventId = await this.#resolveQuotedEvent({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      quotedThreemaMessageId: event.quotedThreemaMessageId
+    });
+
+    const sent =
+      event.media !== undefined
+        ? await doublePuppet.sendMediaAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, event.media)
+        : await doublePuppet.sendMessageAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, {
+            text: event.body!,
+            ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
+          });
+    if (sent === undefined) return; // degraded single-puppet fallback
+
+    await this.#events.recordEvent({
+      ownerMatrixUserId: event.ownerMatrixUserId,
+      loginId: event.loginId,
+      direction: "threema-to-matrix",
+      matrixEventId: sent.matrixEventId,
+      threemaMessageId: event.threemaMessageId
+    });
   }
 
   /**

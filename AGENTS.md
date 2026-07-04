@@ -33,8 +33,12 @@ The roadmap is tracked as issues and milestones on
 - Route outgoing Matrix messages only through the owning Matrix user's Threema session.
 - Never route one user's Matrix events through another user's Threema identity or profile.
 - Use Matrix Application Service ghost users for Threema contacts.
-- Matrix-side double puppeting is not implemented. It remains an optional future feature
-  (tracked as a Codeberg issue); keep it possible, but the bridge must keep working without it.
+- Matrix-side double puppeting (#26) is implemented and opt-in (`double_puppet.enabled`, off by
+  default) via `DoublePuppetService`. It mirrors the owner's own Threema-side reactions/reads/
+  messages (create only; edits/deletes are a separate follow-up) and auto-joins the owner into
+  portals/spaces. The bridge must keep working identically when it is disabled or the
+  double-puppet appservice is absent/misconfigured — every double-puppet call is best-effort and
+  degrades to single-puppet behavior on any failure. Never log double-puppet access tokens.
 
 ## Storage and Database Rules
 

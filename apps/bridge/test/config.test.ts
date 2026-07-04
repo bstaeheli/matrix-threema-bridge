@@ -1,10 +1,26 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createAllowedUserMatcher, loadConfig } from "../src/config.js";
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
+
+/** Load the example config with extra YAML appended (for config-variant tests). */
+async function loadExampleWithExtra(extraYaml: string) {
+  const base = await readFile(exampleConfigPath, "utf8");
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-config-"));
+  try {
+    const configPath = path.join(tempDir, "config.yaml");
+    await writeFile(configPath, `${base}\n${extraYaml}\n`);
+    return await loadConfig(configPath);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
 
 void test("loads the development example config", async () => {
   const config = await loadConfig(path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example"));
@@ -18,6 +34,20 @@ void test("loads the development example config", async () => {
   assert.equal(config.appservice.sender_localpart, "threemabot");
   assert.equal(config.appservice.id, "matrix-threema-bridge");
   assert.deepEqual(config.bridge.allowed_users, ["@*:localhost"]);
+  // Double puppeting is opt-in: absent block defaults to disabled.
+  assert.equal(config.double_puppet.enabled, false);
+  assert.equal(config.double_puppet.as_token, undefined);
+});
+
+void test("double_puppet enabled with as_token parses", async () => {
+  const config = await loadExampleWithExtra('double_puppet:\n  enabled: true\n  as_token: "dp-token"');
+
+  assert.equal(config.double_puppet.enabled, true);
+  assert.equal(config.double_puppet.as_token, "dp-token");
+});
+
+void test("double_puppet enabled without as_token is rejected", async () => {
+  await assert.rejects(loadExampleWithExtra("double_puppet:\n  enabled: true"), /as_token/);
 });
 
 void test("createAllowedUserMatcher denies all when no patterns given (fail-closed)", () => {

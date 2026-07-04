@@ -71,12 +71,50 @@ export interface IncomingThreemaMessageEvent {
   readonly quotedMessageId?: string;
 }
 
+/**
+ * The bridge user's OWN message, typed/sent on the Threema phone, observed for mirroring into
+ * Matrix as the owner (double puppeting, WP8/#60). Same shape as {@link IncomingThreemaMessageEvent}
+ * (senderIdentity for groups is the bridge's own identity, computed without the vendor `sender()`
+ * call — see the runtime — since outbound messages don't reliably support it). Also emitted for the
+ * reflection of bridge-sent (Matrix→Threema) messages; the adapter's pending-echo tracker and the
+ * router's events-store backstop both swallow those before they reach the bridge.
+ */
+export interface IncomingThreemaOwnMessageEvent {
+  readonly senderIdentity?: string;
+  readonly senderName?: string;
+  readonly senderAvatarBytes?: Uint8Array;
+  readonly body?: string;
+  readonly media?: BackfillMessageMedia;
+  readonly groupName?: string;
+  readonly groupMembers?: readonly IncomingThreemaGroupMember[];
+  readonly groupAvatarBytes?: Uint8Array;
+  readonly conversationTag: string;
+  readonly messageId: string;
+  /** Decimal Threema message id this message quotes (reply), if any. */
+  readonly quotedMessageId?: string;
+}
+
 /** A reaction observed on a Threema message (a remote party reacted to a bridged message). */
 export interface IncomingThreemaReactionEvent {
   readonly conversationTag: string;
   /** The Threema message id the reaction targets. */
   readonly targetMessageId: string;
   /** Threema identity of the reactor. */
+  readonly senderIdentity: string;
+  readonly emoji: string;
+  readonly action: ReactionAction;
+}
+
+/**
+ * The bridge user's OWN reaction observed on a Threema message (double puppeting, #23). Emitted
+ * for reactions made on the owner's phone AND for the reflection of bridge-sent reactions; the
+ * adapter's pending-echo tracker swallows the latter before this event reaches the bridge.
+ */
+export interface IncomingThreemaOwnReactionEvent {
+  readonly conversationTag: string;
+  /** The Threema message id the reaction targets. */
+  readonly targetMessageId: string;
+  /** The bridge user's own 8-char Threema identity (used as the dedup key downstream). */
   readonly senderIdentity: string;
   readonly emoji: string;
   readonly action: ReactionAction;
@@ -108,15 +146,28 @@ export interface IncomingThreemaReadReceiptEvent {
   readonly messageId: string;
 }
 
+/**
+ * The bridge user read an inbound Threema message (double puppeting, #22) — observed as the
+ * phone's read state reflecting onto inbound message models. Groups included.
+ */
+export interface IncomingThreemaOwnReadReceiptEvent {
+  readonly conversationTag: string;
+  /** The Threema message id the owner read. */
+  readonly messageId: string;
+}
+
 export interface ThreemaDesktopAdapterOptions {
   readonly profileDir: string;
   readonly ownerMatrixUserId?: string;
   readonly loginId?: string;
   readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
   readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+  readonly onOwnReaction?: (reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>;
   readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
   readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
   readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
+  readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
+  readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly backendHost?: {
     loadExistingIdentity(
@@ -124,9 +175,12 @@ export interface ThreemaDesktopAdapterOptions {
         readonly profileDir: string;
         readonly onIncomingMessage?: (message: IncomingThreemaMessageEvent) => void | Promise<void>;
         readonly onIncomingReaction?: (reaction: IncomingThreemaReactionEvent) => void | Promise<void>;
+        readonly onOwnReaction?: (reaction: IncomingThreemaOwnReactionEvent) => void | Promise<void>;
         readonly onIncomingEdit?: (edit: IncomingThreemaEditEvent) => void | Promise<void>;
         readonly onIncomingDelete?: (deletion: IncomingThreemaDeleteEvent) => void | Promise<void>;
         readonly onIncomingReadReceipt?: (receipt: IncomingThreemaReadReceiptEvent) => void | Promise<void>;
+        readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
+        readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
         readonly onConnectionError?: (error: Error) => void;
       }
     ): Promise<LoadedThreemaIdentity>;

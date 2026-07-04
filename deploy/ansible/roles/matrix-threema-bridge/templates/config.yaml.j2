@@ -45,6 +45,12 @@ bridge:
 threema:
   environment: {{ matrix_threema_bridge_threema_environment }}
 
+double_puppet:
+  enabled: {{ matrix_threema_bridge_double_puppet_enabled | to_json }}
+{% if matrix_threema_bridge_double_puppet_as_token %}
+  as_token: "{{ matrix_threema_bridge_double_puppet_as_token }}"
+{% endif %}
+
 profiles_dir: /data/profiles
 
 logging:

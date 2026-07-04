@@ -10,20 +10,30 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 | ------------------------------------------- | :--------------: | :--------------: |
 | Text messages                               |        ✅        |        ✅        |
 | Images, video, audio, files (with captions) |        ✅        |        ✅        |
-| Reactions                                   |        ✅        |       ✅²        |
-| Read receipts                               |        ✅        |       ✅²        |
+| Reactions                                   |        ✅        |       ✅³        |
+| Read receipts                               |        ✅        |       ✅³        |
 | 1:1 chats                                   |        ✅        |        ✅        |
 | Group chats                                 |        ✅        |        ✅        |
 | Backfill of messages missed while offline¹  |        —         |        ✅        |
+| Own reactions/reads made on the Threema app |        —         |       ✅²        |
+| Own messages sent on the Threema app⁴       |        —         |       ✅²        |
 
 ¹ Matrix → Threema needs no bridge-side backfill: the homeserver queues AppService
 transactions while the bridge is offline and redelivers them once it is back, so Matrix
 messages sent during downtime reach Threema through the normal send path.
 
-² Sent by your contacts. Your **own** reactions and reads done in the Threema app are not
-yet mirrored into Matrix: representing them would require acting as your Matrix user, i.e.
-[Matrix-side double puppeting](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/7),
-which is not implemented yet.
+² Requires opt-in [double puppeting](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)
+(`double_puppet.enabled` in config, off by default) and a dedicated homeserver appservice
+(`matrix-appservice-double-puppet`) — see [ARCHITECTURE.md](ARCHITECTURE.md#matrix-side-double-puppeting).
+With it enabled, a reaction, read, or message done on your Threema phone is mirrored into Matrix
+under your own account, and you are auto-joined into portals/spaces instead of only invited.
+
+³ Sent by your contacts. Your own reactions and reads made in the Threema app are only mirrored
+into Matrix with double puppeting enabled — see note ².
+
+⁴ Text and media (images/video/audio/files), 1:1 and groups — mirrored as **create** only.
+Editing or deleting a message you sent from the Threema app is not yet mirrored (separate
+follow-up); edits/deletes of messages sent *through* the bridge already work in both directions.
 
 ## Platform
 
@@ -37,8 +47,8 @@ which is not implemented yet.
 
 ## Not yet implemented
 
-Avatar sync · full group membership sync · quoted replies · message edits/deletes ·
-typing notifications · Matrix end-to-bridge encryption · Matrix-side double puppeting.
+Avatar sync · full group membership sync · typing notifications · Matrix end-to-bridge
+encryption · editing/deleting the owner's own Threema-app-sent messages (see note ⁴ above).
 
 ## Known limitations
 

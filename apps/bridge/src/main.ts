@@ -20,11 +20,13 @@ import { createDeferredIntentProvider } from "./matrix/createDeferredIntentProvi
 import type { BridgeInstance } from "./matrix/createDeferredIntentProvider.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
+import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
+import { SqlBridgeStateStore } from "./storage/SqlBridgeStateStore.js";
 import { SqlReactionStore } from "./storage/SqlReactionStore.js";
 import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
@@ -107,6 +109,19 @@ async function main(): Promise<void> {
     });
     const eventStore = new SqlBridgeEventStore({ executor: database, dialect: config.database.type });
     const reactionStore = new SqlReactionStore({ executor: database, dialect: config.database.type });
+    const bridgeStateStore = new SqlBridgeStateStore({ executor: database });
+
+    // --- Double puppeting (#26) ---
+    // Owner-attributed reactions/reads/auto-join via a per-owner token minted through the
+    // double-puppet appservice. Opt-in; every failure degrades to single-puppet behavior.
+    const doublePuppet = new DoublePuppetService({
+      enabled: config.double_puppet.enabled,
+      asToken: config.double_puppet.as_token,
+      homeserverUrl: config.homeserver.address,
+      state: bridgeStateStore,
+      logger
+    });
+    void doublePuppet.checkLoginFlow().catch(() => {});
 
     // --- Session Manager ---
     // The Threema backend runs in a forked child process per login (one backend
@@ -158,7 +173,8 @@ async function main(): Promise<void> {
     const messenger = new MatrixAppServiceMessenger({ intents: deferredIntentProvider, botUserId });
     const roomService = new MatrixAppServiceRoomService({
       intents: deferredIntentProvider,
-      botMatrixUserId: botUserId
+      botMatrixUserId: botUserId,
+      doublePuppet
     });
 
     const spaceManager = new SpaceManager({
@@ -190,7 +206,8 @@ async function main(): Promise<void> {
       events: eventStore,
       reactions: reactionStore,
       displaynameTemplate: config.bridge.displayname_template,
-      spaces: spaceManager
+      spaces: spaceManager,
+      doublePuppet
     });
 
     // --- Management Commands ---

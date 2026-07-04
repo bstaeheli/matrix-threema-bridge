@@ -7,6 +7,7 @@ import {
   type EnsureDirectRoomOptions,
   type EnsureGroupRoomOptions,
   type MatrixRoomService,
+  type OwnerPuppetService,
   type RedactEventAsGhostOptions,
   type SendMediaAsGhostOptions,
   type SendReactionAsGhostOptions,
@@ -841,6 +842,420 @@ void test("incoming reaction withdraw redacts the mirrored reaction event", asyn
   // After withdrawal a fresh apply of the same emoji is mirrored again (dedup row cleared).
   await router.routeIncomingReaction({ ...base, action: "apply" });
   assert.equal(matrixRooms.sentReactions.length, 2, "re-applied after withdrawal");
+});
+
+// --- Own-event mirroring via double puppeting (#22/#23) ---
+
+class RecordingOwnerPuppetService implements OwnerPuppetService {
+  public enabled = true;
+  /** When set, sendMessageAsOwner/sendMediaAsOwner return undefined (degraded fallback). */
+  public degraded = false;
+  public readonly sentReceipts: Array<{ owner: string; roomId: string; eventId: string }> = [];
+  public readonly sentReactions: Array<{ owner: string; roomId: string; targetEventId: string; emoji: string }> = [];
+  public readonly redactions: Array<{ owner: string; roomId: string; eventId: string }> = [];
+  public readonly sentMessages: Array<{
+    owner: string;
+    roomId: string;
+    text: string;
+    inReplyToEventId: string | undefined;
+  }> = [];
+  public readonly sentMedia: Array<{ owner: string; roomId: string; fileName: string | undefined }> = [];
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  public sendReadReceiptAsOwner(owner: string, roomId: string, eventId: string): Promise<void> {
+    this.sentReceipts.push({ owner, roomId, eventId });
+    return Promise.resolve();
+  }
+
+  public sendReactionAsOwner(
+    owner: string,
+    roomId: string,
+    targetEventId: string,
+    emoji: string
+  ): Promise<{ readonly matrixEventId: string } | undefined> {
+    this.sentReactions.push({ owner, roomId, targetEventId, emoji });
+    return Promise.resolve({ matrixEventId: `$own-reaction-${this.sentReactions.length}` });
+  }
+
+  public redactAsOwner(owner: string, roomId: string, eventId: string): Promise<void> {
+    this.redactions.push({ owner, roomId, eventId });
+    return Promise.resolve();
+  }
+
+  public sendMessageAsOwner(
+    owner: string,
+    roomId: string,
+    options: { readonly text: string; readonly inReplyToEventId?: string }
+  ): Promise<{ readonly matrixEventId: string } | undefined> {
+    this.sentMessages.push({ owner, roomId, text: options.text, inReplyToEventId: options.inReplyToEventId });
+    if (this.degraded) return Promise.resolve(undefined);
+    return Promise.resolve({ matrixEventId: `$own-message-${this.sentMessages.length}` });
+  }
+
+  public sendMediaAsOwner(
+    owner: string,
+    roomId: string,
+    media: { readonly fileName?: string }
+  ): Promise<{ readonly matrixEventId: string } | undefined> {
+    this.sentMedia.push({ owner, roomId, fileName: media.fileName });
+    if (this.degraded) return Promise.resolve(undefined);
+    return Promise.resolve({ matrixEventId: `$own-media-${this.sentMedia.length}` });
+  }
+}
+
+interface OwnEventFixture extends ReactionFixture {
+  doublePuppet: RecordingOwnerPuppetService;
+  events: InMemoryBridgeEventStore;
+  portals: InMemoryPortalStore;
+}
+
+async function ownEventFixture(): Promise<OwnEventFixture> {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const reactions = new InMemoryReactionStore();
+  const doublePuppet = new RecordingOwnerPuppetService();
+  const router = new ThreemaIncomingTextRouter({
+    events,
+    matrixRooms,
+    portals,
+    remoteUsers,
+    reactions,
+    doublePuppet
+  });
+
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$orig-1",
+    threemaMessageId: "tmid-1"
+  });
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    matrixRoomId: "!room-1:localhost",
+    conversationType: "direct"
+  });
+
+  return { router, matrixRooms, reactions, doublePuppet, events, portals };
+}
+
+void test("own read receipt is mirrored as the owner on the mapped event", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "tmid-1"
+  });
+
+  assert.deepEqual(doublePuppet.sentReceipts, [
+    { owner: "@alice:localhost", roomId: "!room-1:localhost", eventId: "$orig-1" }
+  ]);
+});
+
+void test("own read receipt on an unmapped message or with disabled service is a no-op", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "unknown-tmid"
+  });
+  assert.equal(doublePuppet.sentReceipts.length, 0);
+
+  doublePuppet.enabled = false;
+  await router.routeOwnReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "tmid-1"
+  });
+  assert.equal(doublePuppet.sentReceipts.length, 0);
+});
+
+void test("own reaction is mirrored as the owner, deduped, and withdrawable", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+  const base = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "MYOWNID1",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍"
+  };
+
+  await router.routeOwnReaction({ ...base, action: "apply" });
+  assert.deepEqual(doublePuppet.sentReactions, [
+    { owner: "@alice:localhost", roomId: "!room-1:localhost", targetEventId: "$orig-1", emoji: "👍" }
+  ]);
+
+  // Observer re-fire is deduped through the reactions store.
+  await router.routeOwnReaction({ ...base, action: "apply" });
+  assert.equal(doublePuppet.sentReactions.length, 1);
+
+  // Withdraw redacts the mirrored owner reaction and clears the dedup row.
+  await router.routeOwnReaction({ ...base, action: "withdraw" });
+  assert.deepEqual(doublePuppet.redactions, [
+    { owner: "@alice:localhost", roomId: "!room-1:localhost", eventId: "$own-reaction-1" }
+  ]);
+  await router.routeOwnReaction({ ...base, action: "apply" });
+  assert.equal(doublePuppet.sentReactions.length, 2, "re-applied after withdrawal");
+});
+
+void test("own reaction on an unmapped message is dropped; absent service never throws", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnReaction({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "MYOWNID1",
+    targetThreemaMessageId: "unknown-tmid",
+    emoji: "👍",
+    action: "apply"
+  });
+  assert.equal(doublePuppet.sentReactions.length, 0);
+
+  // Router without a doublePuppet dep: routes are silent no-ops.
+  const { router: bareRouter } = await reactionFixture();
+  await bareRouter.routeOwnReaction({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "MYOWNID1",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply"
+  });
+  await bareRouter.routeOwnReadReceipt({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "tmid-1"
+  });
+});
+
+// --- Own-message mirroring via double puppeting (WP8/#60) ---
+
+void test("own text message is mirrored as the owner in an existing 1:1 portal", async () => {
+  const { router, doublePuppet, matrixRooms } = await ownEventFixture();
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-1",
+    body: "hi from my phone"
+  });
+
+  assert.deepEqual(doublePuppet.sentMessages, [
+    { owner: "@alice:localhost", roomId: "!room-1:localhost", text: "hi from my phone", inReplyToEventId: undefined }
+  ]);
+  // No new portal/room created — the existing one is reused.
+  assert.equal(matrixRooms.ensuredRooms.length, 0);
+});
+
+void test("own text message records the resulting event so it maps, and echoes are suppressed", async () => {
+  const { router, doublePuppet, events } = await ownEventFixture();
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-2",
+    body: "second message"
+  });
+
+  assert.equal(doublePuppet.sentMessages.length, 1);
+  const recorded = (await events.listEvents("@alice:localhost")).find((e) => e.threemaMessageId === "own-tmid-2");
+  assert.ok(recorded, "own message maps to the sent Matrix event");
+  assert.equal(recorded?.direction, "threema-to-matrix");
+  assert.equal(recorded?.matrixEventId, "$own-message-1");
+});
+
+void test("own text message creates a new 1:1 portal when none exists yet", async () => {
+  // Dedicated fixture (not ownEventFixture()): that fixture pre-seeds a "contact-ECHOECHO" portal
+  // directly in the store, out-of-band from FakeMatrixRoomService's own room-id counter, which would
+  // collide with the counter's first real ensureDirectRoom() call here.
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const doublePuppet = new RecordingOwnerPuppetService();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers, doublePuppet });
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-NEWCONTACT",
+    threemaMessageId: "own-tmid-new",
+    body: "texting someone new from my phone"
+  });
+
+  assert.equal(matrixRooms.ensuredRooms.length, 1);
+  assert.equal(matrixRooms.ensuredRooms[0]?.ghostMatrixUserId, "@threema_newcontact:localhost");
+  assert.deepEqual(doublePuppet.sentMessages, [
+    {
+      owner: "@alice:localhost",
+      roomId: "!room-1:localhost",
+      text: "texting someone new from my phone",
+      inReplyToEventId: undefined
+    }
+  ]);
+});
+
+void test("own message with a quote resolves to a Matrix reply", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-3",
+    body: "replying from my phone",
+    quotedThreemaMessageId: "tmid-1"
+  });
+
+  assert.deepEqual(doublePuppet.sentMessages, [
+    {
+      owner: "@alice:localhost",
+      roomId: "!room-1:localhost",
+      text: "replying from my phone",
+      inReplyToEventId: "$orig-1"
+    }
+  ]);
+});
+
+void test("own media message is uploaded and sent as the owner", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-media-tmid-1",
+    media: { type: "image", mimeType: "image/jpeg", fileName: "photo.jpg", bytes: Buffer.from("fake") }
+  });
+
+  assert.deepEqual(doublePuppet.sentMedia, [
+    { owner: "@alice:localhost", roomId: "!room-1:localhost", fileName: "photo.jpg" }
+  ]);
+});
+
+void test("own message echo backstop: a threemaMessageId already mapped to a bridged event is skipped", async () => {
+  const { router, doublePuppet, events } = await ownEventFixture();
+
+  // Simulate AppServiceTextMessageRouter's Matrix→Threema claim + attach for a bridge-sent message.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "matrix-to-threema",
+    matrixEventId: "$bridge-sent-1",
+    threemaMessageId: "bridge-echo-tmid"
+  });
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "bridge-echo-tmid",
+    body: "this is the reflection of our own send"
+  });
+
+  assert.equal(doublePuppet.sentMessages.length, 0, "must not re-mirror a bridge-sent echo");
+});
+
+void test("own message in a group with no existing portal is a no-op (no group metadata to create one)", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-CREATOR1-ab12cd34ef567890",
+    threemaMessageId: "own-group-tmid-1",
+    body: "first message in a brand new group, from my phone"
+  });
+
+  assert.equal(doublePuppet.sentMessages.length, 0);
+});
+
+void test("own message in an existing group portal is mirrored as the owner", async () => {
+  const { router, doublePuppet, portals } = await ownEventFixture();
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-CREATOR1-ab12cd34ef567890",
+    matrixRoomId: "!group-room:localhost",
+    conversationType: "group"
+  });
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "group-CREATOR1-ab12cd34ef567890",
+    threemaMessageId: "own-group-tmid-2",
+    body: "typed in the group on my phone"
+  });
+
+  assert.deepEqual(doublePuppet.sentMessages, [
+    {
+      owner: "@alice:localhost",
+      roomId: "!group-room:localhost",
+      text: "typed in the group on my phone",
+      inReplyToEventId: undefined
+    }
+  ]);
+});
+
+void test("own message is a no-op when disabled or the service is absent", async () => {
+  const { router, doublePuppet } = await ownEventFixture();
+
+  doublePuppet.enabled = false;
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-disabled",
+    body: "should not mirror"
+  });
+  assert.equal(doublePuppet.sentMessages.length, 0);
+
+  const { router: bareRouter } = await reactionFixture();
+  await bareRouter.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-no-service",
+    body: "should not throw"
+  });
+});
+
+void test("own message degraded fallback (single-puppet) does not record a bogus event mapping", async () => {
+  const { router, doublePuppet, events } = await ownEventFixture();
+  doublePuppet.degraded = true;
+
+  await router.routeOwnMessage({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    threemaMessageId: "own-tmid-degraded",
+    body: "mint failed, degraded"
+  });
+
+  assert.equal(doublePuppet.sentMessages.length, 1, "the send was attempted");
+  const recorded = (await events.listEvents("@alice:localhost")).find(
+    (e) => e.threemaMessageId === "own-tmid-degraded"
+  );
+  assert.equal(recorded, undefined, "no event id to record on degraded fallback");
 });
 
 // --- Incoming edit / delete routing (Threema → Matrix) ---

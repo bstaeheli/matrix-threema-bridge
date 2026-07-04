@@ -20,3 +20,13 @@
   when:
     - matrix_threema_bridge_database_type == 'postgres'
     - (matrix_threema_bridge_database_password | default('') | length) == 0
+
+- name: Fail if double puppeting is enabled without an as_token
+  ansible.builtin.fail:
+    msg: >-
+      `matrix_threema_bridge_double_puppet_enabled` is true, but
+      `matrix_threema_bridge_double_puppet_as_token` is empty. Set it to the
+      matrix-appservice-double-puppet registration's as_token.
+  when:
+    - matrix_threema_bridge_double_puppet_enabled | bool
+    - (matrix_threema_bridge_double_puppet_as_token | default('') | length) == 0

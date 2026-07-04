@@ -17,7 +17,8 @@ import {
   type MatrixAppServiceIntentProvider,
   type MatrixCreateRoomOptions,
   type MatrixEventContent,
-  type MatrixUploadContentOptions
+  type MatrixUploadContentOptions,
+  type RoomJoinPuppetService
 } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -45,6 +46,10 @@ class RecordingIntent implements MatrixAppServiceIntent {
   }> = [];
   public readonly createdRooms: MatrixCreateRoomOptions[] = [];
   public readonly uploads: Array<{ readonly data: string; readonly options: MatrixUploadContentOptions }> = [];
+  public readonly invites: Array<{ readonly roomId: string; readonly target: string }> = [];
+  public readonly joins: string[] = [];
+  /** Test-settable membership per `${roomId}\0${userId}`, read by getRoomMembership. */
+  public readonly membership = new Map<string, string>();
 
   public sendEvent(
     roomId: string,
@@ -63,6 +68,37 @@ class RecordingIntent implements MatrixAppServiceIntent {
   public uploadContent(data: string, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }> {
     this.uploads.push({ data, options });
     return Promise.resolve({ content_uri: `mxc://localhost/upload-${this.uploads.length}` });
+  }
+
+  public invite(roomId: string, target: string): Promise<void> {
+    this.invites.push({ roomId, target });
+    return Promise.resolve();
+  }
+
+  public join(roomIdOrAlias: string): Promise<void> {
+    this.joins.push(roomIdOrAlias);
+    return Promise.resolve();
+  }
+
+  public getRoomMembership(roomId: string, userId: string): Promise<string | undefined> {
+    return Promise.resolve(this.membership.get(`${roomId}\0${userId}`));
+  }
+}
+
+/** Records owner-join calls; joinResult controls success/failure per test (#26). */
+class RecordingDoublePuppet implements RoomJoinPuppetService {
+  public enabled = true;
+  public joinResult: boolean | Error = true;
+  public readonly joinCalls: Array<{ readonly ownerMatrixUserId: string; readonly roomId: string }> = [];
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  public async joinRoomAsOwner(ownerMatrixUserId: string, roomId: string): Promise<boolean> {
+    this.joinCalls.push({ ownerMatrixUserId, roomId });
+    if (this.joinResult instanceof Error) throw this.joinResult;
+    return this.joinResult;
   }
 }
 
@@ -952,4 +988,96 @@ void test("outgoing Matrix rich reply strips the fallback and sends a Threema qu
   assert.deepEqual(client.sentTexts, [
     { conversationId: "contact:ECHOECHO", text: "my reply", quotedMessageId: "threema-original" }
   ]);
+});
+
+// --- Owner auto-join via double puppeting (#26, WP5) ---
+
+void test("ensureDirectRoom/ensureGroupRoom/ensureSpaceRoom trigger a best-effort owner auto-join on creation", async () => {
+  const intents = new RecordingIntentProvider();
+  const doublePuppet = new RecordingDoublePuppet();
+  const rooms = new MatrixAppServiceRoomService({
+    intents,
+    botMatrixUserId: "@bridgebot:localhost",
+    doublePuppet
+  });
+
+  const directRoomId = await rooms.ensureDirectRoom({
+    ownerMatrixUserId: "@alice:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    suggestedName: "Echo Echo"
+  });
+  const groupRoomId = await rooms.ensureGroupRoom({
+    ownerMatrixUserId: "@alice:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    roomName: "Group Chat"
+  });
+  const spaceRoomId = await rooms.ensureSpaceRoom({ name: "Alice's Threema", ownerMatrixUserId: "@alice:localhost" });
+
+  assert.deepEqual(doublePuppet.joinCalls, [
+    { ownerMatrixUserId: "@alice:localhost", roomId: directRoomId },
+    { ownerMatrixUserId: "@alice:localhost", roomId: groupRoomId },
+    { ownerMatrixUserId: "@alice:localhost", roomId: spaceRoomId }
+  ]);
+  // The invite from createRoom is untouched — join lands on top of it, not instead of it.
+  assert.equal(
+    intents.getIntent("@threema_echoecho:localhost").createdRooms[0]?.invite?.includes("@alice:localhost"),
+    true
+  );
+});
+
+void test("owner auto-join is best-effort: a failing join never throws out of room creation", async () => {
+  const intents = new RecordingIntentProvider();
+  const doublePuppet = new RecordingDoublePuppet();
+  doublePuppet.joinResult = new Error("homeserver unreachable");
+  const rooms = new MatrixAppServiceRoomService({
+    intents,
+    botMatrixUserId: "@bridgebot:localhost",
+    doublePuppet
+  });
+
+  const roomId = await rooms.ensureDirectRoom({
+    ownerMatrixUserId: "@alice:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    suggestedName: "Echo Echo"
+  });
+
+  assert.equal(typeof roomId, "string");
+  assert.equal(doublePuppet.joinCalls.length, 1, "join was attempted");
+});
+
+void test("ensureOwnerInvited prefers an owner join over a ghost invite, falling back to invite on join failure", async () => {
+  const intents = new RecordingIntentProvider();
+  const doublePuppet = new RecordingDoublePuppet();
+  const rooms = new MatrixAppServiceRoomService({
+    intents,
+    botMatrixUserId: "@bridgebot:localhost",
+    doublePuppet
+  });
+  const ghost = intents.getIntent("@threema_echoecho:localhost");
+
+  // Join succeeds → no ghost invite needed.
+  await rooms.ensureOwnerInvited("!room-a:localhost", "@threema_echoecho:localhost", "@alice:localhost");
+  assert.deepEqual(doublePuppet.joinCalls, [{ ownerMatrixUserId: "@alice:localhost", roomId: "!room-a:localhost" }]);
+  assert.equal(ghost.invites.length, 0, "no invite fired when the owner join succeeded");
+
+  // Join fails → falls back to the existing ghost-invite path.
+  doublePuppet.joinResult = false;
+  await rooms.ensureOwnerInvited("!room-b:localhost", "@threema_echoecho:localhost", "@alice:localhost");
+  assert.deepEqual(ghost.invites, [{ roomId: "!room-b:localhost", target: "@alice:localhost" }]);
+});
+
+void test("without a doublePuppet dependency, room creation and owner invites are byte-identical to today (invite-only)", async () => {
+  const intents = new RecordingIntentProvider();
+  const rooms = new MatrixAppServiceRoomService({ intents, botMatrixUserId: "@bridgebot:localhost" });
+  const ghost = intents.getIntent("@threema_echoecho:localhost");
+
+  const roomId = await rooms.ensureDirectRoom({
+    ownerMatrixUserId: "@alice:localhost",
+    ghostMatrixUserId: "@threema_echoecho:localhost",
+    suggestedName: "Echo Echo"
+  });
+  assert.deepEqual(ghost.createdRooms[0]?.invite, ["@alice:localhost", "@bridgebot:localhost"]);
+
+  await rooms.ensureOwnerInvited(roomId, "@threema_echoecho:localhost", "@alice:localhost");
+  assert.deepEqual(ghost.invites, [{ roomId, target: "@alice:localhost" }]);
 });

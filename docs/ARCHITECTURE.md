@@ -362,21 +362,67 @@ stream and forwarded to the correct Threema session.
 ### Matrix-side double puppeting
 
 Matrix-side double puppeting means using a real Matrix user's access token so the bridge can perform
-Matrix actions as that user. This is common in some mautrix bridges, especially for better UX and
-encrypted-room support.
+Matrix actions as that user, instead of only as an Application Service ghost or ordinary room
+participant. This is the mautrix-style "appservice double puppet" method: a dedicated homeserver
+appservice (e.g. [`matrix-appservice-double-puppet`](https://github.com/Sorunome/matrix-appservice-double-puppet))
+lets the bridge mint a real per-owner access token via `POST /login` with
+`m.login.application_service`, authorized by that appservice's own `as_token` (not the bridge's).
 
-Double puppeting is **not implemented**. It is an optional future feature (tracked in the
-[Codeberg issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues)).
+Double puppeting is **implemented and opt-in** (`double_puppet.enabled` in config, off by default;
+tracked in [#26](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)). It closes four
+gaps that plain ghosting cannot:
 
-Why the bridge works without it:
+- **Own reactions.** A reaction the owner makes on their Threema phone is mirrored into Matrix as
+  the owner's own `m.reaction`, not a ghost's — because it did not come from the ghost, it came
+  from the owner's second device.
+- **Own read receipts.** The owner reading an inbound message on their phone is mirrored as the
+  owner's own Matrix read receipt on the mapped event.
+- **Own messages.** A message typed/sent on the Threema phone (text or media, 1:1 or group) is
+  mirrored into the matching Matrix portal as the owner's own `m.room.message`, not a ghost's or
+  the bot's — the canonical double-puppeting behavior (WP8, tracked alongside
+  [#26](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)/
+  [#7](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/7)). Message **create** only;
+  editing/deleting a phone-sent message is not yet mirrored (separate follow-up; edits/deletes of
+  messages sent *through* the bridge already work today, independent of double puppeting).
+- **Owner auto-join.** Portals and the personal space are joined directly as the owner in addition
+  to being invited, since some Matrix clients hide space/group invites.
+
+`DoublePuppetService` (`src/matrix/DoublePuppet.ts`) owns the whole token lifecycle: mint on demand
+at the first owner-attributed action, persist in the existing `bridge_state` table (keyed
+per-owner, no migration needed), re-mint once on `M_UNKNOWN_TOKEN`, and degrade to single-puppet
+silently (with one warning log) on any failure — a misconfigured or absent double-puppet
+appservice never blocks bridging, it just falls back to today's ghost/invite-only behavior. Tokens
+are never logged; only HTTP status and Matrix `errcode` appear in error logs.
+
+**Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
+itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed
+messages and must not loop back to Matrix. Two layers guard against it: (1) `ThreemaDesktopAdapter`
+tracks the `threemaMessageId` of every message it just sent in a short-lived pending-echo set
+(same seam as the own-reaction tracker above) and swallows the matching reflection; (2)
+`ThreemaIncomingTextRouter.routeOwnMessage` additionally checks whether the Threema message id is
+already mapped to *any* bridged event before mirroring — a restart-safe, cross-process backstop
+independent of the adapter's in-memory state. Symmetrically, `AppServiceTextMessageRouter` guards
+the other direction: an owner-token-sent message returns via the normal AppService transaction
+stream (owner-attributed events are outside the AS-namespace `suppressEcho` filter), so it checks
+for an existing bridged mapping before re-sending it to Threema.
+
+Why the bridge otherwise still works without double puppeting (single-puppet mode, the default):
 
 - The Application Service receives events from rooms it participates in.
 - The Matrix user sends messages as themselves in the bridged room.
 - Threema-side ownership is handled by the per-user Threema session.
-- Double puppeting introduces extra token handling and security risk.
+- Own reactions/reads/messages from the phone are simply not mirrored, and portals/spaces are
+  invite-only — both no worse than before double puppeting existed.
 
-The architecture keeps double puppeting possible later, alongside Matrix E2EE support, but the bridge
-today uses Application Service ghost users plus real Matrix users in rooms.
+#### Notes for future Matrix E2EE support (#8, non-blocking)
+
+`DoublePuppetService` is exactly the token machinery a future `EncryptedEventBroker` (or
+equivalent) for [#8](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/8) would need —
+E2EE work can reuse the stored per-owner tokens or mint its own via the same `/login` flow. The
+service is deliberately kept free of any room-content knowledge (it only issues plain Client-Server
+API calls), and the `bridge_state` key namespace it uses leaves room for future keys (e.g. an
+`e2ee_device_id` or pickle key) without a schema change. E2EE remains parked and unimplemented; this
+is a forward-compatibility note, not a design commitment.
 
 ## Ghost Users
 
@@ -669,7 +715,8 @@ Critical risks and the standing mitigations:
 | Multi-user state leaks between users | High | `owner_matrix_user_id` + `login_id` in every user-specific record; ownership checks before any Threema send |
 | Upstream merge conflicts grow over time | Medium | Keep bridge code in `apps/bridge`; touch upstream only via small exports/build hooks |
 | AGPL obligations | High | Keep the whole project AGPL-compatible; preserve upstream notices |
-| Double puppeting / E2EE token handling | High | Treat as opt-in; isolate secret handling; never log tokens |
+| Double puppeting token handling | High | Opt-in (`double_puppet.enabled`, off by default); tokens isolated in `DoublePuppetService` behind the `bridge_state` store; redacted in logging config; errors logged as status/errcode only, never headers/body |
+| Future Matrix E2EE token handling (#8) | High | Parked/unimplemented; when built, reuse the same isolation approach as double puppeting above |
 
 Accepted limitations (deliberate design decisions, not bugs; actionable follow-ups live in the
 [Codeberg issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues)):

@@ -93,6 +93,16 @@ matrix_threema_bridge_database_uri: "postgresql://{{ matrix_threema_bridge_datab
 matrix_threema_bridge_command_prefix: "!threema"
 matrix_threema_bridge_threema_environment: live
 
+# Appservice double puppeting (#26) — opt-in, off by default. When enabled, mirrors the owner's
+# own Threema-side reactions/reads into Matrix under their real account and auto-joins them into
+# portals/spaces. Requires a separate homeserver appservice registration for
+# matrix-appservice-double-puppet (https://github.com/Sorunome/matrix-appservice-double-puppet);
+# on MDAD, set matrix_threema_bridge_double_puppet_as_token to that appservice's
+# `matrix_appservice_double_puppet_registration_as_token`. validate_config.yml asserts the token
+# is set when enabled.
+matrix_threema_bridge_double_puppet_enabled: false
+matrix_threema_bridge_double_puppet_as_token: ""
+
 # Feature toggles — mirror the bridge's own config defaults (both on).
 # Read receipts also control the registration's MSC2409 flag
 # (de.sorunome.msc2409.push_ephemeral): when off, Synapse does not deliver

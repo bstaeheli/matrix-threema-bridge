@@ -623,6 +623,72 @@ void test("a send failure releases the claim so a subsequent delivery re-sends",
   assert.equal((await events.listEvents()).length, 1, "successful retry recorded once");
 });
 
+void test("an owner-token double-puppet own-message mirror is suppressed, not re-sent to Threema (WP8/#60)", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  // Simulate the router.routeOwnMessage() side: a threema-to-matrix mirror row keyed by the Matrix
+  // event id the owner-token send produced.
+  await events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    direction: "threema-to-matrix",
+    matrixEventId: "$own-msg-mirror-1",
+    threemaMessageId: "tmid-own-1"
+  });
+
+  // That owner-attributed event isn't covered by AS suppressEcho, so it comes back through the AS
+  // transaction as if the owner had typed it directly in Matrix.
+  const routed = await router.routeMatrixEvent({
+    eventId: "$own-msg-mirror-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "hi from my phone" }
+  });
+
+  assert.equal(routed.deduplicated, true);
+  assert.equal(routed.sentMessage, undefined);
+  assert.equal(client.sentTexts.length, 0, "must not loop the own-message mirror back to Threema");
+});
+
+void test("a genuine fresh Matrix message is unaffected by the own-message mirror guard", async () => {
+  const portals = new InMemoryPortalStore();
+  const events = new InMemoryBridgeEventStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({ clients, events, portals });
+
+  const routed = await router.routeMatrixEvent({
+    eventId: "$fresh-matrix-event",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    content: { msgtype: "m.text", body: "typed directly in Matrix" }
+  });
+
+  assert.equal(routed.deduplicated, undefined);
+  assert.equal(routed.sentMessage?.threemaMessageId, "threema-1");
+  assert.equal(client.sentTexts.length, 1);
+});
+
 // --- Outgoing reactions / redactions / read receipts (Matrix → Threema) ---
 
 interface OutgoingReactionFixture {
@@ -706,6 +772,35 @@ void test("a Matrix reaction on an unmapped message is a no-op", async () => {
 
   assert.equal(routed.unknownTarget, true);
   assert.equal(client.sentReactions.length, 0);
+});
+
+void test("an owner-token double-puppet reaction mirror is suppressed, not re-sent to Threema (#22/#23)", async () => {
+  const { router, client, reactions } = await outgoingReactionFixture();
+
+  // Simulate the router.routeOwnReaction() side: a threema-to-matrix mirror row keyed by the
+  // owner's own reaction, with the Matrix event id it produced when it sent as the owner.
+  await reactions.recordReaction({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    targetThreemaMessageId: "tmid-1",
+    senderIdentity: "MYOWNID1",
+    emoji: "👍",
+    direction: "threema-to-matrix",
+    matrixReactionEventId: "$own-mirror-1"
+  });
+
+  // That owner-attributed event isn't covered by AS suppressEcho, so it comes back through the
+  // AS transaction as if the owner had reacted directly in Matrix.
+  const routed = await router.routeMatrixReaction({
+    eventId: "$own-mirror-1",
+    roomId: "!alice-threema:localhost",
+    sender: "@alice:localhost",
+    targetEventId: "$orig-1",
+    emoji: "👍"
+  });
+
+  assert.equal(routed.deduplicated, true);
+  assert.equal(client.sentReactions.length, 0, "must not loop the mirror back to Threema");
 });
 
 void test("a cross-user Matrix reaction is rejected", async () => {
