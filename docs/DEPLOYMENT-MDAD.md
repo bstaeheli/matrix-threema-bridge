@@ -147,16 +147,38 @@ piece of it is best-effort — leaving it disabled, or misconfiguring it, change
 bridge's normal operation. See [FEATURES.md](FEATURES.md) and
 [ARCHITECTURE.md](ARCHITECTURE.md#matrix-side-double-puppeting) for what it does and does not cover.
 
-**Prerequisite:** a separate homeserver appservice registration for
+This bridge needs a
 [`matrix-appservice-double-puppet`](https://github.com/Sorunome/matrix-appservice-double-puppet)
-must already be installed and registered with your homeserver — this bridge does not run or manage
-it. Follow that project's own MDAD/Synapse setup instructions first. Once it is installed, copy its
-registration's `as_token` (**not** this bridge's own `matrix_threema_bridge_as_token`) into your
-`vars.yml`:
+appservice registration. MDAD already ships that as a shared component
+(`matrix-appservice-double-puppet`), and — like the mautrix bridges — **this role auto-wires
+itself to it**. You do not copy any token by hand.
+
+**The automatic path (recommended).** Enable MDAD's shared double-puppet service once (you very
+likely already run it for your mautrix bridges):
+
+```yaml
+matrix_appservice_double_puppet_enabled: true
+```
+
+That's it. With the shared service on, this bridge's `matrix_threema_bridge_double_puppet_enabled`
+and `..._as_token` **default** to MDAD's `matrix_appservice_double_puppet_enabled` and
+`matrix_appservice_double_puppet_registration_as_token` — so double puppeting turns on and consumes
+the token automatically. Leave the shared service off and the bridge stays in single-puppet mode
+with no extra config.
+
+> **Why the extra line, when mautrix needs nothing?** mautrix bridges live in MDAD's own
+> `group_vars`, so enabling one auto-enables the shared double-puppet service. This is a *custom*
+> role outside that aggregation, so MDAD won't turn the service on for it — you flip
+> `matrix_appservice_double_puppet_enabled` once. After that, the token wiring is identical to
+> mautrix (no manual copy).
+
+**Manual override (external appservice).** If your double-puppet appservice is *not* MDAD's shared
+one (e.g. a separately-run instance), point the token at it explicitly — your override wins over the
+auto-default:
 
 ```yaml
 matrix_threema_bridge_double_puppet_enabled: true
-matrix_threema_bridge_double_puppet_as_token: "<matrix-appservice-double-puppet's as_token>"
+matrix_threema_bridge_double_puppet_as_token: "<that appservice's as_token>"  # NOT this bridge's own as_token
 ```
 
 `validate_config.yml` fails the playbook run if `matrix_threema_bridge_double_puppet_enabled` is
