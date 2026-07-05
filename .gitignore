@@ -3,3 +3,4 @@ dist/
 apps/*/dist/
 .pnpm-store/
 .env
+.envrc
