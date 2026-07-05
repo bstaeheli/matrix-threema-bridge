@@ -146,7 +146,8 @@ void test("handles help, status, and stop-pairing management commands", async ()
       return Promise.resolve({
         loginId: "alice-login",
         loginStatus: "paired",
-        sessionStatus: "running"
+        sessionStatus: "running",
+        doublePuppetEnabled: true
       });
     },
     stopPairingForUser: (matrixUserId) => {
@@ -183,8 +184,39 @@ void test("handles help, status, and stop-pairing management commands", async ()
 
   assert.match(messenger.notices[0]?.body ?? "", /Threema bridge commands/);
   assert.match(messenger.notices[1]?.body ?? "", /Session status: running/);
+  assert.match(messenger.notices[1]?.body ?? "", /Double puppeting: enabled/);
   assert.equal(messenger.notices[2]?.body, "Threema pairing was stopped.");
   assert.equal(stopPairingCalled, true);
+});
+
+void test("status shows double puppeting disabled and omits the line when unset", async () => {
+  const messenger = new RecordingMessenger();
+  const handler = new ManagementCommandHandler({
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+    commandPrefix: "!threema",
+    messenger,
+    statusForUser: () =>
+      Promise.resolve({
+        loginId: "bob-login",
+        loginStatus: "paired",
+        sessionStatus: "running",
+        doublePuppetEnabled: false
+      })
+  });
+
+  await handler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@bob:localhost" });
+  assert.match(messenger.notices[0]?.body ?? "", /Double puppeting: disabled/);
+
+  // A caller that omits doublePuppetEnabled must not render the line at all (backward compatible).
+  const messenger2 = new RecordingMessenger();
+  const legacyHandler = new ManagementCommandHandler({
+    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+    commandPrefix: "!threema",
+    messenger: messenger2,
+    statusForUser: () => Promise.resolve({ loginId: "carol-login", loginStatus: "paired", sessionStatus: "running" })
+  });
+  await legacyHandler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@carol:localhost" });
+  assert.doesNotMatch(messenger2.notices[0]?.body ?? "", /Double puppeting/);
 });
 
 void test("reports missing status and absent cancellable pairing attempts", async () => {

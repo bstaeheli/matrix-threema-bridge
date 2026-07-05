@@ -227,7 +227,8 @@ async function main(): Promise<void> {
           loginId: status.loginId,
           loginStatus: status.loginStatus,
           sessionStatus: status.sessionStatus,
-          lastError: status.lastError
+          lastError: status.lastError,
+          doublePuppetEnabled: doublePuppet.isEnabled()
         };
       },
       onPairingComplete: async (matrixUserId) => {

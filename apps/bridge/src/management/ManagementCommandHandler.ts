@@ -43,6 +43,8 @@ export interface ManagementUserStatus {
   readonly loginStatus: string;
   readonly sessionStatus: string;
   readonly lastError?: string;
+  /** Config-level double puppeting state (#66). Undefined = don't render the line. */
+  readonly doublePuppetEnabled?: boolean;
 }
 
 export class ManagementCommandHandler {
@@ -151,6 +153,9 @@ export class ManagementCommandHandler {
         `Threema login: ${status.loginId}`,
         `Login status: ${status.loginStatus}`,
         `Session status: ${status.sessionStatus}`,
+        ...(status.doublePuppetEnabled === undefined
+          ? []
+          : [`Double puppeting: ${status.doublePuppetEnabled ? "enabled" : "disabled"}`]),
         ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`])
       ].join("\n")
     );
