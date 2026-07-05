@@ -3,8 +3,55 @@
 > Not using MDAD? See **[DEPLOYMENT.md](DEPLOYMENT.md)** for the standalone Docker
 > Compose path that works with any homeserver.
 
-This guide covers deploying the bridge with [matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy)
-(MDAD) using the bundled Ansible role under [`deploy/ansible/`](../deploy/ansible/).
+## Recommended: the MDAD fork (first-class bridge role)
+
+The recommended way to run this bridge on MDAD is the
+[**MDAD fork with the bridge integrated as a first-class role**](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy)
+(`matrix-bridge-threema`). It behaves exactly like the built-in mautrix bridges:
+appservice tokens and the database password are derived from your existing
+`matrix_homeserver_generic_secret_key`, the Postgres database is created
+automatically, the registration is mounted into Synapse automatically, and
+double puppeting auto-wires to MDAD's `matrix-appservice-double-puppet` service.
+
+Point your MDAD checkout at the fork:
+
+```bash
+git remote set-url origin https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy.git
+git pull
+```
+
+Then your entire `vars.yml` configuration for the bridge is:
+
+```yaml
+matrix_threema_bridge_enabled: true
+
+# Generate with: openssl rand -hex 32. Do NOT change it later — it encrypts the
+# bridge's Threema identity keys.
+matrix_threema_bridge_key_storage_password: "<key storage password>"
+```
+
+Deploy with a single `just install-all` (no separate playbook run). See the
+fork's own documentation:
+[docs/configuring-playbook-bridge-threema.md](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy/src/branch/master/docs/configuring-playbook-bridge-threema.md).
+
+**Migrating from the standalone role below:** data paths, the systemd unit and
+all `matrix_threema_bridge_*` variable names are identical, so the fork takes
+over an existing deployment idempotently. Keep your existing
+`matrix_threema_bridge_as_token` / `_hs_token` / `_database_password` in
+`vars.yml` (explicit values override the derived ones — nothing rotates), and
+delete the now-automatic plumbing: the `postgres_managed_databases` block, the
+`matrix_synapse_app_service_config_files` /
+`matrix_synapse_container_additional_volumes` entries for this bridge,
+`matrix_threema_bridge_registration_group`, and any
+`matrix_threema_bridge_double_puppet_*` lines.
+
+---
+
+## Legacy: the standalone role (deprecated)
+
+> ⚠️ The rest of this guide covers the **deprecated** standalone role under
+> [`deploy/ansible/`](../deploy/ansible/). It remains functional but no longer
+> receives feature work.
 
 The role follows MDAD's own bridge conventions (like `mautrix-signal`) and keeps
 upstream MDAD untouched. It handles everything container-side — config,
@@ -149,37 +196,26 @@ bridge's normal operation. See [FEATURES.md](FEATURES.md) and
 
 This bridge needs a
 [`matrix-appservice-double-puppet`](https://github.com/Sorunome/matrix-appservice-double-puppet)
-appservice registration. MDAD already ships that as a shared component
-(`matrix-appservice-double-puppet`), and — like the mautrix bridges — **this role auto-wires
-itself to it**. You do not copy any token by hand.
+appservice registration. MDAD ships that as a shared component — but its
+`as_token` variable lives in MDAD's repo-internal `group_vars/matrix_servers`,
+which is **not loaded** when this standalone playbook runs against your MDAD
+inventory. So on the standalone path the token must be provided manually
+(the MDAD-fork path above wires it automatically):
 
-**The automatic path (recommended).** Enable MDAD's shared double-puppet service once (you very
-likely already run it for your mautrix bridges):
+1. On the server, copy the shared service's `as_token`:
 
-```yaml
-matrix_appservice_double_puppet_enabled: true
-```
+   ```bash
+   sudo grep as_token /matrix/appservice-double-puppet/config/registration.yaml
+   ```
 
-That's it. With the shared service on, this bridge's `matrix_threema_bridge_double_puppet_enabled`
-and `..._as_token` **default** to MDAD's `matrix_appservice_double_puppet_enabled` and
-`matrix_appservice_double_puppet_registration_as_token` — so double puppeting turns on and consumes
-the token automatically. Leave the shared service off and the bridge stays in single-puppet mode
-with no extra config.
+2. Put it in your `vars.yml` (**not** this bridge's own `matrix_threema_bridge_as_token`):
 
-> **Why the extra line, when mautrix needs nothing?** mautrix bridges live in MDAD's own
-> `group_vars`, so enabling one auto-enables the shared double-puppet service. This is a *custom*
-> role outside that aggregation, so MDAD won't turn the service on for it — you flip
-> `matrix_appservice_double_puppet_enabled` once. After that, the token wiring is identical to
-> mautrix (no manual copy).
+   ```yaml
+   matrix_threema_bridge_double_puppet_as_token: "<the as_token from step 1>"
+   ```
 
-**Manual override (external appservice).** If your double-puppet appservice is *not* MDAD's shared
-one (e.g. a separately-run instance), point the token at it explicitly — your override wins over the
-auto-default:
-
-```yaml
-matrix_threema_bridge_double_puppet_enabled: true
-matrix_threema_bridge_double_puppet_as_token: "<that appservice's as_token>"  # NOT this bridge's own as_token
-```
+Setting the token is all it takes — double puppeting auto-enables whenever a
+token is configured, and stays off (single-puppet mode) when it is empty.
 
 `validate_config.yml` fails the playbook run if `matrix_threema_bridge_double_puppet_enabled` is
 `true` but the token is empty. If the double-puppet appservice is later removed or its registration

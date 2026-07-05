@@ -93,23 +93,21 @@ matrix_threema_bridge_database_uri: "postgresql://{{ matrix_threema_bridge_datab
 matrix_threema_bridge_command_prefix: "!threema"
 matrix_threema_bridge_threema_environment: live
 
-# Appservice double puppeting (#26, #64). When enabled, mirrors the owner's own Threema-side
+# Appservice double puppeting (#26, #64, #69). When enabled, mirrors the owner's own Threema-side
 # reactions/reads/messages into Matrix under their real account and auto-joins them into
 # portals/spaces. It needs a matrix-appservice-double-puppet registration's as_token.
 #
-# Auto-wiring (like mautrix bridges): both defaults point at MDAD's shared
-# `matrix-appservice-double-puppet` component. So when the operator has that MDAD service enabled
-# (`matrix_appservice_double_puppet_enabled: true`, which they likely already run for their
-# mautrix bridges), this bridge auto-enables double puppeting AND auto-consumes its token — no
-# manual copy. When the service is absent, both resolve to off/empty and the bridge stays in
-# single-puppet mode. Explicit vars.yml overrides win in either direction; validate_config.yml
-# asserts the token is non-empty whenever enabled.
-#
-# NOTE: because this is a custom (non-upstream) role, MDAD does not auto-enable its double-puppet
-# service on this bridge's behalf — the operator enables that component once themselves. Point the
-# token elsewhere by overriding matrix_threema_bridge_double_puppet_as_token (e.g. an external
-# appservice not managed by this MDAD).
-matrix_threema_bridge_double_puppet_enabled: "{{ matrix_appservice_double_puppet_enabled | default(false) }}"
+# Auto-enable is gated on the TOKEN being non-empty — never on the service flag.
+# MDAD's `matrix_appservice_double_puppet_registration_as_token` lives in MDAD's
+# repo-internal group_vars, which this standalone playbook does NOT load, so
+# gating on `matrix_appservice_double_puppet_enabled` alone produced
+# enabled-without-token and a hard validate failure (#69). When running this
+# standalone role, set `matrix_threema_bridge_double_puppet_as_token` manually
+# in vars.yml (on the server: copy the as_token from
+# /matrix/appservice-double-puppet/config/registration.yaml) — setting the
+# token is all it takes, enabled follows automatically. Empty token = the
+# bridge stays in single-puppet mode.
+matrix_threema_bridge_double_puppet_enabled: "{{ (matrix_threema_bridge_double_puppet_as_token | default('')) | length > 0 }}"
 matrix_threema_bridge_double_puppet_as_token: "{{ matrix_appservice_double_puppet_registration_as_token | default('') }}"
 
 # Feature toggles — mirror the bridge's own config defaults (both on).

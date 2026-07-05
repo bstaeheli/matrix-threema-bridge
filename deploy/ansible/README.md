@@ -1,5 +1,12 @@
 # Ansible deployment (matrix-docker-ansible-deploy)
 
+> ⚠️ **Deprecated.** The recommended way to deploy this bridge on MDAD is the
+> [MDAD fork with the bridge integrated as a first-class role](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy)
+> (`matrix-bridge-threema`): tokens, database, Synapse registration and double
+> puppeting are wired automatically, and a single `just install-all` deploys
+> everything — see [docs/DEPLOYMENT-MDAD.md](../../docs/DEPLOYMENT-MDAD.md).
+> This standalone role remains functional but no longer receives feature work.
+
 This directory ships an Ansible role and playbook to run the bridge alongside a
 [matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy)
 (MDAD) installation, following MDAD's own bridge conventions (e.g. `mautrix-signal`).

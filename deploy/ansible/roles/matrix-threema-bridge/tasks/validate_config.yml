@@ -25,11 +25,11 @@
   ansible.builtin.fail:
     msg: >-
       `matrix_threema_bridge_double_puppet_enabled` is true, but
-      `matrix_threema_bridge_double_puppet_as_token` is empty. Normally both are
-      auto-wired from MDAD's matrix-appservice-double-puppet service — check that
-      `matrix_appservice_double_puppet_enabled: true` is set (it provides the
-      token), or set `matrix_threema_bridge_double_puppet_as_token` manually to
-      the appservice registration's as_token.
+      `matrix_threema_bridge_double_puppet_as_token` is empty. This standalone
+      playbook cannot read the token from MDAD's group_vars — set it manually in
+      vars.yml (on the server, copy the as_token from
+      /matrix/appservice-double-puppet/config/registration.yaml). Setting the
+      token alone is enough: double puppeting auto-enables when a token is set.
   when:
     - matrix_threema_bridge_double_puppet_enabled | bool
     - (matrix_threema_bridge_double_puppet_as_token | default('') | length) == 0
