@@ -77,7 +77,7 @@ export interface MatrixRoomService {
   ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string>;
   sendTextAsGhost(options: SendTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   uploadAndSendMediaAsGhost(options: SendMediaAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
-  ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void>;
+  ensureGhostProfile(ghostUserId: string, displayName: string, roomId?: string): Promise<void>;
   /** Upload avatarBytes to the homeserver and set it as the ghost's Matrix avatar. */
   ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void>;
   /** Update a room's name. Called by the ghost user (room creator/admin). Non-fatal if it fails. */
@@ -341,7 +341,12 @@ export class ThreemaIncomingTextRouter {
   readonly #displaynameTemplate: string;
   readonly #spaces: SpaceManager | undefined;
   readonly #doublePuppet: OwnerPuppetService | undefined;
-  /** Cache of last-known formatted display name per ghost user, to avoid redundant setRoomName calls. */
+  /**
+   * Cache of the last DM room name written per portal room, to avoid redundant setRoomName calls.
+   * Keyed by room, not by ghost: a ghost is shared between owners while each portal belongs to one
+   * owner, so a ghost-keyed cache made every owner alternation re-set the other owner's room to the
+   * name it already had.
+   */
   readonly #knownDisplayNames = new Map<string, string>();
   /** Cache of last-known avatar hash per ghost user, to avoid redundant uploads within a session. */
   readonly #knownAvatarHashes = new Map<string, string>();
@@ -563,7 +568,7 @@ export class ThreemaIncomingTextRouter {
       remoteUser.displayName,
       event.senderThreemaIdentity
     );
-    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
+    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName, portal.matrixRoomId);
     try {
       const sent = await this.#matrixRooms.sendReactionAsGhost({
         roomId: portal.matrixRoomId,
@@ -934,7 +939,6 @@ export class ThreemaIncomingTextRouter {
       remoteUser.displayName,
       event.senderThreemaIdentity
     );
-    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
     if (event.senderAvatarBytes !== undefined) {
       await this.#maybeUpdateGhostAvatar(remoteUser, event.senderAvatarBytes);
     }
@@ -945,6 +949,7 @@ export class ThreemaIncomingTextRouter {
       event.threemaConversationId
     );
     const portal = existingPortal ?? (await this.#createDirectPortalRecovering(event, remoteUser));
+    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName, portal.matrixRoomId);
 
     // Update the DM room name when the contact's display name changes; and re-invite the owner if they
     // have left the existing portal (#51) so new activity pulls them back in rather than vanishing into
@@ -953,14 +958,14 @@ export class ThreemaIncomingTextRouter {
       void this.#matrixRooms
         .ensureOwnerInvited(portal.matrixRoomId, remoteUser.matrixUserId, event.ownerMatrixUserId)
         .catch(() => {});
-      const cachedName = this.#knownDisplayNames.get(remoteUser.matrixUserId);
+      const cachedName = this.#knownDisplayNames.get(portal.matrixRoomId);
       if (cachedName !== formattedDisplayName) {
         await this.#matrixRooms
           .setRoomName(portal.matrixRoomId, remoteUser.matrixUserId, formattedDisplayName)
           .catch(() => {});
       }
     }
-    this.#knownDisplayNames.set(remoteUser.matrixUserId, formattedDisplayName);
+    this.#knownDisplayNames.set(portal.matrixRoomId, formattedDisplayName);
 
     return { remoteUser, portal };
   }
@@ -988,8 +993,6 @@ export class ThreemaIncomingTextRouter {
       remoteUser.displayName,
       event.senderThreemaIdentity
     );
-    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName);
-    this.#knownDisplayNames.set(remoteUser.matrixUserId, formattedDisplayName);
     if (event.senderAvatarBytes !== undefined) {
       await this.#maybeUpdateGhostAvatar(remoteUser, event.senderAvatarBytes);
     }
@@ -1000,6 +1003,7 @@ export class ThreemaIncomingTextRouter {
       event.threemaConversationId
     );
     const portal = existingPortal ?? (await this.#createGroupPortalRecovering(event, remoteUser));
+    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName, portal.matrixRoomId);
 
     const portalKey = `${event.ownerMatrixUserId}|${event.loginId}|${event.threemaConversationId}`;
 
@@ -1097,7 +1101,9 @@ export class ThreemaIncomingTextRouter {
         remoteUser.displayName,
         member.identity
       );
-      await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, memberDisplayName).catch(() => {});
+      await this.#matrixRooms
+        .ensureGhostProfile(remoteUser.matrixUserId, memberDisplayName, portal.matrixRoomId)
+        .catch(() => {});
       currentGhostIds.add(remoteUser.matrixUserId);
     }
 

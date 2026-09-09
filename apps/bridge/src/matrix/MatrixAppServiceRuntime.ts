@@ -511,8 +511,10 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #intents: MatrixAppServiceIntentProvider;
   readonly #botMatrixUserId: string;
   readonly #doublePuppet: RoomJoinPuppetService | undefined;
-  /** Last display name written per ghost — avoids redundant profile PUTs on every message. */
-  readonly #knownGhostDisplayNames = new Map<string, string>();
+  /** Last display name written per `${roomId}\0${ghostUserId}` — avoids redundant member rewrites. */
+  readonly #knownGhostRoomDisplayNames = new Map<string, string>();
+  /** Ghosts whose global profile this process has already checked — the check runs once, not per message. */
+  readonly #globalNameSeeded = new Set<string>();
   /** Last time the owner's membership was checked per room — throttles the re-invite GET (Part B, #51). */
   readonly #ownerInviteCheckedAt = new Map<string, number>();
 
@@ -730,19 +732,52 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     await intent.sendReadReceipt?.(options.roomId, options.eventId);
   }
 
-  public async ensureGhostProfile(ghostUserId: string, displayName: string): Promise<void> {
-    // Multiple callers run per incoming message (sender path + member sync, per login) — only
-    // write the global profile when the name actually changes. On a cold cache compare against
-    // the server-side profile first so restarts do not re-PUT an unchanged name.
-    if (this.#knownGhostDisplayNames.get(ghostUserId) === displayName) {
+  /**
+   * Carry the ghost's display name in the room's own `m.room.member` state instead of the global
+   * profile.
+   *
+   * One Threema identity maps to one Matrix ghost shared by every owner bridging that contact, but
+   * each owner knows the contact under their own name (a saved contact vs. Threema's `~nickname`
+   * fallback). The global profile can only hold one of them, so writing it per message made two
+   * owners overwrite each other indefinitely, and Synapse fanned every overwrite out as a member
+   * event into every room the ghost is in. Portals are strictly per owner, so the per-room name
+   * lets each owner see their own without any arbitration between them.
+   *
+   * The global profile is still seeded once while empty, as the fallback clients use where no room
+   * state applies (mention pills, invite previews) — but it is never overwritten afterwards.
+   */
+  public async ensureGhostProfile(ghostUserId: string, displayName: string, roomId?: string): Promise<void> {
+    const intent = this.#intents.getIntent(ghostUserId);
+
+    if (!this.#globalNameSeeded.has(ghostUserId)) {
+      this.#globalNameSeeded.add(ghostUserId);
+      const current = await intent.getProfileInfo?.().catch(() => undefined);
+      if (current?.displayname === undefined || current.displayname === "") {
+        await intent.setDisplayName?.(displayName).catch(() => {});
+      }
+    }
+
+    if (roomId === undefined || intent.sendRoomState === undefined || intent.getRoomStateContent === undefined) {
       return;
     }
-    const intent = this.#intents.getIntent(ghostUserId);
-    const current = await intent.getProfileInfo?.().catch(() => undefined);
-    if (current?.displayname !== displayName) {
-      await intent.setDisplayName?.(displayName);
+
+    const cacheKey = `${roomId}\0${ghostUserId}`;
+    if (this.#knownGhostRoomDisplayNames.get(cacheKey) === displayName) return;
+
+    const member = await intent.getRoomStateContent(roomId, "m.room.member", ghostUserId).catch(() => undefined);
+    // Not joined yet (invited, or the room is new): the join event carries the profile name, and the
+    // next message for this room corrects it. Writing a join here would race the auto-join instead.
+    if (member?.["membership"] !== "join") return;
+
+    if (member["displayname"] !== displayName) {
+      // Spread the current content so avatar_url (and anything else already on the event) survives.
+      await intent.sendRoomState(roomId, "m.room.member", ghostUserId, {
+        ...member,
+        membership: "join",
+        displayname: displayName
+      });
     }
-    this.#knownGhostDisplayNames.set(ghostUserId, displayName);
+    this.#knownGhostRoomDisplayNames.set(cacheKey, displayName);
   }
 
   public async ensureGhostAvatar(ghostUserId: string, avatarBytes: Uint8Array): Promise<void> {

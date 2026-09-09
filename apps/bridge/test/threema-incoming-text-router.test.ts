@@ -1823,3 +1823,51 @@ void test("incoming Threema quote degrades to a plain message when the original 
   assert.equal(matrixRooms.sentTexts.length, 1);
   assert.equal(matrixRooms.sentTexts[0]?.inReplyToEventId, undefined);
 });
+
+void test("two owners sharing one ghost do not rewrite each other's DM room name", async () => {
+  const portals = new InMemoryPortalStore();
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const matrixRooms = new FakeMatrixRoomService();
+  const events = new InMemoryBridgeEventStore();
+  const router = new ThreemaIncomingTextRouter({ events, matrixRooms, portals, remoteUsers });
+
+  // One owner has the contact saved, the other only knows the nickname — the same shared ghost, one portal each.
+  const fromAlice = (n: number) => ({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaMessageId: `alice-${n}`,
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "Echo Echo",
+    text: "hi"
+  });
+  const fromBob = (n: number) => ({
+    ownerMatrixUserId: "@bob:localhost",
+    loginId: "bob-login",
+    threemaMessageId: `bob-${n}`,
+    threemaConversationId: "ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    senderName: "~echo",
+    text: "hi"
+  });
+
+  // First message per owner creates the portal (no rename); then the owners alternate.
+  await router.routeIncomingText(fromAlice(1));
+  await router.routeIncomingText(fromBob(1));
+  await router.routeIncomingText(fromAlice(2));
+  await router.routeIncomingText(fromBob(2));
+
+  assert.deepEqual(
+    matrixRooms.renamedRooms,
+    [],
+    "alternating owners must not re-set a room name that is already correct"
+  );
+
+  // A genuine rename still propagates, to the renaming owner's own room only.
+  await router.routeIncomingText({ ...fromAlice(3), senderName: "Echo Renamed" });
+
+  assert.deepEqual(
+    matrixRooms.renamedRooms.map((r) => [r.roomId, r.name]),
+    [["!room-1:localhost", "Echo Renamed"]]
+  );
+});
