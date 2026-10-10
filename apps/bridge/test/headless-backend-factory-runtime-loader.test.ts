@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, mkdir, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { HeadlessBackendFactoryRuntimeLoader } from "../src/threema/HeadlessBackendFactoryRuntimeLoader.js";
+import {
+  HeadlessBackendFactoryRuntimeLoader,
+  readBundledUpstreamWorkspacePackageNames,
+  resolveUpstreamTsUtilsSource
+} from "../src/threema/HeadlessBackendFactoryRuntimeLoader.js";
 
 void test("transforms and imports a bridge-owned virtual factory module against upstream-compatible sources", async () => {
   const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-"));
@@ -191,6 +195,74 @@ void test("treats upstream import-only ESM exports as resolvable", async () => {
     await rm(upstreamRoot, { recursive: true, force: true });
   }
 });
+
+void test("bundles upstream workspace packages from source and maps @threema/ts-utils subpaths to src", async () => {
+  const upstreamRoot = await mkdtemp(path.join(os.tmpdir(), "threema-factory-runtime-workspace-"));
+
+  try {
+    await writeFactoryRuntimeFixture(upstreamRoot, {
+      compressorSource: `
+        import { tsUtilsValue } from "@threema/ts-utils/meta/value";
+        import { protocolValue } from "@threema/protocol/enum";
+        export class ZlibCompressor {
+          public readonly values = [tsUtilsValue, protocolValue];
+        }
+      `
+    });
+    // ts-utils only exports its (absent) tsc build output; the bridge must use src/*.ts instead.
+    await writeWorkspacePackageFixture(upstreamRoot, "ts-utils", "@threema/ts-utils", {
+      "./*": { types: "./build/*.d.ts", import: "./build/*.js" }
+    });
+    await writeFixture(
+      upstreamRoot,
+      path.join("packages", "ts-utils", "src", "meta", "value.ts"),
+      'export const tsUtilsValue: string = "ts-utils";'
+    );
+    await writeWorkspacePackageFixture(upstreamRoot, "protocol", "@threema/protocol", {
+      "./enum": "./src/enum/index.ts"
+    });
+    await writeFixture(
+      upstreamRoot,
+      path.join("packages", "protocol", "src", "enum", "index.ts"),
+      'export const protocolValue: string = "protocol";'
+    );
+    await writeWorkspacePackageFixture(upstreamRoot, "libthreema-wasm", "@threema/libthreema-wasm", {
+      ".": { import: "./index.js" }
+    });
+
+    const report = await new HeadlessBackendFactoryRuntimeLoader({ upstreamRoot }).probe();
+
+    assert.deepEqual(report.diagnostics, []);
+    assert.equal(report.canTransformFactoryModule, true);
+    assert.equal(report.canImportFactoryModule, true);
+    assert.deepEqual(report.externalDependencySpecifiers, []);
+    assert.deepEqual(Array.from(readBundledUpstreamWorkspacePackageNames(upstreamRoot)).sort(), [
+      "@threema/protocol",
+      "@threema/ts-utils"
+    ]);
+    assert.equal(
+      resolveUpstreamTsUtilsSource(upstreamRoot, "@threema/ts-utils/meta/value.js"),
+      path.join(upstreamRoot, "packages", "ts-utils", "src", "meta", "value.ts")
+    );
+    assert.equal(resolveUpstreamTsUtilsSource(upstreamRoot, "@threema/ts-utils/../escape"), undefined);
+  } finally {
+    await rm(upstreamRoot, { recursive: true, force: true });
+  }
+});
+
+async function writeWorkspacePackageFixture(
+  root: string,
+  directory: string,
+  name: string,
+  exports: Record<string, unknown>
+): Promise<void> {
+  const packageJson = JSON.stringify({ name, version: "0.0.0", type: "module", exports }, null, 2);
+  await writeFixture(root, path.join("packages", directory, "package.json"), packageJson);
+  // pnpm links workspace packages into the consumer's node_modules.
+  const linkPath = path.join(root, "apps", "desktop", "node_modules", ...name.split("/"));
+  await mkdir(path.dirname(linkPath), { recursive: true });
+  await symlink(path.join(root, "packages", directory), linkPath, "dir");
+}
 
 async function writeFactoryRuntimeFixture(
   root: string,

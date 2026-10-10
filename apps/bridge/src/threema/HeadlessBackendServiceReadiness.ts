@@ -5,10 +5,7 @@ import type {
 } from "./HeadlessBackendFactoryInventory.js";
 
 export type HeadlessBackendMemberReadiness =
-  | "implemented"
-  | "bridge-adapter-required"
-  | "upstream-factory-required"
-  | "explicit-failure-required";
+  "implemented" | "bridge-adapter-required" | "upstream-factory-required" | "explicit-failure-required";
 
 export interface HeadlessBackendMemberReadinessReport {
   readonly member: string;

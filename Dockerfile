@@ -6,7 +6,12 @@
 # ---------------------------------------------------------------------------
 FROM node:22.17.0-bookworm-slim AS builder
 
-RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
+RUN corepack enable && corepack prepare pnpm@10.34.6 --activate
+
+# The vendored Threema Desktop workspace pins its own package manager (packageManager:
+# pnpm@11.15.1, engineStrict, pmOnFail: error) and no longer ships an .npmrc. Its install must
+# run with exactly that pnpm version; the bridge workspace root stays on its own pnpm.
+ARG VENDOR_PNPM_VERSION=11.15.1
 
 WORKDIR /build
 
@@ -22,8 +27,9 @@ COPY vendor/threema-desktop/ vendor/threema-desktop/
 # Install workspace dependencies (bridge + dev deps for build)
 RUN pnpm install --frozen-lockfile
 
-# Install upstream Threema Desktop dependencies (tweetnacl, etc.)
-RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
+# Install upstream Threema Desktop dependencies (tweetnacl, etc.) with upstream's pnpm version
+RUN cd vendor/threema-desktop \
+    && npx --yes "pnpm@${VENDOR_PNPM_VERSION}" install --frozen-lockfile --ignore-scripts
 
 # ---------------------------------------------------------------------------
 # Build the upstream libthreema WASM (Rust -> wasm32). The headless backend
@@ -76,7 +82,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
+RUN corepack enable && corepack prepare pnpm@10.34.6 --activate
+
+# See the builder stage: the vendor workspace is installed with upstream's pinned pnpm.
+ARG VENDOR_PNPM_VERSION=11.15.1
 
 WORKDIR /app
 
@@ -94,7 +103,8 @@ COPY --from=builder /build/vendor/threema-desktop/ vendor/threema-desktop/
 RUN pnpm install --frozen-lockfile --prod
 
 # Ensure upstream Threema deps are present (tweetnacl needed for blob decryption)
-RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
+RUN cd vendor/threema-desktop \
+    && npx --yes "pnpm@${VENDOR_PNPM_VERSION}" install --frozen-lockfile --ignore-scripts
 
 # argon2 and better-sqlcipher (both threema-ch forks) are native node-gyp addons. The
 # upstream install above runs with --ignore-scripts (so electron & friends are not
@@ -107,7 +117,7 @@ RUN cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
 # nothing. The verify both requires argon2 (eager native load) and opens an in-memory
 # better-sqlcipher database (its native binding loads lazily, only on construction).
 RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
-    && (cd vendor/threema-desktop && pnpm rebuild -r argon2 better-sqlcipher) \
+    && (cd vendor/threema-desktop && npx --yes "pnpm@${VENDOR_PNPM_VERSION}" rebuild -r argon2 better-sqlcipher) \
     && node -e "const {createRequire}=require('module'); const {pathToFileURL}=require('url'); const req=createRequire(pathToFileURL('/app/vendor/threema-desktop/apps/desktop/package.json')); req('argon2'); const DB=req('better-sqlcipher'); new DB(':memory:').close(); console.log('argon2 + better-sqlcipher native bindings load OK');" \
     && (apt-get purge -y python3 build-essential && apt-get autoremove -y || true) \
     && rm -rf /var/lib/apt/lists/*

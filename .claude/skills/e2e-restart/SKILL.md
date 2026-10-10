@@ -26,7 +26,7 @@ Find and kill the running bridge process tree. The top-level process is `pnpm de
 
 ```bash
 # Find the root pnpm process (not tsx — the parent pnpm that spawned it)
-BRIDGE_PID=$(pgrep -f "pnpm dev:bridge" | head -1)
+BRIDGE_PID=$(pgrep -f "[p]npm dev:bridge" | head -1)
 if [ -n "$BRIDGE_PID" ]; then
   echo "Stopping bridge (PID $BRIDGE_PID)…"
   kill -TERM "$BRIDGE_PID"
@@ -44,7 +44,7 @@ fi
 
 Also kill any orphaned tsx process just in case:
 ```bash
-pkill -f "tsx.*src/main.ts" 2>/dev/null; true
+pkill -f "[t]sx.*src/main.ts"; pkill -f "[w]orker.ts" 2>/dev/null; true
 ```
 
 ## 3. Stop Synapse
@@ -67,7 +67,7 @@ $COMPOSE up -d synapse
 echo "Waiting for Synapse health…"
 for i in $(seq 1 24); do
   sleep 5
-  STATUS=$($COMPOSE ps synapse --format json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0].get('Health',''))" 2>/dev/null || echo "unknown")
+  STATUS=$($COMPOSE ps synapse --format json 2>/dev/null | python3 -c "import sys,json; print(json.loads(sys.stdin.readline()).get('Health',''))" 2>/dev/null || echo "unknown")
   echo "  [${i}] health=$STATUS"
   if [ "$STATUS" = "healthy" ]; then
     echo "Synapse is healthy."

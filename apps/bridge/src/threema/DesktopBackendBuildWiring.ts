@@ -28,6 +28,8 @@ export function createDesktopBackendBuildWiring(
   const buildFlavor = `${variant}-${environment}`;
 
   const importMetaEnv: Record<string, unknown> = {
+    // Calls are not bridged, so WebRTC stats recording stays off (upstream enables it on sandbox).
+    ALLOW_RTC_STATS_RECORDING: false,
     APP_NAME: "Matrix-Bridge",
     ARGON2_MIN_MEMORY_BYTES: 128 * 1024 * 1024,
     BUILD_ENVIRONMENT: environment,
@@ -49,8 +51,7 @@ export function createDesktopBackendBuildWiring(
     KEY_STORAGE_PATH: ["data", "keystorage.bin"],
     LOG_PATH: {
       BACKEND_WORKER: ["data", "debug-bw.log"],
-      MAIN_AND_APP: ["data", "debug-app.log"],
-      WEBRTC_STATS: ["data", "debug-webrtc.log"]
+      MAIN_AND_APP: ["data", "debug-app.log"]
     },
     MAX_FILE_MESSAGE_BYTES: 100 * 1024 * 1024,
     MAX_FILE_MESSAGE_CAPTION_BYTES: 6000,
@@ -61,14 +62,15 @@ export function createDesktopBackendBuildWiring(
     MOBILE_APP_NAME: "Threema",
     ONPREM_CONFIG_TRUSTED_PUBLIC_KEYS: [],
     SAFE_STORAGE_PASSWORD_PATH: ["data", "keystorage.password.bin"],
+    // Upstream's debug-only override of the directory-provided SFU token; never set by the bridge.
+    SFU_TOKEN: undefined,
     SHORT_APP_NAME: "Threema",
     TLS_CERTIFICATE_PINS: [],
     UPDATE_SERVER_URL: "https://releases.threema.ch/",
     URLS: {},
     VERBOSE_LOGGING: {
       CALLS: false,
-      DB: false,
-      WEBRTC: false
+      DB: false
     },
     ...getEnvironmentUrls(environment)
   };
@@ -95,6 +97,8 @@ interface EnvironmentUrls {
   readonly MEDIATOR_SERVER_URL: string;
   readonly RENDEZVOUS_SERVER_URL: string;
   readonly SAFE_SERVER_URL: string;
+  /** Legacy Work API (`ds-apip-work`); upstream marks it deprecated in favour of `WORK_SERVER_URL`. */
+  readonly WORK_SERVER_LEGACY_URL: string;
   readonly WORK_SERVER_URL: string;
 }
 
@@ -110,11 +114,12 @@ function getEnvironmentUrls(environment: string): EnvironmentUrls {
       MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.threema.ch/{deviceGroupIdPrefix8}/",
       RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.threema.ch/{rendezvousPathPrefix8}/",
       SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.threema.ch/",
-      WORK_SERVER_URL: "https://ds-apip-work.threema.ch/"
+      WORK_SERVER_LEGACY_URL: "https://ds-apip-work.threema.ch/",
+      WORK_SERVER_URL: "https://work.threema.ch/"
     };
   }
 
-  // Sandbox / test environment (default)
+  // Sandbox / test environment (default). Mirrors upstream `apps/desktop/config/vite.config.ts`.
   return {
     BLOB_SERVER_URL: "https://blob-mirror-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
     CHAT_SERVER_KEY: [
@@ -124,8 +129,10 @@ function getEnvironmentUrls(environment: string): EnvironmentUrls {
     DIRECTORY_SERVER_URL: "https://ds-apip.test.threema.ch/",
     MEDIATOR_SERVER_URL: "wss://mediator-{deviceGroupIdPrefix4}.test.threema.ch/{deviceGroupIdPrefix8}/",
     RENDEZVOUS_SERVER_URL: "wss://rendezvous-{rendezvousPathPrefix4}.test.threema.ch/{rendezvousPathPrefix8}/",
-    SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.sandbox.threema.ch/",
-    WORK_SERVER_URL: "https://ds-apip-work.test.threema.ch/"
+    // Threema Safe has no sandboxed version (same as upstream's sandbox build config).
+    SAFE_SERVER_URL: "https://safe-{backupIdPrefix8}.threema.ch/",
+    WORK_SERVER_LEGACY_URL: "https://ds-apip-work.test.threema.ch/",
+    WORK_SERVER_URL: "https://work.test.threema.ch/"
   };
 }
 
@@ -156,7 +163,8 @@ function createImportMetaEnvDefines(
 }
 
 function createDefineEntries(pathPrefix: string, value: unknown): readonly [string, string][] {
-  const entries: [string, string][] = [[pathPrefix, JSON.stringify(value)]];
+  // `JSON.stringify(undefined)` yields no string; esbuild needs the literal `undefined`.
+  const entries: [string, string][] = [[pathPrefix, value === undefined ? "undefined" : JSON.stringify(value)]];
   if (!isPlainRecord(value)) {
     return entries;
   }

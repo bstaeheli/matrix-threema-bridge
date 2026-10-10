@@ -13,14 +13,16 @@ export interface UpstreamDesktopDependencySetupReport {
   readonly nodeVersionMatches: boolean;
   readonly lockfilePath: string;
   readonly lockfilePresent: boolean;
-  readonly npmrcPath: string;
-  readonly npmrcPresent: boolean;
   readonly nvmrcPath: string;
   readonly nvmrcVersion?: string;
   readonly engineStrict: boolean;
   readonly packageManagerStrict: boolean;
   readonly packageManagerStrictVersion: boolean;
-  readonly onlyBuiltDependencies: readonly string[];
+  /**
+   * Dependencies whose install scripts upstream allows to run: `allowBuilds` (pnpm 11) with a
+   * fallback to the legacy `onlyBuiltDependencies` list (pnpm <= 10).
+   */
+  readonly allowedBuildDependencies: readonly string[];
   readonly buildSensitiveDependencies: readonly string[];
   readonly pnpmExecutableVersion?: string;
   readonly pnpmExecutableMatches: boolean;
@@ -47,13 +49,11 @@ export async function inspectUpstreamDesktopDependencySetup(
   const expectedNodeVersion = readExpectedNodeVersion(rootPackageJson);
   const actualNodeVersion = process.versions.node;
   const lockfilePath = path.join(upstreamRoot, "pnpm-lock.yaml");
-  const npmrcPath = path.join(upstreamRoot, ".npmrc");
   const nvmrcPath = path.join(upstreamRoot, ".nvmrc");
   const lockfilePresent = await fileExists(lockfilePath);
-  const npmrcPresent = await fileExists(npmrcPath);
   const nvmrcVersion = await readOptionalTrimmedFile(nvmrcPath);
-  const onlyBuiltDependencies = [...readStringArray(workspaceConfig.onlyBuiltDependencies)].sort();
-  const buildSensitiveDependencies = onlyBuiltDependencies.filter(
+  const allowedBuildDependencies = [...readAllowedBuildDependencies(workspaceConfig)].sort();
+  const buildSensitiveDependencies = allowedBuildDependencies.filter(
     (dependency) =>
       dependency === "argon2" || dependency === "better-sqlcipher" || dependency === "@threema/libthreema-wasm"
   );
@@ -107,14 +107,12 @@ export async function inspectUpstreamDesktopDependencySetup(
     nodeVersionMatches,
     lockfilePath,
     lockfilePresent,
-    npmrcPath,
-    npmrcPresent,
     nvmrcPath,
     nvmrcVersion,
     engineStrict,
     packageManagerStrict,
     packageManagerStrictVersion,
-    onlyBuiltDependencies,
+    allowedBuildDependencies,
     buildSensitiveDependencies,
     pnpmExecutableVersion,
     pnpmExecutableMatches,
@@ -184,6 +182,27 @@ function createDependencySetupBlockers(options: {
   }
 
   return blockers;
+}
+
+/**
+ * Reads the package names whose build scripts upstream allows. pnpm 11 uses an `allowBuilds` map
+ * whose keys may carry a version or tarball URL suffix (`argon2@https://...`); pnpm <= 10 used an
+ * `onlyBuiltDependencies` list. Entries explicitly set to `false` are not allowed.
+ */
+export function readAllowedBuildDependencies(workspaceConfig: Record<string, unknown>): readonly string[] {
+  const allowBuilds = workspaceConfig.allowBuilds;
+  const entries =
+    allowBuilds !== null && typeof allowBuilds === "object" && !Array.isArray(allowBuilds)
+      ? Object.entries(allowBuilds as Record<string, unknown>)
+          .filter(([, allowed]) => allowed !== false)
+          .map(([key]) => key)
+      : readStringArray(workspaceConfig.onlyBuiltDependencies);
+  return Array.from(new Set(entries.map(stripDependencyVersionSuffix)));
+}
+
+function stripDependencyVersionSuffix(dependency: string): string {
+  const separatorIndex = dependency.indexOf("@", dependency.startsWith("@") ? 1 : 0);
+  return separatorIndex <= 0 ? dependency : dependency.slice(0, separatorIndex);
 }
 
 function readExpectedNodeVersion(packageJson: Record<string, unknown>): string | undefined {

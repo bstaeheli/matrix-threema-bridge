@@ -135,8 +135,10 @@ Hard rules:
 
 - **Upstream devcontainer** (`.devcontainer/`): do not modify it. It is used by Threema Desktop
   maintainers and must stay merge-compatible. The bridge devcontainer is `.devcontainer/bridge-dev/`.
-- **Threema environment**: always `sandbox` during development (`TURBO_BUILD_ENVIRONMENT=sandbox`).
-  Never use `live` against a test setup.
+- **Threema environment**: prefer `sandbox` (`TURBO_BUILD_ENVIRONMENT=sandbox`) when sandbox app
+  builds are available. Normal Threema apps only pair against `live`, so dev/test setups may use
+  `threema.environment: live` only with dedicated test identities (separate Threema IDs). Never pair a
+  personal or production identity to a dev/test setup.
 - Never commit `dev/config/bridge.dev.yaml` (it contains secrets).
 
 ## Licensing

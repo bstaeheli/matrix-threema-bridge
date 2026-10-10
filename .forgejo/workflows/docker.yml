@@ -31,7 +31,9 @@ on:
 env:
   IMAGE: codeberg.org/bstaeheli/matrix-threema-bridge
   NODE_VERSION: "22.17.0"
-  PNPM_VERSION: "10.23.0"
+  PNPM_VERSION: "10.34.6"
+  # pnpm version for the vendored Threema Desktop workspace (its packageManager field).
+  VENDOR_PNPM_VERSION: "11.15.1"
   NO_UPDATE_NOTIFIER: "1"
 
 jobs:
@@ -51,14 +53,18 @@ jobs:
       - name: Enable pnpm
         run: corepack enable && corepack prepare pnpm@${{ env.PNPM_VERSION }} --activate
 
-      - name: Resolve pnpm store path
+      - name: Resolve pnpm store paths
         id: pnpm
-        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+          echo "vendor_dir=$(cd vendor/threema-desktop && npx --yes pnpm@${{ env.VENDOR_PNPM_VERSION }} store path --silent)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm store
         uses: actions/cache@v4
         with:
-          path: ${{ steps.pnpm.outputs.dir }}
+          path: |
+            ${{ steps.pnpm.outputs.dir }}
+            ${{ steps.pnpm.outputs.vendor_dir }}
           key: pnpm-${{ hashFiles('pnpm-lock.yaml', 'vendor/threema-desktop/pnpm-lock.yaml') }}
           restore-keys: pnpm-
 
@@ -66,7 +72,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Install upstream Threema Desktop dependencies
-        run: cd vendor/threema-desktop && pnpm install --frozen-lockfile --ignore-scripts
+        run: cd vendor/threema-desktop && npx --yes pnpm@${{ env.VENDOR_PNPM_VERSION }} install --frozen-lockfile --ignore-scripts
 
       - name: Lint
         run: pnpm lint

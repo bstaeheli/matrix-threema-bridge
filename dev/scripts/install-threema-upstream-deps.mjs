@@ -29,7 +29,17 @@ const expectedNodeVersion =
     : undefined;
 const workspaceYaml = readText(workspacePath);
 const engineStrict = readYamlBoolean(workspaceYaml, "engineStrict");
-const onlyBuiltDependencies = readYamlStringList(workspaceYaml, "onlyBuiltDependencies");
+// pnpm 11 declares allowed build scripts as an `allowBuilds` map (keys may carry a
+// `@<version|url>` suffix); pnpm <= 10 used an `onlyBuiltDependencies` list.
+const allowBuilds = readYamlMapEntries(workspaceYaml, "allowBuilds");
+const allowedBuildDependencies = [
+  ...new Set(
+    (allowBuilds.length > 0
+      ? allowBuilds.filter(([, value]) => value !== "false").map(([key]) => key)
+      : readYamlStringList(workspaceYaml, "onlyBuiltDependencies")
+    ).map(stripDependencyVersionSuffix)
+  )
+].sort();
 const command =
   packageManagerName === "pnpm" && packageManagerVersion !== undefined
     ? ["npx", ["--yes", `pnpm@${packageManagerVersion}`, "install", "--dir", upstreamRoot, "--frozen-lockfile"]]
@@ -41,9 +51,6 @@ if (packageManagerName !== "pnpm" || packageManagerVersion === undefined) {
 }
 if (!existsSync(path.join(upstreamRoot, "pnpm-lock.yaml"))) {
   blockers.push("Missing vendor/threema-desktop/pnpm-lock.yaml.");
-}
-if (!existsSync(path.join(upstreamRoot, ".npmrc"))) {
-  blockers.push("Missing vendor/threema-desktop/.npmrc.");
 }
 if (engineStrict && expectedNodeVersion !== undefined && process.versions.node !== expectedNodeVersion) {
   blockers.push(`Node.js ${expectedNodeVersion} is required, current version is ${process.versions.node}.`);
@@ -66,7 +73,8 @@ console.log(`Package manager: ${packageManager ?? "<missing>"}`);
 console.log(
   `Node.js: ${process.versions.node}${expectedNodeVersion === undefined ? "" : ` (expected ${expectedNodeVersion})`}`
 );
-console.log(`Build-sensitive dependencies: ${onlyBuiltDependencies.join(", ") || "<none>"}`);
+console.log(`Engine strict: ${engineStrict}`);
+console.log(`Allowed build dependencies: ${allowedBuildDependencies.join(", ") || "<none>"}`);
 if (command !== undefined) {
   console.log(`Install command: ${command[0]} ${command[1].map(quoteArg).join(" ")}`);
 }
@@ -131,6 +139,23 @@ function readYamlStringList(contents, key) {
     .split(/\r?\n/)
     .map((line) => line.trim().replace(/^- /, "").trim())
     .filter(Boolean);
+}
+
+function readYamlMapEntries(contents, key) {
+  const match = contents.match(new RegExp(`^${escapeRegExp(key)}:\\s*\\n((?:[ \\t]+\\S.*\\n?)+)`, "m"));
+  if (match === null) {
+    return [];
+  }
+  return match[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim().match(/^(['"]?)(.+?)\1:\s*(.*)$/))
+    .filter((entry) => entry !== null)
+    .map((entry) => [entry[2], entry[3].trim()]);
+}
+
+function stripDependencyVersionSuffix(dependency) {
+  const separatorIndex = dependency.indexOf("@", dependency.startsWith("@") ? 1 : 0);
+  return separatorIndex <= 0 ? dependency : dependency.slice(0, separatorIndex);
 }
 
 function commandAvailable(command) {

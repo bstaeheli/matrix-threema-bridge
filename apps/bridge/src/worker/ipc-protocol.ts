@@ -150,8 +150,7 @@ export interface ErrorResponse {
 }
 
 export type CommandResponse<T extends ParentToChildMessage["type"] = ParentToChildMessage["type"]> =
-  | OkResponse<CommandResultMap[T]>
-  | ErrorResponse;
+  OkResponse<CommandResultMap[T]> | ErrorResponse;
 
 // ---------------------------------------------------------------------------
 // Events (child → parent, unsolicited, no id)

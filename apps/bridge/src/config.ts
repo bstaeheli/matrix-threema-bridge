@@ -2,7 +2,12 @@ import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import { z } from "zod";
 
-const urlString = z.string().url();
+const urlString = z.url();
+
+// setTimeout clamps delays above 2^31-1 ms to 1 ms, so cap the seconds value accordingly.
+const MAX_WORKER_STARTUP_TIMEOUT_SECONDS = 2147483;
+export const DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS = 300;
+const WORKER_STARTUP_TIMEOUT_ENV = "BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS";
 
 const configSchema = z.object({
   homeserver: z.object({
@@ -56,7 +61,17 @@ const configSchema = z.object({
     environment: z.enum(["sandbox", "live"]),
     // SPKI certificate pinning for Threema servers (ARC-06). On by default; set false only as a
     // kill-switch if Threema rotates to a certificate whose public key is not yet pinned.
-    tls_pinning: z.boolean().default(true)
+    tls_pinning: z.boolean().default(true),
+    // How long a per-login worker may take to load its Threema profile and report ready before
+    // the parent kills it and the reconnect supervisor retries. The first start after an
+    // upstream Threema Desktop upgrade runs profile database migrations (plus a VACUUM), which
+    // can take minutes on large profiles. Env override: BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS.
+    worker_startup_timeout_seconds: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_WORKER_STARTUP_TIMEOUT_SECONDS)
+      .default(DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS)
   }),
   // Personal Matrix space per Threema login (#27). When enabled (default), the bridge creates a
   // space per login on first portal creation and files every portal room under it. name_template
@@ -78,7 +93,7 @@ const configSchema = z.object({
       as_token: z.string().min(1).optional()
     })
     .refine((value) => !value.enabled || value.as_token !== undefined, {
-      message: "double_puppet.enabled requires double_puppet.as_token"
+      error: "double_puppet.enabled requires double_puppet.as_token"
     })
     .default({ enabled: false }),
   profiles_dir: z.string().min(1),
@@ -99,6 +114,16 @@ export async function loadConfig(configPath: string): Promise<BridgeConfig> {
   // Allow env vars to override specific config values (useful for Docker deployments).
   if (process.env.BRIDGE_DB_URI) {
     config.database.uri = process.env.BRIDGE_DB_URI;
+  }
+  const workerStartupTimeout = process.env[WORKER_STARTUP_TIMEOUT_ENV];
+  if (workerStartupTimeout !== undefined && workerStartupTimeout.trim() !== "") {
+    const seconds = Number(workerStartupTimeout);
+    if (!Number.isInteger(seconds) || seconds <= 0 || seconds > MAX_WORKER_STARTUP_TIMEOUT_SECONDS) {
+      throw new Error(
+        `${WORKER_STARTUP_TIMEOUT_ENV} must be a positive integer (seconds) of at most ${MAX_WORKER_STARTUP_TIMEOUT_SECONDS}.`
+      );
+    }
+    config.threema.worker_startup_timeout_seconds = seconds;
   }
 
   return config;

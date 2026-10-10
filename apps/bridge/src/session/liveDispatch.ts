@@ -97,6 +97,7 @@ export function createClientFactory(deps: {
       profileDir: login.profileDir,
       environment: config.threema.environment,
       tlsPinning: config.threema.tls_pinning,
+      startupTimeoutMs: config.threema.worker_startup_timeout_seconds * 1000,
       logger,
       onIncomingMessage: (message) => {
         if (message.senderIdentity === undefined) {

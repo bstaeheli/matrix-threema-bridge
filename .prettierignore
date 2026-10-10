@@ -10,3 +10,4 @@ apps/bridge/src/threema/runtime/
 
 # Prose/docs are authored by hand; don't let the formatter churn them.
 **/*.md
+dev/synapse/appservices/doublepuppet.yaml

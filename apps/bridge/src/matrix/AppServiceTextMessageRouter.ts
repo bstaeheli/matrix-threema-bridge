@@ -131,8 +131,7 @@ export class AppServiceTextMessageRouter {
   readonly #events: BridgeEventStore;
   readonly #reactions: ReactionStore;
   readonly #downloadMatrixContent:
-    | ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>)
-    | undefined;
+    ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
 
   public constructor(options: AppServiceTextMessageRouterOptions) {
     this.#portals = options.portals;

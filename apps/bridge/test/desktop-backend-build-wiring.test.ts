@@ -27,6 +27,18 @@ void test("creates define entries for Desktop import.meta.env values", () => {
   assert.equal(wiring.define["import.meta.env.LOG_PATH.BACKEND_WORKER"], '["data","debug-bw.log"]');
 });
 
+void test("wires the Work, SFU and RTC stats env keys required by upstream beta66", () => {
+  const sandbox = createDesktopBackendBuildWiring("upstream");
+  assert.equal(sandbox.importMetaEnv.WORK_SERVER_LEGACY_URL, "https://ds-apip-work.test.threema.ch/");
+  assert.equal(sandbox.importMetaEnv.WORK_SERVER_URL, "https://work.test.threema.ch/");
+  assert.equal(sandbox.define["import.meta.env.SFU_TOKEN"], "undefined");
+  assert.equal(sandbox.define["import.meta.env.ALLOW_RTC_STATS_RECORDING"], "false");
+
+  const live = createDesktopBackendBuildWiring("upstream", { environment: "live" });
+  assert.equal(live.importMetaEnv.WORK_SERVER_LEGACY_URL, "https://ds-apip-work.threema.ch/");
+  assert.equal(live.importMetaEnv.WORK_SERVER_URL, "https://work.threema.ch/");
+});
+
 void test("extracts import.meta.env keys from Desktop source", () => {
   assert.deepEqual(
     extractImportMetaEnvKeys(`

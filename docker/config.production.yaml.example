@@ -57,6 +57,11 @@ threema:
   # SPKI certificate pinning for Threema servers (defaults to true). Only set this to false as a
   # kill-switch if Threema rotates to a certificate whose public key is not yet pinned by this build.
   # tls_pinning: true
+  # Seconds a per-login worker may take to load its Threema profile before it is killed and
+  # retried (defaults to 300). The first start after a Threema Desktop upgrade migrates each
+  # profile database (plus VACUUM), which can be slow on large profiles. Env override:
+  # BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS.
+  # worker_startup_timeout_seconds: 300
 
 # Directory for per-user Threema Desktop profile storage (key storage, SQLite, blobs).
 # Mounted as a Docker volume for persistence.

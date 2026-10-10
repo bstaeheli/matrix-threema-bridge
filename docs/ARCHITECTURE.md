@@ -667,7 +667,7 @@ bridge:
   displayname_template: "{{.Name}} (Threema)"
   command_prefix: "!threema"
   allowed_users: ["@*:example.org"]
-threema:    { environment: live|sandbox }
+threema:    { environment: live|sandbox, tls_pinning, worker_startup_timeout_seconds }
 profiles_dir: /data/profiles   # per-login Threema profile/key-storage (separate from the metadata DB)
 logging:    { level, format }
 ```
@@ -694,16 +694,25 @@ The bridge should remain merge-friendly:
 - Add only small exports or build hooks when needed.
 - Keep all Threema internal API use in `ThreemaDesktopAdapter`.
 
-Expected update flow:
+Upstream is consumed as the pinned `vendor/threema-desktop` git submodule (no fork, no local
+upstream modifications; all patches are applied at bundle time in `apps/bridge/src/threema/*`).
+Expected update flow (pin a release tag, not a moving branch):
 
 ```bash
-git fetch upstream
-git checkout bridge-main
-git merge upstream/stable
-pnpm install
+git -C vendor/threema-desktop fetch origin --tags
+git -C vendor/threema-desktop checkout v2.0-betaNN
+git add vendor/threema-desktop
+# Vendor install uses upstream's own pnpm (packageManager); the repo root stays on pnpm 10.
+(cd vendor/threema-desktop && npx --yes pnpm@<upstream packageManager version> install --frozen-lockfile --ignore-scripts)
+(cd vendor/threema-desktop && npx --yes pnpm@<upstream packageManager version> rebuild -r argon2 better-sqlcipher)
 pnpm run build:bridge
 pnpm run test:bridge
 ```
+
+Then audit new `import.meta.env` keys (the runtime bundler fails with "Unresolved import.meta.env
+keys"), the bundle-time patch markers (`createVendorBlobFetchHardeningPlugin`), TLS pins, new
+upstream profile DB migrations (they run automatically on the first worker start; raise
+`threema.worker_startup_timeout_seconds` if they are slow) and Docker/CI pnpm versions.
 
 ## Risks and Accepted Limitations
 

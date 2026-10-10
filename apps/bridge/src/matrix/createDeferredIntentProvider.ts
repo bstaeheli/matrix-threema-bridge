@@ -81,8 +81,7 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           await intent.ensureRegistered();
           try {
             return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, "m.room.avatar", "")) as
-              | Record<string, unknown>
-              | undefined;
+              Record<string, unknown> | undefined;
           } catch {
             return undefined; // no avatar set yet
           }
@@ -91,8 +90,7 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           await intent.ensureRegistered();
           try {
             return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, eventType, stateKey)) as
-              | Record<string, unknown>
-              | undefined;
+              Record<string, unknown> | undefined;
           } catch {
             return undefined; // state not set / not readable
           }

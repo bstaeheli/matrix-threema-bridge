@@ -44,7 +44,6 @@ if [ ! -f dev/config/bridge.dev.yaml ]; then
 fi
 
 git -C vendor/threema-desktop sparse-checkout add \
-  .npmrc \
   .nvmrc \
   pnpm-lock.yaml >/dev/null
 
@@ -122,14 +121,14 @@ echo "╠═══════════════════════�
 echo "║  Next steps:                                         ║"
 echo "║  1. Open VS Code → select 'Matrix-Threema Bridge     ║"
 echo "║     Dev' devcontainer.                               ║"
-echo "║  2. Inside container: npx --yes pnpm@9.15.4 install  ║"
+echo "║  2. Inside container: pnpm install                   ║"
+echo "║     (corepack runs the root packageManager pnpm 10)  ║"
 echo "║  3. Install upstream deps:                           ║"
-echo "║     npx --yes pnpm@9.15.4 run                        ║"
-echo "║       install:threema-upstream-deps                  ║"
+echo "║     pnpm install:threema-upstream-deps               ║"
 echo "║  4. Build/test:                                      ║"
-echo "║     npx --yes pnpm@9.15.4 run build:bridge           ║"
-echo "║     npx --yes pnpm@9.15.4 run test:bridge            ║"
+echo "║     pnpm build:bridge                                ║"
+echo "║     pnpm test:bridge                                 ║"
 echo "║  5. Run G3 preflight:                                ║"
-echo "║     npx --yes pnpm@9.15.4 run dev:bridge --          ║"
+echo "║     pnpm dev:bridge --                               ║"
 echo "║       --check-threema-backend-host                   ║"
 echo "╚══════════════════════════════════════════════════════╝"

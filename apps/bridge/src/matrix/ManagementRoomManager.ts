@@ -46,8 +46,7 @@ export class ManagementRoomManager {
   readonly #roomName: string;
   readonly #welcomeText: string;
   readonly #onManagementRoomReady:
-    | ((options: { readonly ownerMatrixUserId: string; readonly loginId: string }) => Promise<void>)
-    | undefined;
+    ((options: { readonly ownerMatrixUserId: string; readonly loginId: string }) => Promise<void>) | undefined;
 
   /** In-progress ensure promises per loginId — de-dupes concurrent provisioning. */
   readonly #ensuring = new Map<string, Promise<string>>();

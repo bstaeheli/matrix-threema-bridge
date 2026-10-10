@@ -38,16 +38,42 @@ echo "[1/3] Copying registration.yaml to Synapse appservices directory..."
 cp "$REGISTRATION_SOURCE" "$REGISTRATION_DEST"
 echo "      Written: $REGISTRATION_DEST"
 
+# Optional double-puppet registration (never overwrites; token is not echoed).
+DP="$APPSERVICES_DIR/doublepuppet.yaml"
+DEV_CFG="$REPO_ROOT/dev/config/bridge.dev.yaml"
+if [ ! -f "$DP" ] && [ -f "$DEV_CFG" ]; then
+  DP_TOKEN=$(awk '/^double_puppet:/{f=1;next} f&&/^[^ #]/{f=0} f&&/^[ \t]*#/{next} f&&/as_token:/{gsub(/["'"'"' ]/,"",$2);print $2;exit}' "$DEV_CFG")
+  if [ -n "$DP_TOKEN" ]; then
+    cat > "$DP" <<EOF
+id: doublepuppet
+url: null
+as_token: $DP_TOKEN
+hs_token: $(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+sender_localpart: $(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+rate_limited: false
+namespaces:
+  users:
+    - regex: '@.*:localhost'
+      exclusive: false
+EOF
+    chmod 644 "$DP"
+    echo "      Generated $DP"
+  fi
+fi
+
 echo "[2/3] Ensuring homeserver.yaml references the AppService registration..."
 $COMPOSE exec -T synapse sh -c "
   if grep -q 'app_service_config_files' /data/homeserver.yaml; then
     echo '      app_service_config_files already configured.'
+    if [ -f /data/appservices/doublepuppet.yaml ] && ! grep -q doublepuppet.yaml /data/homeserver.yaml; then
+      sed -i '/^app_service_config_files:/a\  - /data/appservices/doublepuppet.yaml' /data/homeserver.yaml
+      echo '      Added doublepuppet.yaml.'
+    fi
   else
-    printf '%s\n' \
-      '' \
-      'app_service_config_files:' \
-      '  - /data/appservices/registration.yaml' \
-      >> /data/homeserver.yaml
+    printf '%s\n' '' 'app_service_config_files:' '  - /data/appservices/registration.yaml' >> /data/homeserver.yaml
+    if [ -f /data/appservices/doublepuppet.yaml ]; then
+      echo '  - /data/appservices/doublepuppet.yaml' >> /data/homeserver.yaml
+    fi
     echo '      Added app_service_config_files to homeserver.yaml.'
   fi
 "

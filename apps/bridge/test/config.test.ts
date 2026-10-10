@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAllowedUserMatcher, loadConfig } from "../src/config.js";
+import { createAllowedUserMatcher, DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS, loadConfig } from "../src/config.js";
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
@@ -48,6 +48,54 @@ void test("double_puppet enabled with as_token parses", async () => {
 
 void test("double_puppet enabled without as_token is rejected", async () => {
   await assert.rejects(loadExampleWithExtra("double_puppet:\n  enabled: true"), /as_token/);
+});
+
+/** Load the example config with extra keys inserted into the `threema:` block. */
+async function loadExampleWithThreemaKeys(threemaYaml: string) {
+  const base = await readFile(exampleConfigPath, "utf8");
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-config-"));
+  try {
+    const configPath = path.join(tempDir, "config.yaml");
+    await writeFile(configPath, base.replace(/^threema:\n/m, `threema:\n${threemaYaml}\n`));
+    return await loadConfig(configPath);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+void test("worker startup timeout defaults, is configurable, and can be overridden by env", async () => {
+  const envKey = "BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS";
+  const previous = process.env[envKey];
+  delete process.env[envKey];
+  try {
+    const defaults = await loadConfig(exampleConfigPath);
+    assert.equal(defaults.threema.worker_startup_timeout_seconds, DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS);
+
+    const configured = await loadExampleWithThreemaKeys("  worker_startup_timeout_seconds: 900");
+    assert.equal(configured.threema.worker_startup_timeout_seconds, 900);
+
+    await assert.rejects(loadExampleWithThreemaKeys("  worker_startup_timeout_seconds: 0"));
+    await assert.rejects(loadExampleWithThreemaKeys("  worker_startup_timeout_seconds: 2147484"));
+    const maxed = await loadExampleWithThreemaKeys("  worker_startup_timeout_seconds: 2147483");
+    assert.equal(maxed.threema.worker_startup_timeout_seconds, 2147483);
+
+    process.env[envKey] = "1200";
+    assert.equal((await loadConfig(exampleConfigPath)).threema.worker_startup_timeout_seconds, 1200);
+
+    process.env[envKey] = "2147483";
+    assert.equal((await loadConfig(exampleConfigPath)).threema.worker_startup_timeout_seconds, 2147483);
+    process.env[envKey] = "2147484";
+    await assert.rejects(loadConfig(exampleConfigPath), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
+
+    process.env[envKey] = "soon";
+    await assert.rejects(loadConfig(exampleConfigPath), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
+  } finally {
+    if (previous === undefined) {
+      delete process.env[envKey];
+    } else {
+      process.env[envKey] = previous;
+    }
+  }
 });
 
 void test("createAllowedUserMatcher denies all when no patterns given (fail-closed)", () => {

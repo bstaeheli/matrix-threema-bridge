@@ -1,5 +1,5 @@
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { builtinModules, createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,7 @@ import {
   type DesktopAliasMapping,
   type DesktopBackendBuildWiring
 } from "./DesktopBackendBuildWiring.js";
+import { readAllowedBuildDependencies } from "./UpstreamDesktopDependencySetup.js";
 
 export interface HeadlessBackendFactoryRuntimeLoaderOptions {
   readonly upstreamRoot: string;
@@ -271,6 +272,7 @@ export function createHeadlessExternalDependencyRecorderPlugin(
   upstreamRoot: string
 ): Plugin {
   const requireFromUpstream = createRequire(pathToFileURL(path.join(getDesktopAppRoot(upstreamRoot), "package.json")));
+  const bundledWorkspacePackages = readBundledUpstreamWorkspacePackageNames(upstreamRoot);
 
   return {
     name: "headless-factory-external-dependencies",
@@ -290,6 +292,21 @@ export function createHeadlessExternalDependencyRecorderPlugin(
         }
 
         const packageName = parsePackageName(args.path);
+
+        // Upstream workspace packages (`@threema/protocol`, `@threema/crypto`, ...) export
+        // TypeScript sources that Node cannot import directly, so they are bundled from source.
+        // `@threema/ts-utils` only exports its `tsc` build output (`build/*.js`); map its subpath
+        // imports to `src/<subpath>.ts` so no separate ts-utils build step is needed.
+        if (bundledWorkspacePackages.has(packageName)) {
+          if (packageName === upstreamTsUtilsPackageName) {
+            const sourcePath = resolveUpstreamTsUtilsSource(upstreamRoot, args.path);
+            if (sourcePath === undefined) {
+              throw new Error(`Cannot resolve ${args.path} to a @threema/ts-utils source file.`);
+            }
+            return { path: sourcePath };
+          }
+          return undefined;
+        }
         const resolvedPath = tryRequireResolve(requireFromUpstream, args.path);
         const runtimeKind = classifyDependencyRuntimeKind(packageName);
 
@@ -318,6 +335,57 @@ export function createHeadlessExternalDependencyRecorderPlugin(
       });
     }
   };
+}
+
+const upstreamTsUtilsPackageName = "@threema/ts-utils";
+
+/** Workspace packages that must stay external (built artifacts loaded at runtime). */
+const externalUpstreamWorkspacePackages = new Set(["@threema/libthreema-wasm"]);
+
+/**
+ * Names of the upstream `packages/*` workspace packages that are bundled from source. Everything
+ * except the WASM package (whose build output is loaded at runtime) is bundled.
+ */
+export function readBundledUpstreamWorkspacePackageNames(upstreamRoot: string): ReadonlySet<string> {
+  const packagesRoot = path.join(upstreamRoot, "packages");
+  const names = new Set<string>();
+  let entries;
+  try {
+    entries = readdirSync(packagesRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return names;
+    }
+    throw error;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const packageJsonPath = path.join(packagesRoot, entry.name, "package.json");
+    if (!existsSync(packageJsonPath)) {
+      continue;
+    }
+    const packageName = asRecord(JSON.parse(readFileSync(packageJsonPath, "utf8"))).name;
+    if (typeof packageName === "string" && !externalUpstreamWorkspacePackages.has(packageName)) {
+      names.add(packageName);
+    }
+  }
+
+  return names;
+}
+
+/** Resolves `@threema/ts-utils/<subpath>` to `packages/ts-utils/src/<subpath>.ts` (or `index.ts`). */
+export function resolveUpstreamTsUtilsSource(upstreamRoot: string, specifier: string): string | undefined {
+  const subpath = specifier.slice(upstreamTsUtilsPackageName.length + 1).replace(/\.js$/, "");
+  if (subpath.length === 0 || subpath.split("/").includes("..")) {
+    return undefined;
+  }
+  const sourceRoot = path.join(upstreamRoot, "packages", "ts-utils", "src");
+  return [path.join(sourceRoot, `${subpath}.ts`), path.join(sourceRoot, subpath, "index.ts")].find((candidate) =>
+    existsSync(candidate)
+  );
 }
 
 function shouldBundleJavascriptDependency(
@@ -399,7 +467,7 @@ interface UpstreamDependencyContext {
   readonly desktopDependencies: ReadonlyMap<string, UpstreamDependencyDeclaration>;
   readonly catalogVersions: ReadonlyMap<string, string>;
   readonly workspacePackages: ReadonlyMap<string, string>;
-  readonly onlyBuiltDependencies: ReadonlySet<string>;
+  readonly allowedBuildDependencies: ReadonlySet<string>;
   readonly electronExternalDependencies: ReadonlySet<string>;
 }
 
@@ -444,7 +512,7 @@ async function inspectExternalDependencyStatuses(
     const runtimeKind = classifyDependencyRuntimeKind(packageName);
     const buildSensitive =
       runtimeKind !== "javascript" ||
-      upstreamContext.onlyBuiltDependencies.has(packageName) ||
+      upstreamContext.allowedBuildDependencies.has(packageName) ||
       upstreamContext.electronExternalDependencies.has(packageName);
     const notes = createDependencyNotes({
       buildSensitive,
@@ -480,7 +548,7 @@ async function loadUpstreamDependencyContext(upstreamRoot: string): Promise<Upst
     desktopDependencies: readDependencyDeclarations(desktopPackageJson),
     catalogVersions: readStringMap(asRecord(workspaceConfig.catalog)),
     workspacePackages: await readWorkspacePackages(upstreamRoot),
-    onlyBuiltDependencies: new Set(readStringArray(workspaceConfig.onlyBuiltDependencies)),
+    allowedBuildDependencies: new Set(readAllowedBuildDependencies(workspaceConfig)),
     electronExternalDependencies: new Set(readStringArray(asRecord(desktopPackageJson.electron).external))
   };
 }

@@ -72,6 +72,11 @@ threema:
   environment: sandbox
   # SPKI certificate pinning for Threema servers (defaults to true). Kill-switch only.
   # tls_pinning: true
+  # Seconds a per-login worker may take to load its Threema profile before it is killed and
+  # retried (defaults to 300). The first start after a Threema Desktop upgrade migrates each
+  # profile database (plus VACUUM), which can be slow on large profiles. Env override:
+  # BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS.
+  # worker_startup_timeout_seconds: 300
 
 # Appservice double puppeting (#26): opt-in, off by default. Mirrors the owner's own Threema-side
 # reactions/reads into Matrix under their real account (instead of dropping them), and auto-joins
