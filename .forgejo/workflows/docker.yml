@@ -160,11 +160,16 @@ jobs:
         # Uses the automatic job token by default. If your instance returns a
         # "read:user scope required" error, set repo secret RELEASE_TOKEN
         # (Forgejo access token, scope write:repository).
-        uses: actions/forgejo-release@v2
+        uses: actions/forgejo-release@v2.13.4
         with:
           direction: upload
           url: https://codeberg.org
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
           tag: ${{ github.ref_name }}
-          release-notes-assistant: true
+          release-notes-assistant: false
           prerelease: false
+          # No release assets: the image goes to the registry. Without this,
+          # forgejo-release >= v2.11 (curl-based) iterates "$RELEASE_DIR"/* on
+          # a missing dist/release, passes the literal glob to curl -F @... and
+          # fails with "curl: (26) Failed to open/read local data".
+          skip-assets: true
