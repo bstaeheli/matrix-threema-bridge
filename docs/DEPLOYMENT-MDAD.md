@@ -6,7 +6,7 @@
 ## The MDAD fork (first-class bridge role)
 
 This bridge is deployed on MDAD via a
-[**fork with the bridge integrated as a first-class role**](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy)
+[**fork with the bridge integrated as a first-class role**](https://github.com/bstaeheli/matrix-docker-ansible-deploy)
 (`matrix-bridge-threema`). It behaves exactly like the built-in mautrix bridges:
 appservice tokens and the database password are derived from your existing
 `matrix_homeserver_generic_secret_key`, the Postgres database is created
@@ -16,7 +16,7 @@ double puppeting auto-wires to MDAD's `matrix-appservice-double-puppet` service.
 Point your MDAD checkout at the fork:
 
 ```bash
-git remote set-url origin https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy.git
+git remote set-url origin https://github.com/bstaeheli/matrix-docker-ansible-deploy.git
 git pull
 ```
 
@@ -32,11 +32,12 @@ matrix_threema_bridge_key_storage_password: "<key storage password>"
 
 Deploy with a single `just install-all` (no separate playbook run). See the
 fork's own documentation:
-[docs/configuring-playbook-bridge-threema.md](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy/src/branch/master/docs/configuring-playbook-bridge-threema.md)
+[docs/configuring-playbook-bridge-threema.md](https://github.com/bstaeheli/matrix-docker-ansible-deploy/blob/master/docs/configuring-playbook-bridge-threema.md)
 for the full variable reference, verification steps, and troubleshooting.
 
-> From bridge v0.7.0 on, the image is published at `ghcr.io/bstaeheli/matrix-threema-bridge`; the
-> role must pull it from there. See the
+> From bridge v0.7.0 on, the image is published at `ghcr.io/bstaeheli/matrix-threema-bridge`, and
+> the fork's role pulls it from there by default. If your checkout still points at Codeberg,
+> switch its `origin` as shown above. See the
 > [upgrade note](DEPLOYMENT.md#upgrading-to-v070-or-later-new-image-location).
 
 ### Double puppeting
