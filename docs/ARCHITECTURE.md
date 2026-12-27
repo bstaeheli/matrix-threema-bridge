@@ -387,10 +387,11 @@ stream and forwarded to the correct Threema session.
 
 Matrix-side double puppeting means using a real Matrix user's access token so the bridge can perform
 Matrix actions as that user, instead of only as an Application Service ghost or ordinary room
-participant. This is the mautrix-style "appservice double puppet" method: a dedicated homeserver
-appservice (e.g. [`matrix-appservice-double-puppet`](https://github.com/Sorunome/matrix-appservice-double-puppet))
-lets the bridge mint a real per-owner access token via `POST /login` with
-`m.login.application_service`, authorized by that appservice's own `as_token` (not the bridge's).
+participant. This is the mautrix-style
+["appservice double puppet" method](https://docs.mau.fi/bridges/general/double-puppeting.html): a
+dedicated homeserver appservice (`matrix-appservice-double-puppet` in the MDAD playbook) lets the
+bridge mint a real per-owner access token via `POST /login` with `m.login.application_service`,
+authorized by that appservice's own `as_token` (not the bridge's).
 
 Double puppeting is **implemented and opt-in** (`double_puppet.enabled` in config, off by default;
 tracked in [#26](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)). It closes four

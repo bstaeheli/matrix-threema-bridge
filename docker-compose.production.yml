@@ -22,6 +22,9 @@ services:
     #   dockerfile: Dockerfile
     container_name: matrix-threema-bridge
     restart: unless-stopped
+    # Docker's default of 10s can be too short: at shutdown the bridge finishes a running
+    # catch-up send (up to 5s) and then stops the per-login workers one after another.
+    stop_grace_period: 30s
     environment:
       - BRIDGE_CONFIG=/data/config/config.yaml
       - THREEMA_KEY_STORAGE_PASSWORD=${THREEMA_KEY_STORAGE_PASSWORD:?set it in .env (see .env.example)}
