@@ -1,7 +1,8 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 import {
-  type BackfillMessage,
+  type BackfillCandidateList,
+  type BackfillFetchResult,
   type DeleteMessageOptions,
   type EditMessageOptions,
   type IncomingThreemaDeleteEvent,
@@ -299,12 +300,34 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     await markFn(options.conversationId);
   }
 
-  public async backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]> {
-    const backfillFn = this.#loadedIdentity?.backfillMessagesSince;
-    if (backfillFn === undefined) {
-      return [];
+  public async waitForBacklogProcessed(): Promise<void> {
+    const waitFn = this.#loadedIdentity?.waitForBacklogProcessed;
+    if (waitFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot wait for backlog: Threema identity not loaded or waitForBacklogProcessed not available"
+      );
     }
-    return await backfillFn(sinceMs, maxMessages);
+    await waitFn();
+  }
+
+  public async listBackfillCandidates(sinceMs: number): Promise<BackfillCandidateList> {
+    const listFn = this.#loadedIdentity?.listBackfillCandidates;
+    if (listFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot backfill: Threema identity not loaded or listBackfillCandidates not available"
+      );
+    }
+    return await listFn(sinceMs);
+  }
+
+  public async fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult> {
+    const fetchFn = this.#loadedIdentity?.fetchBackfillMessage;
+    if (fetchFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot backfill: Threema identity not loaded or fetchBackfillMessage not available"
+      );
+    }
+    return await fetchFn(conversationTag, messageId);
   }
 
   public async disconnect(): Promise<void> {

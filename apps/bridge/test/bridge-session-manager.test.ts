@@ -43,8 +43,12 @@ class FakeSessionClient implements ThreemaBridgeClient {
     return Promise.resolve({ threemaMessageId: `media-${this.sentMedia.length}` });
   }
 
-  public backfillMessagesSince() {
-    return Promise.resolve([]);
+  public listBackfillCandidates() {
+    return Promise.resolve({ candidates: [], complete: true });
+  }
+
+  public fetchBackfillMessage() {
+    return Promise.resolve({ status: "failed" as const, reason: "not used" });
   }
 
   public disconnect(): Promise<void> {
@@ -257,8 +261,11 @@ void test("stopAllSessions stays robust when a client disconnect throws", async 
       sendMediaMessage() {
         return Promise.reject(new Error("not used"));
       },
-      backfillMessagesSince() {
-        return Promise.resolve([]);
+      listBackfillCandidates() {
+        return Promise.resolve({ candidates: [], complete: true });
+      },
+      fetchBackfillMessage() {
+        return Promise.resolve({ status: "failed" as const, reason: "not used" });
       },
       disconnect() {
         return Promise.reject(new Error("disconnect failed"));

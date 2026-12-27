@@ -5,7 +5,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import type pino from "pino";
 import type {
-  BackfillMessage,
+  BackfillCandidateList,
+  BackfillFetchResult,
   DeleteMessageOptions,
   EditMessageOptions,
   IncomingThreemaDeleteEvent,
@@ -29,18 +30,20 @@ import type {
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
 import type {
-  BackfillCommand,
   ChildEvent,
   ChildToParentMessage,
   DeleteMessageCommand,
   DisconnectCommand,
   EditMessageCommand,
+  FetchBackfillCommand,
+  ListBackfillCommand,
   MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
   SendReactionCommand,
   SendTextCommand,
-  StartPairingCommand
+  StartPairingCommand,
+  WaitForBacklogCommand
 } from "./ipc-protocol.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
@@ -495,15 +498,31 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   // ---------------------------------------------------------------------------
-  // backfillMessagesSince
+  // waitForBacklogProcessed / listBackfillCandidates / fetchBackfillMessage
   // ---------------------------------------------------------------------------
 
-  public backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]> {
+  public waitForBacklogProcessed(): Promise<void> {
     const endpoint = this.#endpoint;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
-    return endpoint.request<BackfillCommand>({ type: "backfill", sinceMs, maxMessages });
+    return endpoint.request<WaitForBacklogCommand>({ type: "waitForBacklog" });
+  }
+
+  public listBackfillCandidates(sinceMs: number): Promise<BackfillCandidateList> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<ListBackfillCommand>({ type: "listBackfill", sinceMs });
+  }
+
+  public fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult> {
+    const endpoint = this.#endpoint;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<FetchBackfillCommand>({ type: "fetchBackfill", conversationTag, messageId });
   }
 
   // ---------------------------------------------------------------------------

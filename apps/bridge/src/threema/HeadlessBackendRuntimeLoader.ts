@@ -16,7 +16,7 @@ import {
   factoryExportName
 } from "./HeadlessBackendFactoryRuntimeLoader.js";
 import type { BackendLoadInput, BackendPairInput } from "./HeadlessThreemaBackendHost.js";
-import type { BackfillMessage, LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
+import type { LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
 import { createPairingQrCode } from "./pairingQrCode.js";
 import { rendezvousEmojisForBytes } from "./rendezvousEmoji.js";
 
@@ -143,7 +143,9 @@ export class HeadlessBackendRuntimeLoader {
       editMessage?: (conversationTag: string, targetMessageId: string, newText: string) => Promise<void>;
       deleteMessage?: (conversationTag: string, targetMessageId: string) => Promise<void>;
       markConversationRead?: (conversationTag: string) => Promise<void>;
-      backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly unknown[]>;
+      waitForBacklogProcessed?: () => Promise<void>;
+      listBackfillCandidates?: LoadedThreemaIdentity["listBackfillCandidates"];
+      fetchBackfillMessage?: LoadedThreemaIdentity["fetchBackfillMessage"];
       disconnect?: () => Promise<void>;
       ownThreemaIdentity?: string;
     };
@@ -160,10 +162,9 @@ export class HeadlessBackendRuntimeLoader {
       editMessage: result.editMessage,
       deleteMessage: result.deleteMessage,
       markConversationRead: result.markConversationRead,
-      backfillMessagesSince: result.backfillMessagesSince
-        ? async (sinceMs: number, maxMessages?: number) =>
-            (await result.backfillMessagesSince!(sinceMs, maxMessages)) as readonly BackfillMessage[]
-        : undefined
+      waitForBacklogProcessed: result.waitForBacklogProcessed,
+      listBackfillCandidates: result.listBackfillCandidates,
+      fetchBackfillMessage: result.fetchBackfillMessage
     };
   }
 

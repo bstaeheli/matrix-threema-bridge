@@ -304,7 +304,12 @@ export function createClientFactory(deps: {
       },
       onIncomingDelete: (deletion) => {
         logger.info(
-          { loginId: login.loginId, from: deletion.senderIdentity, tag: deletion.conversationTag },
+          {
+            loginId: login.loginId,
+            from: deletion.senderIdentity,
+            tag: deletion.conversationTag,
+            targetMessageId: deletion.targetMessageId
+          },
           "Routing incoming Threema delete to Matrix"
         );
         void getIncomingText()

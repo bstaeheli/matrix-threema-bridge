@@ -18,18 +18,26 @@ export interface BridgeSessionManagerOptions {
   readonly logins: UserLoginStore;
   readonly clientFactory: (login: UserLogin) => ThreemaBridgeClient;
   readonly keyStoragePasswordForLogin?: (login: UserLogin) => Promise<string>;
+  /**
+   * Awaited before every session start (boot, reconnect, after pairing), i.e. before the session can
+   * deliver a message. The returned callback runs once the session is up; what it returns is awaited
+   * before that session is stopped.
+   */
+  readonly onSessionStarting?: (login: UserLogin) => Promise<(client: ThreemaBridgeClient) => () => Promise<void>>;
 }
 
 export class BridgeSessionManager implements ThreemaClientRegistry {
   readonly #logins: UserLoginStore;
   readonly #clientFactory: (login: UserLogin) => ThreemaBridgeClient;
   readonly #keyStoragePasswordForLogin: (login: UserLogin) => Promise<string>;
+  readonly #onSessionStarting: BridgeSessionManagerOptions["onSessionStarting"];
   readonly #sessions = new Map<string, UserBridgeSession>();
 
   public constructor(options: BridgeSessionManagerOptions) {
     this.#logins = options.logins;
     this.#clientFactory = options.clientFactory;
     this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (() => Promise.resolve(""));
+    this.#onSessionStarting = options.onSessionStarting;
   }
 
   public async getOrCreateDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin> {
@@ -49,10 +57,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       loginId === undefined
         ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
         : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
-    const session = this.#getOrCreateSession(login);
-    await session.start(await this.#keyStoragePasswordForLogin(login));
-    await this.#persistOwnIdentity(login, session).catch(() => {});
-    return session.snapshot();
+    return await this.#startSession(login);
   }
 
   public async completePairing(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
@@ -65,10 +70,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     const updatedLogin = await this.#logins.updateUserLoginStatus(login.loginId, "paired");
 
     // Start the session (load identity + connect)
-    const session = this.#getOrCreateSession(updatedLogin);
-    await session.start(await this.#keyStoragePasswordForLogin(updatedLogin));
-    await this.#persistOwnIdentity(updatedLogin, session).catch(() => {});
-    return session.snapshot();
+    return await this.#startSession(updatedLogin);
   }
 
   public async stopSession(
@@ -129,6 +131,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
 
   public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
     const snapshots: UserBridgeSessionSnapshot[] = [];
+    // All at once, so their waiting times do not add up; stop() below then has nothing left to await.
+    await Promise.all(Array.from(this.#sessions.values(), async (session) => await session.beforeStop?.()));
     for (const session of this.#sessions.values()) {
       await session.stop();
       snapshots.push(session.snapshot());
@@ -189,6 +193,16 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     );
   }
 
+  async #startSession(login: UserLogin): Promise<UserBridgeSessionSnapshot> {
+    const session = this.#getOrCreateSession(login);
+    await session.beforeStop?.(); // starting a running session again replaces its work
+    const onStarted = await this.#onSessionStarting?.(login);
+    await session.start(await this.#keyStoragePasswordForLogin(login));
+    session.beforeStop = onStarted?.(session.client);
+    await this.#persistOwnIdentity(login, session).catch(() => {});
+    return session.snapshot();
+  }
+
   async #getSession(ownerMatrixUserId: string, loginId: string): Promise<UserBridgeSession> {
     return this.#getOrCreateSession(await this.#requireOwnedLogin(ownerMatrixUserId, loginId));
   }
@@ -233,6 +247,8 @@ export class UserBridgeSession {
   #status: UserBridgeSessionStatus = "created";
   #lastError: string | undefined;
   #ownThreemaIdentity: string | undefined;
+  /** Winds down work that uses this session; awaited by {@link stop}. Safe to call twice. */
+  public beforeStop: (() => Promise<void>) | undefined;
 
   public get ownThreemaIdentity(): string | undefined {
     return this.#ownThreemaIdentity;
@@ -275,6 +291,7 @@ export class UserBridgeSession {
 
   public async stop(): Promise<void> {
     try {
+      await this.beforeStop?.();
       await this.#client.disconnect();
     } catch (error) {
       this.#lastError = error instanceof Error ? error.message : String(error);

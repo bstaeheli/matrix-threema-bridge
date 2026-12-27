@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
-  BackfillMessage,
+  BackfillCandidateList,
+  BackfillFetchResult,
   DeleteMessageOptions,
   EditMessageOptions,
   IncomingThreemaDeleteEvent,
@@ -79,12 +80,25 @@ export interface MarkReadCommand {
   readonly options: MarkReadOptions;
 }
 
-export interface BackfillCommand {
+export interface WaitForBacklogCommand {
   readonly kind: "command";
-  readonly type: "backfill";
+  readonly type: "waitForBacklog";
+  readonly id: string;
+}
+
+export interface ListBackfillCommand {
+  readonly kind: "command";
+  readonly type: "listBackfill";
   readonly id: string;
   readonly sinceMs: number;
-  readonly maxMessages?: number;
+}
+
+export interface FetchBackfillCommand {
+  readonly kind: "command";
+  readonly type: "fetchBackfill";
+  readonly id: string;
+  readonly conversationTag: string;
+  readonly messageId: string;
 }
 
 export interface DisconnectCommand {
@@ -109,7 +123,9 @@ export type ParentToChildMessage =
   | EditMessageCommand
   | DeleteMessageCommand
   | MarkReadCommand
-  | BackfillCommand
+  | WaitForBacklogCommand
+  | ListBackfillCommand
+  | FetchBackfillCommand
   | DisconnectCommand
   | StartPairingCommand;
 
@@ -126,7 +142,9 @@ export type CommandResultMap = {
   editMessage: void;
   deleteMessage: void;
   markRead: void;
-  backfill: readonly BackfillMessage[];
+  waitForBacklog: void;
+  listBackfill: BackfillCandidateList;
+  fetchBackfill: BackfillFetchResult;
   disconnect: void;
   startPairing: void;
 };

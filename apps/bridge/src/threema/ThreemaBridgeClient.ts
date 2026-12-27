@@ -14,7 +14,16 @@ export interface ThreemaBridgeClient {
   deleteMessage(options: DeleteMessageOptions): Promise<void>;
   /** Mark a Threema conversation as read (sends a read receipt subject to Threema's privacy policy). */
   markRead(options: MarkReadOptions): Promise<void>;
-  backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
+  /**
+   * Resolves once the messages the phone reflected for the time this session was offline are in the
+   * message store. May never resolve (no connection), so callers need their own timeout; rejects when
+   * the session ends first.
+   */
+  waitForBacklogProcessed(): Promise<void>;
+  /** Every inbound message received after `sinceMs`, oldest first across all conversations. */
+  listBackfillCandidates(sinceMs: number): Promise<BackfillCandidateList>;
+  /** Fetch one listed message. Rejects only when the session is gone. */
+  fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult>;
   /**
    * Tear the Threema session down: close the connection and disable auto-reconnect. Safe to
    * call when no identity is loaded (no-op). After this the client must be reloaded before it
@@ -22,6 +31,21 @@ export interface ThreemaBridgeClient {
    */
   disconnect(): Promise<void>;
 }
+
+export interface BackfillCandidateList {
+  readonly candidates: readonly BackfillCandidate[];
+  /** False if some conversation or message could not be read and may be missing from the list. */
+  readonly complete: boolean;
+}
+
+export type BackfillCandidate = Pick<BackfillMessage, "conversationTag" | "messageId" | "receivedAt">;
+
+export type BackfillFetchResult =
+  | { readonly status: "ok"; readonly message: BackfillMessage }
+  /** The file no longer exists on the server; `message.body` is its caption, if any. */
+  | { readonly status: "media-gone"; readonly message: BackfillMessage; readonly mediaType: string }
+  /** Not readable now; worth another try later. */
+  | { readonly status: "failed"; readonly reason: string };
 
 export interface BackfillMessageMedia {
   readonly type: "image" | "video" | "audio" | "file";
@@ -45,6 +69,8 @@ export interface BackfillMessage {
   readonly groupAvatarBytes?: Uint8Array;
   readonly conversationTag: string;
   readonly messageId: string;
+  /** Decimal Threema message id this text message quotes (reply), if any. */
+  readonly quotedMessageId?: string;
   readonly receivedAt: Date;
 }
 
@@ -225,7 +251,9 @@ export interface LoadedThreemaIdentity {
   readonly editMessage?: (conversationTag: string, targetMessageId: string, newText: string) => Promise<void>;
   readonly deleteMessage?: (conversationTag: string, targetMessageId: string) => Promise<void>;
   readonly markConversationRead?: (conversationTag: string) => Promise<void>;
-  readonly backfillMessagesSince?: (sinceMs: number, maxMessages?: number) => Promise<readonly BackfillMessage[]>;
+  readonly waitForBacklogProcessed?: () => Promise<void>;
+  readonly listBackfillCandidates?: ThreemaBridgeClient["listBackfillCandidates"];
+  readonly fetchBackfillMessage?: ThreemaBridgeClient["fetchBackfillMessage"];
 }
 
 export interface SendTextMessageOptions {

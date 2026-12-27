@@ -379,93 +379,102 @@
       return { senderIdentity, groupName, media, members, groupAvatarBytes };
     }
 
-    async function fetchBackfillMessages(handle, sinceMs, maxMessages) {
-      const results = [];
-      let allConvs;
-      try {
-        allConvs = handle.model.conversations.getAll().get();
-      } catch (err) {
-        hlog("warn", "[headless] backfill: failed to get conversations:", err?.message ?? err);
-        return results;
-      }
-      for (const convStore of allConvs) {
-        if (results.length >= maxMessages) break;
+    const BACKFILL_MEDIA_TYPES = ["file", "image", "video", "audio"];
+
+    // List the inbound messages received after sinceMs across ALL conversations, oldest first. Only
+    // ids: contents are fetched one by one (fetchBackfillMessage), so neither the number of messages
+    // nor their media size needs a cap. `complete` is false if something could not be read, so that
+    // the parent does not take the list for everything there is.
+    function listBackfillCandidates(handle, sinceMs) {
+      const candidates = [];
+      let complete = true;
+      const unreadable = (what, err) => {
+        complete = false;
+        hlog("warn", `[headless] backfill: could not read a ${what}:`, err?.message ?? err);
+      };
+      for (const convStore of handle.model.conversations.getAll().get()) {
         try {
-          const conv = convStore.get();
-          const receiver = conv.controller.receiver().get();
-          const receiverType = receiver.type; // 0=CONTACT, 2=GROUP
-          if (receiverType !== 0 && receiverType !== 2) continue;
+          const { controller } = convStore.get();
+          const receiver = controller.receiver().get();
+          if (receiver.type !== 0 && receiver.type !== 2) continue; // 0=CONTACT, 2=GROUP
           const conversationTag = receiver.controller.notificationTag;
           if (!conversationTag) continue;
-          const selfIdentity = (() => { try { return handle.model.user.identity; } catch { return undefined; } })();
-          const messages = conv.controller.getAllMessages().get();
-          for (const msgStore of messages) {
-            if (results.length >= maxMessages) break;
+          for (const msgStore of controller.getAllMessages().get()) {
             try {
-              const msg = msgStore.get();
-              const receivedAt = msg.view.receivedAt;
-              if (!receivedAt || receivedAt.getTime() <= sinceMs) continue;
-              let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes;
-              if (receiverType === 0) {
-                senderIdentity = receiver.view.identity;
-                senderName = receiver.view.displayName;
-                senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
-              } else {
-                groupName = receiver.view.displayName;
-                try {
-                  const sender = msg.controller.sender().get();
-                  senderIdentity = sender.view.identity;
-                  senderName = sender.view.displayName;
-                  senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
-                } catch {
-                  continue;
-                }
-                // Collect group members (creator + members set), excluding own identity.
-                try {
-                  const groupView = receiver.view;
-                  const allMemberStores = new Set();
-                  if (groupView.creator) allMemberStores.add(groupView.creator);
-                  for (const ms of (groupView.members ?? [])) allMemberStores.add(ms);
-                  groupMembers = [];
-                  for (const memberStore of allMemberStores) {
-                    try {
-                      const m = memberStore.get();
-                      const identity = m.view.identity;
-                      if (identity && identity !== selfIdentity) {
-                        groupMembers.push({ identity, name: m.view.displayName ?? undefined });
-                      }
-                    } catch {}
-                  }
-                } catch {}
-                try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
-              }
-              const messageId = msg.view.id.toString();
-              const type = msg.type;
-              if (type === "text") {
-                results.push({ conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body: msg.view.text, receivedAt });
-              } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
-                // For backfill, use a shorter timeout - don't block startup for undownloaded blobs
-                const media = await waitForBlobAndFetch(msgStore, 5000);
-                if (media) {
-                  results.push({
-                    conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes,
-                    media,
-                    receivedAt,
-                  });
-                } else {
-                  hlog("warn", "[headless] backfill: skipping media message", messageId, "(blob not available)");
-                }
-              }
-            } catch {
-              // skip individual message errors
+              const { type, view } = msgStore.get();
+              if (type !== "text" && !BACKFILL_MEDIA_TYPES.includes(type)) continue;
+              // Only inbound messages have receivedAt.
+              if (!view.receivedAt || view.receivedAt.getTime() <= sinceMs) continue;
+              candidates.push({ conversationTag, messageId: view.id.toString(), receivedAt: view.receivedAt });
+            } catch (err) {
+              unreadable("message", err);
             }
           }
-        } catch {
-          // skip individual conversation errors
+        } catch (err) {
+          unreadable("conversation", err);
         }
       }
-      results.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
-      return results;
+      candidates.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+      return { candidates, complete };
+    }
+
+    // Fetch one listed message. Throws if it cannot be read; the caller turns that into "failed".
+    async function fetchBackfillMessage(handle, conversation, messageId) {
+      const { controller } = conversation.get();
+      const receiver = controller.receiver().get();
+      const conversationTag = receiver.controller.notificationTag;
+      const msgStore = controller.getMessage(BigInt(messageId));
+      if (!msgStore) throw new Error("message no longer exists");
+      const msg = msgStore.get();
+      let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes;
+      if (receiver.type === 0) {
+        senderIdentity = receiver.view.identity;
+        senderName = receiver.view.displayName;
+        senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
+      } else {
+        groupName = receiver.view.displayName;
+        const sender = msg.controller.sender().get();
+        senderIdentity = sender.view.identity;
+        senderName = sender.view.displayName;
+        senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
+        // Collect group members (creator + members set), excluding own identity.
+        try {
+          const selfIdentity = (() => { try { return handle.model.user.identity; } catch { return undefined; } })();
+          const groupView = receiver.view;
+          const allMemberStores = new Set();
+          if (groupView.creator) allMemberStores.add(groupView.creator);
+          for (const ms of (groupView.members ?? [])) allMemberStores.add(ms);
+          groupMembers = [];
+          for (const memberStore of allMemberStores) {
+            try {
+              const m = memberStore.get();
+              const identity = m.view.identity;
+              if (identity && identity !== selfIdentity) {
+                groupMembers.push({ identity, name: m.view.displayName ?? undefined });
+              }
+            } catch {}
+          }
+        } catch {}
+        try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
+      }
+      const message = { conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, receivedAt: msg.view.receivedAt };
+      if (msg.type === "text") {
+        return { status: "ok", message: { ...message, body: msg.view.text, quotedMessageId: msg.view.quotedMessageId?.toString() } };
+      }
+      if (!BACKFILL_MEDIA_TYPES.includes(msg.type)) throw new Error(`message is now of type ${msg.type}`);
+      // Upstream downloads a blob only once, on arrival. Try again; if the server no longer has it
+      // (404), this also makes upstream mark the message as "failed" for good.
+      try {
+        await withTimeout(msg.controller.blob(), 30000);
+      } catch (err) {
+        hlog("warn", "[headless] backfill: blob download failed for message", messageId, err?.message ?? err);
+      }
+      const media = await waitForBlobAndFetch(msgStore, 5000);
+      if (media) return { status: "ok", message: { ...message, media } };
+      if (msgStore.get().view.state === "failed") {
+        return { status: "media-gone", message: { ...message, body: msg.view.caption }, mediaType: msg.type };
+      }
+      return { status: "failed", reason: "media could not be downloaded" };
     }
 
     // Observe the message store for NEW inbound messages. Unlike the notification hook (which
@@ -934,8 +943,56 @@
       );
     }
 
-    function createLoadingStateSetup(endpoint, logging) {
+    // Tells when the reflection backlog (what the phone received while we were offline) is in the
+    // message store. Upstream's loading state "ready" (ReflectionQueueDry) only means the backlog was
+    // fully TRANSMITTED (see md-d2m.proto); its last messages may still be processing. So after
+    // "ready", also wait until as many reflected messages were processed as the server announced for
+    // this connection. "cancelled" is deliberately not a result: upstream keeps reconnecting and
+    // reports "ready" later; the parent bounds the wait with its own timeout.
+    function createBacklogTracker() {
+      let markProcessed, setManager;
+      const processed = new Promise((resolve) => { markProcessed = resolve; });
+      const attached = new Promise((resolve) => { setManager = resolve; });
+      let loadedStore;
+      let loadedBeforeConnection = 0; // the counter runs on across in-process reconnects
+
+      async function handleQueueDry() {
+        const manager = await attached;
+        if (loadedStore === undefined) {
+          hlog("warn", "[headless] processed-reflection counter not available, using ReflectionQueueDry only");
+          markProcessed();
+          return;
+        }
+        const target = loadedBeforeConnection + (await manager.reflectionQueueLength());
+        loadedStore.subscribe((loaded) => { if (loaded >= target) markProcessed(); });
+      }
+
+      return {
+        processed,
+        attach(manager) {
+          // Private upstream field; there is no public access to the counter once "ready" was sent.
+          loadedStore = manager._services?.loadingInfo?.loadedStore;
+          manager.state.subscribe((state) => {
+            // ConnectionState: CONNECTING = 0, DISCONNECTED = 4. Nothing is received in either.
+            if (loadedStore !== undefined && (state === 0 || state === 4)) loadedBeforeConnection = loadedStore.get();
+          });
+          setManager(manager);
+        },
+        // Must not throw: upstream treats a failed updateState as unreachable and crashes the worker.
+        handleLoadingState(state) {
+          if (state?.state !== "ready") return;
+          handleQueueDry().catch((err) => hlog("warn", "[headless] backlog tracking failed:", err?.message ?? err));
+        },
+      };
+    }
+
+    function createLoadingStateSetup(endpoint, logging, onLoadingState) {
       const { local, remote } = endpoint.createEndpointPair();
+      // Upstream wraps `remote` and adds one "message" listener per updateState call until the call is
+      // answered, and it makes one call per processed reflected message. So the count follows the size
+      // of a backlog burst, not a leak. 1000 leaves room for a large backlog and still reports calls
+      // that are never answered.
+      remote.setMaxListeners?.(1000);
       const loadingStateSetup = {
         loadingState: {
           store: {
@@ -947,7 +1004,7 @@
             },
             [TRANSFER_HANDLER]: PROXY_HANDLER,
           },
-          updateState() {},
+          updateState(state) { onLoadingState(state); },
           [TRANSFER_HANDLER]: PROXY_HANDLER,
         },
         [TRANSFER_HANDLER]: PROXY_HANDLER,
@@ -1070,12 +1127,13 @@
       // DGID is captured in hlog() above (the runtime logs it via the Pino-routed
       // logger, not the global console).
 
+      const backlog = createBacklogTracker();
       const backendEndpoint = await Backend.createFromKeyStorage(
         createBackendInit(endpoint, logging, options, () => capturedHandle),
         factories,
         services,
         options.keyStoragePassword,
-        createLoadingStateSetup(endpoint, logging),
+        createLoadingStateSetup(endpoint, logging, backlog.handleLoadingState),
         endpoint.transfer(remoteRecoveryEndpoint, [remoteRecoveryEndpoint]),
       );
 
@@ -1086,6 +1144,11 @@
       // user's phone is the connection leader) are bridged too, not just leader-direct messages.
       let stopInboundObserver = () => {};
       if (capturedHandle) {
+        try {
+          backlog.attach(capturedHandle.connectionManager);
+        } catch (err) {
+          hlog("warn", "[headless] failed to track the reflection backlog:", err?.message ?? err);
+        }
         try {
           stopInboundObserver = startInboundMessageObserver(capturedHandle, options, Date.now());
         } catch (err) {
@@ -1374,13 +1437,16 @@
         await conversation.get().controller.read.fromLocal(new Date());
       }
 
-      async function backfillMessagesSince(sinceMs, maxMessages = 500) {
-        if (!capturedHandle) return [];
-        return fetchBackfillMessages(capturedHandle, sinceMs, maxMessages);
+      async function fetchBackfill(conversationTag, messageId) {
+        try {
+          return await fetchBackfillMessage(capturedHandle, getConversationByTag(conversationTag), messageId);
+        } catch (err) {
+          return { status: "failed", reason: err?.message ?? String(err) };
+        }
       }
 
       const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, backfillMessagesSince, ownThreemaIdentity };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

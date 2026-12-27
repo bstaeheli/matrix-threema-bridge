@@ -170,8 +170,8 @@ changes across the seam — they keep talking to a `ThreemaBridgeClient`.
 - **Protocol** (`apps/bridge/src/worker/ipc-protocol.ts`): a discriminated union keyed by
   `kind: "command" | "response" | "event"`, plus a transport-agnostic `RpcEndpoint` that correlates
   each `command` to its `response` by id.
-  - Commands (parent→child): `load`, `hasIdentity`, `sendText`, `sendMedia`, `backfill`,
-    `disconnect`, `startPairing`.
+  - Commands (parent→child): `load`, `hasIdentity`, `sendText`, `sendMedia`,
+    `waitForBacklog`, `listBackfill`, `fetchBackfill`, `disconnect`, `startPairing`.
   - Events (child→parent): `ready`, `incomingMessage`, `connectionError`, `pairingState`, `fatal`.
 - The non-serializable `onPairingState` callback is reconstructed in the parent from `pairingState`
   events.
@@ -195,6 +195,28 @@ it forks the compiled `dist/worker/worker.js`.
   `ReconnectSupervisor` (`apps/bridge/src/session/ReconnectSupervisor.ts`) re-forks that login's child
   with exponential backoff and a retry cap — a fresh single load, never an in-process reload, isolated
   to that login. A deliberate `disconnect()` is suppressed from this path so it does not self-trigger.
+- **Offline backfill** (#90, `apps/bridge/src/startup/backfill.ts`): runs for every session start
+  (boot, reconnect re-fork, after pairing), in the background and independently per login.
+  1. Before the child is forked, the parent pins the anchor: the time of the newest
+     `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
+     `bridge_state` (`offline_backfill_since`) until a backfill has completed, so neither live
+     messages nor an interrupted backfill can move it past messages that are still missing.
+  2. After `ready`, live messages are bridged immediately. The parent sends `waitForBacklog`; the child
+     answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
+     only means *transmitted*, so the child also waits for the number of messages the server announced.
+  3. The parent then bridges everything newer than the anchor that has no event mapping: `listBackfill`
+     returns the ids of all candidates across conversations, oldest first, and `fetchBackfill` one
+     message with its media, so there is no cap and no oversized IPC response. If the `waitForBacklog`
+     answer takes longer than 60 s, it backfills what is there and repeats the pass when it arrives.
+  4. A message that cannot be fetched or sent does not hold up the others. The anchor moves to just
+     before the oldest failed one, which the next session start retries; it is deleted once nothing
+     failed. A file the Threema server no longer has is replaced by a "Media unavailable" notice.
+  5. Stopping a session ends its backfill first and waits up to 5 s for the message being sent, so that
+     its event is recorded before the database closes.
+
+  The message-store observer skips messages received more than 10 s before the child started; those are
+  the backfill's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
+  per Threema message id, so it is sent once. Backfilled messages can appear below newer live ones.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
@@ -308,7 +330,9 @@ export interface ThreemaBridgeClient {
     startPairing(options: StartPairingOptions): Promise<PairingResult>;
     sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
     sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
-    backfillMessagesSince(sinceMs: number, maxMessages?: number): Promise<readonly BackfillMessage[]>;
+    waitForBacklogProcessed(): Promise<void>;
+    listBackfillCandidates(sinceMs: number): Promise<BackfillCandidateList>;
+    fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult>;
 }
 ```
 

@@ -35,8 +35,8 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
 import {
-  backfillOfflineMessages,
   backfillPortalsIntoSpaces,
+  createOfflineBackfill,
   ensureManagementRoomsForRunning
 } from "./startup/backfill.js";
 
@@ -148,7 +148,13 @@ async function main(): Promise<void> {
     const sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
-      keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword)
+      keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword),
+      onSessionStarting: createOfflineBackfill({
+        getIncomingText: () => incomingText,
+        eventStore,
+        bridgeState: bridgeStateStore,
+        logger
+      })
     });
 
     reconnectSupervisor = new ReconnectSupervisor({
@@ -388,6 +394,7 @@ async function main(): Promise<void> {
     }
 
     // --- Restore stored sessions ---
+    // Each session start also kicks off that login's offline-message backfill (onSessionStarting).
     const restoredSessions = await sessionManager.startStoredSessions();
     const running = restoredSessions.filter((s) => s.sessionStatus === "running");
     const failed = restoredSessions.filter((s) => s.sessionStatus === "error");
@@ -422,11 +429,6 @@ async function main(): Promise<void> {
     // Idempotent: ManagementRoomManager reuses a persisted, still-usable management_room_id.
     for (const session of running) {
       void ensureManagementRoomsForRunning({ session, managementRoomManager, logger }).catch(() => {});
-    }
-
-    // --- Backfill offline messages for running sessions ---
-    for (const session of running) {
-      void backfillOfflineMessages({ session, sessionManager, eventStore, incomingText, logger });
     }
 
     // --- Graceful shutdown ---

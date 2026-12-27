@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type {
-  BackfillMessage,
+  BackfillCandidateList,
+  BackfillFetchResult,
   IncomingThreemaMessageEvent,
   SendMediaMessageOptions,
   SendTextMessageOptions,
@@ -29,7 +30,15 @@ function makeFakeClient(overrides: Partial<ThreemaBridgeClient> = {}): ThreemaBr
     }),
     sendReaction: async () => undefined,
     markRead: async () => undefined,
-    backfillMessagesSince: async (_sinceMs: number, _maxMessages?: number): Promise<readonly BackfillMessage[]> => [],
+    waitForBacklogProcessed: async () => undefined,
+    listBackfillCandidates: async (_sinceMs: number): Promise<BackfillCandidateList> => ({
+      candidates: [],
+      complete: true
+    }),
+    fetchBackfillMessage: async (_conversationTag: string, _messageId: string): Promise<BackfillFetchResult> => ({
+      status: "failed",
+      reason: "not faked"
+    }),
     disconnect: async () => undefined,
     ...overrides
   };
@@ -139,44 +148,60 @@ void test("hasIdentity command returns ok response with boolean result", async (
   }
 });
 
-void test("backfill command forwards sinceMs and maxMessages and returns the array", async () => {
+void test("waitForBacklog command answers only once the client's backlog is processed", async () => {
   const { sent, send } = collectSends();
-  const fakeMessages: BackfillMessage[] = [
-    {
-      senderIdentity: "SENDER01",
-      conversationTag: "contact-SENDER01",
-      messageId: "m1",
-      receivedAt: new Date(1000)
-    }
-  ];
-
-  const client = makeFakeClient({
-    backfillMessagesSince: async (sinceMs, maxMessages) => {
-      assert.equal(sinceMs, 12345);
-      assert.equal(maxMessages, 50);
-      return fakeMessages;
-    }
+  const backlog = Promise.withResolvers<void>();
+  const dispatcher = createWorkerDispatcher({
+    client: makeFakeClient({ waitForBacklogProcessed: () => backlog.promise }),
+    send
   });
 
-  const dispatcher = createWorkerDispatcher({ client, send });
-  const command = makeCommand<ParentToChildMessage>({
+  const handled = dispatcher.handleCommand({ kind: "command", type: "waitForBacklog", id: "req-wait" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 0);
+
+  backlog.resolve();
+  await handled;
+  assert.deepEqual(sent, [{ kind: "response", id: "req-wait", ok: true, result: undefined }]);
+});
+
+void test("listBackfill and fetchBackfill commands forward their arguments and return the result", async () => {
+  const { sent, send } = collectSends();
+  const message = {
+    senderIdentity: "SENDER01",
+    conversationTag: "contact-SENDER01",
+    messageId: "m1",
+    receivedAt: new Date(1000)
+  };
+  const list: BackfillCandidateList = { candidates: [message], complete: false };
+  const fetched: BackfillFetchResult = { status: "ok", message };
+  const dispatcher = createWorkerDispatcher({
+    client: makeFakeClient({
+      listBackfillCandidates: async (sinceMs) => {
+        assert.equal(sinceMs, 12345);
+        return list;
+      },
+      fetchBackfillMessage: async (conversationTag, messageId) => {
+        assert.deepEqual([conversationTag, messageId], ["contact-SENDER01", "m1"]);
+        return fetched;
+      }
+    }),
+    send
+  });
+
+  await dispatcher.handleCommand({ kind: "command", type: "listBackfill", id: "list", sinceMs: 12345 });
+  await dispatcher.handleCommand({
     kind: "command",
-    type: "backfill",
-    id: "req-backfill",
-    sinceMs: 12345,
-    maxMessages: 50
+    type: "fetchBackfill",
+    id: "fetch",
+    conversationTag: "contact-SENDER01",
+    messageId: "m1"
   });
 
-  await dispatcher.handleCommand(command);
-
-  assert.equal(sent.length, 1);
-  const response = sent[0]!;
-  assert.equal(response.kind, "response");
-  assert.equal(response.id, "req-backfill");
-  assert.equal(response.ok, true);
-  if (response.kind === "response" && response.ok) {
-    assert.deepEqual(response.result, fakeMessages);
-  }
+  assert.deepEqual(sent, [
+    { kind: "response", id: "list", ok: true, result: list },
+    { kind: "response", id: "fetch", ok: true, result: fetched }
+  ]);
 });
 
 void test("disconnect command calls client.disconnect, replies ok, and does NOT exit the process", async () => {

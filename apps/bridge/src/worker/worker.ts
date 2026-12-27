@@ -1,19 +1,21 @@
 import pino, { type Logger } from "pino";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import type {
-  BackfillCommand,
   ChildToParentMessage,
   DeleteMessageCommand,
   DisconnectCommand,
   EditMessageCommand,
+  FetchBackfillCommand,
   HasIdentityCommand,
+  ListBackfillCommand,
   LoadCommand,
   MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
   SendReactionCommand,
   SendTextCommand,
-  StartPairingCommand
+  StartPairingCommand,
+  WaitForBacklogCommand
 } from "./ipc-protocol.js";
 import { HeadlessThreemaBackendHost } from "../threema/HeadlessThreemaBackendHost.js";
 import { ThreemaDesktopAdapter } from "../threema/ThreemaDesktopAdapter.js";
@@ -109,8 +111,18 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result: undefined });
   }
 
-  async function handleBackfill(command: BackfillCommand): Promise<void> {
-    const result = await client.backfillMessagesSince(command.sinceMs, command.maxMessages);
+  async function handleWaitForBacklog(command: WaitForBacklogCommand): Promise<void> {
+    await client.waitForBacklogProcessed();
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  async function handleListBackfill(command: ListBackfillCommand): Promise<void> {
+    const result = await client.listBackfillCandidates(command.sinceMs);
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
+  async function handleFetchBackfill(command: FetchBackfillCommand): Promise<void> {
+    const result = await client.fetchBackfillMessage(command.conversationTag, command.messageId);
     send({ kind: "response", id: command.id, ok: true, result });
   }
 
@@ -158,8 +170,14 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
           case "markRead":
             await handleMarkRead(command);
             break;
-          case "backfill":
-            await handleBackfill(command);
+          case "waitForBacklog":
+            await handleWaitForBacklog(command);
+            break;
+          case "listBackfill":
+            await handleListBackfill(command);
+            break;
+          case "fetchBackfill":
+            await handleFetchBackfill(command);
             break;
           case "disconnect":
             await handleDisconnect(command);

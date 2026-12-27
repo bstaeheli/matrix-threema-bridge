@@ -373,6 +373,23 @@ void test("unexpected child exit after ready surfaces onConnectionError", async 
   assert.match(errors[0]!.message, /exited unexpectedly/);
 });
 
+void test("waitForBacklogProcessed resolves on the child's answer and rejects when the child dies first", async () => {
+  const { client, fakeChild } = makeClient();
+  await assert.rejects(client.waitForBacklogProcessed(), /no active session/);
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitReady();
+  await loadPromise;
+
+  const answered = client.waitForBacklogProcessed();
+  assert.equal(fakeChild.sentMessages.at(-1)?.type, "waitForBacklog");
+  fakeChild.replyOk(lastSentId(fakeChild), undefined);
+  await answered;
+
+  const abandoned = client.waitForBacklogProcessed();
+  fakeChild.emit("exit", 1, null);
+  await assert.rejects(abandoned);
+});
+
 void test("disconnect() suppresses onConnectionError for the child exit it causes", async () => {
   const errors: Error[] = [];
   const { client, fakeChild } = makeClient({
@@ -613,4 +630,10 @@ void test("loadExistingIdentity: rejects if a session child is already running",
   await first;
 
   await assert.rejects(client.loadExistingIdentity({ keyStoragePassword: "pw2" }), /already running/);
+});
+
+void test("listBackfillCandidates and fetchBackfillMessage reject without a session", async () => {
+  const { client } = makeClient();
+  await assert.rejects(client.listBackfillCandidates(0), /no active session/);
+  await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /no active session/);
 });

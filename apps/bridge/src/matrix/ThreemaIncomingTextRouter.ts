@@ -357,11 +357,11 @@ export class ThreemaIncomingTextRouter {
   /** Per-conversation set of ghost user IDs that are currently members (for join/leave delta). */
   readonly #knownGroupMembers = new Map<string, Set<string>>();
   /**
-   * Per-conversation in-memory mutex (tail-promise chaining) serializing the ghost+portal
-   * provisioning for a single conversation. Prevents a first-contact race where two concurrent
-   * messages each try to create the same portal/room (COR-04).
+   * In-memory mutexes (tail-promise chaining) by key. Per conversation: serializes the ghost+portal
+   * provisioning, preventing a first-contact race where two concurrent messages each try to create
+   * the same portal/room (COR-04). Per message: see {@link #routeOnce}.
    */
-  readonly #conversationLocks = new Map<string, Promise<unknown>>();
+  readonly #locks = new Map<string, Promise<unknown>>();
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
@@ -375,9 +375,10 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
-    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
-      return undefined;
-    }
+    return this.#routeOnce(event, () => this.#sendIncomingText(event));
+  }
+
+  async #sendIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage> {
     const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
     const inReplyToEventId = await this.#resolveQuotedEvent(event);
 
@@ -423,9 +424,10 @@ export class ThreemaIncomingTextRouter {
   }
 
   public async routeIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage | undefined> {
-    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
-      return undefined;
-    }
+    return this.#routeOnce(event, () => this.#sendIncomingMedia(event));
+  }
+
+  async #sendIncomingMedia(event: ThreemaIncomingMediaEvent): Promise<RoutedThreemaTextMessage> {
     const { remoteUser, portal: initialPortal } = await this.#ensureGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -453,9 +455,10 @@ export class ThreemaIncomingTextRouter {
   public async routeIncomingGroupText(
     event: ThreemaIncomingGroupTextEvent
   ): Promise<RoutedThreemaTextMessage | undefined> {
-    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
-      return undefined;
-    }
+    return this.#routeOnce(event, () => this.#sendIncomingGroupText(event));
+  }
+
+  async #sendIncomingGroupText(event: ThreemaIncomingGroupTextEvent): Promise<RoutedThreemaTextMessage> {
     const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
     const inReplyToEventId = await this.#resolveQuotedEvent(event);
 
@@ -485,9 +488,10 @@ export class ThreemaIncomingTextRouter {
   public async routeIncomingGroupMedia(
     event: ThreemaIncomingGroupMediaEvent
   ): Promise<RoutedThreemaTextMessage | undefined> {
-    if (await this.#events.hasEventForThreemaMessage(event.ownerMatrixUserId, event.loginId, event.threemaMessageId)) {
-      return undefined;
-    }
+    return this.#routeOnce(event, () => this.#sendIncomingGroupMedia(event));
+  }
+
+  async #sendIncomingGroupMedia(event: ThreemaIncomingGroupMediaEvent): Promise<RoutedThreemaTextMessage> {
     const { remoteUser, portal: initialPortal } = await this.#ensureGroupGhostAndPortal(event);
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
@@ -900,8 +904,11 @@ export class ThreemaIncomingTextRouter {
     conversationId: string,
     task: () => Promise<T>
   ): Promise<T> {
-    const key = `${ownerMatrixUserId}|${loginId}|${conversationId}`;
-    const previous = this.#conversationLocks.get(key) ?? Promise.resolve();
+    return this.#withLock(`${ownerMatrixUserId}|${loginId}|${conversationId}`, task);
+  }
+
+  async #withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(key) ?? Promise.resolve();
     const run = previous.then(task, task);
     // Track the tail so the next caller chains after this one; swallow rejection in the tracker
     // so a failed task doesn't poison the chain (callers still see the real rejection via `run`).
@@ -909,13 +916,28 @@ export class ThreemaIncomingTextRouter {
       () => undefined,
       () => undefined
     );
-    this.#conversationLocks.set(key, tail);
+    this.#locks.set(key, tail);
     void tail.then(() => {
-      if (this.#conversationLocks.get(key) === tail) {
-        this.#conversationLocks.delete(key);
+      if (this.#locks.get(key) === tail) {
+        this.#locks.delete(key);
       }
     });
     return run;
+  }
+
+  /**
+   * Run `send` unless this Threema message is already bridged. The observer and the offline backfill
+   * can deliver the same message at the same time, and the events row is written only after the send,
+   * so check and send must be serialized per message. If the first attempt fails, the second one sends.
+   */
+  async #routeOnce(
+    event: { readonly ownerMatrixUserId: string; readonly loginId: string; readonly threemaMessageId: string },
+    send: () => Promise<RoutedThreemaTextMessage>
+  ): Promise<RoutedThreemaTextMessage | undefined> {
+    const { ownerMatrixUserId, loginId, threemaMessageId } = event;
+    return this.#withLock(`${ownerMatrixUserId}|${loginId}|message:${threemaMessageId}`, async () =>
+      (await this.#events.hasEventForThreemaMessage(ownerMatrixUserId, loginId, threemaMessageId)) ? undefined : send()
+    );
   }
 
   async #ensureGhostAndPortal(event: ThreemaIncomingBaseEvent): Promise<{ remoteUser: RemoteUser; portal: Portal }> {
