@@ -80,6 +80,30 @@ pnpm run start:bridge -- --generate-registration
 `pnpm build:bridge` and `pnpm test:bridge` must both be green before a change is considered
 done.
 
+## Live smoke test
+
+`pnpm live-smoke` drives two paired dev logins, `@testuser:localhost` (Alice) and
+`@testuser2:localhost` (Bob), through the Matrix client API. It checks that text, reply, reaction,
+read receipt, edit, delete and media sent by one arrive through Threema in the other's portal. The
+dev bridge must be running, and each user needs a 1:1 portal with the other.
+
+**Use dedicated test identities only.** The messages go through the live Threema servers.
+
+| Variable                                                     | Meaning                                                             |
+| ------------------------------------------------------------ | ------------------------------------------------------------------- |
+| `LIVE_SMOKE_ALICE_THREEMA_ID`, `LIVE_SMOKE_BOB_THREEMA_ID`   | Threema IDs of the two test identities (required)                   |
+| `LIVE_SMOKE_ALICE_TOKEN`, `LIVE_SMOKE_BOB_TOKEN`             | Matrix access tokens; take precedence over the passwords            |
+| `LIVE_SMOKE_ALICE_PASSWORD`, `LIVE_SMOKE_BOB_PASSWORD`       | Matrix passwords, required if no token is set                       |
+| `LIVE_SMOKE_HS`                                              | Homeserver URL (default `http://localhost:8008`)                    |
+| `LIVE_SMOKE_DB`                                              | Bridge PostgreSQL URL (default: the dev database on `localhost`)    |
+| `LIVE_SMOKE_TIMEOUT_MS`                                      | Wait per expected event (default `30000`)                           |
+
+With passwords, every run logs in both users and logs them out at the end. Synapse rate-limits
+logins, so repeated runs can fail with `429 M_LIMIT_EXCEEDED`: wait and retry, or use access
+tokens. Never commit tokens or passwords.
+
+The exit code is `0` if all scenarios pass, `1` if one fails and `2` if the setup fails.
+
 ## Upstream Threema Desktop dependencies
 
 `vendor/threema-desktop` (pinned to upstream tag `v2.0-beta68`) is its own pnpm workspace and

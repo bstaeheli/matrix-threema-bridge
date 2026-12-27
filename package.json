@@ -12,6 +12,7 @@
     "install:threema-upstream-deps": "node dev/scripts/install-threema-upstream-deps.mjs",
     "start:bridge": "pnpm --filter @matrix-threema-bridge/bridge start",
     "test:bridge": "pnpm --filter @matrix-threema-bridge/bridge test",
+    "live-smoke": "apps/bridge/node_modules/.bin/tsx dev/scripts/live-smoke.ts",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
