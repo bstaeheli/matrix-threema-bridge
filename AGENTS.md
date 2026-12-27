@@ -13,7 +13,7 @@ Read these documents before implementation work:
 - `docs/DEVELOPMENT.md`
 
 The roadmap is tracked as issues and milestones on
-[Codeberg](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues).
+[GitHub](https://github.com/bstaeheli/matrix-threema-bridge/issues).
 
 ## Architecture Rules
 
@@ -111,8 +111,8 @@ details: `docs/ARCHITECTURE.md` → "Schema migrations".
 
 The MVP is complete and the project is past it. The "do not implement before the text MVP"
 constraints are lifted. The canonical list of implemented features and not-yet-implemented items
-is in [`README.md`](README.md) ("Features"); the prioritized roadmap lives in the [Codeberg
-issues and milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones).
+is in [`README.md`](README.md) ("Features"); the prioritized roadmap lives in the [GitHub
+issues and milestones](https://github.com/bstaeheli/matrix-threema-bridge/milestones).
 
 > Historical note: the project was bootstrapped through Go/No-Go gates G1–G9 (headless start,
 > headless identity load, real pairing, restart persistence, multi-user isolation, AppService
@@ -145,7 +145,7 @@ Hard rules:
 
 ### Issue tracker
 
-Issues live on Codeberg (Forgejo), accessed via the Forgejo MCP server. See `docs/agents/issue-tracker.md`.
+Issues live on GitHub, accessed via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

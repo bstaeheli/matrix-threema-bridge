@@ -10,7 +10,7 @@
 #
 #   bash dev/scripts/release.sh tag <X.Y.Z>
 #     Phase 2 — AFTER the bump PR is squash-merged: tag the real main commit and
-#     push the tag. CI then builds the Docker image and the Forgejo release.
+#     push the tag. CI then builds the Docker image and the GitHub release.
 #
 # Why tag in phase 2 and not phase 1: if we tagged the local release commit
 # before the squash-merge (the old single-shot behaviour), the tag pointed at
@@ -216,12 +216,12 @@ if [[ "$PHASE" == "tag" ]]; then
   echo
   echo "╔══════════════════════════════════════════════════════════════════╗"
   echo "║  Release $TAG tagged on main. CI will build and push:             "
-  echo "║    codeberg.org/bstaeheli/matrix-threema-bridge:$VERSION          "
-  echo "║    codeberg.org/bstaeheli/matrix-threema-bridge:$MINOR            "
-  echo "║    codeberg.org/bstaeheli/matrix-threema-bridge:latest            "
+  echo "║    ghcr.io/bstaeheli/matrix-threema-bridge:$VERSION          "
+  echo "║    ghcr.io/bstaeheli/matrix-threema-bridge:$MINOR            "
+  echo "║    ghcr.io/bstaeheli/matrix-threema-bridge:latest            "
   echo "║                                                                   "
-  echo "║  Forgejo release:                                                 "
-  echo "║    https://codeberg.org/bstaeheli/matrix-threema-bridge/releases  "
+  echo "║  GitHub release:                                                  "
+  echo "║    https://github.com/bstaeheli/matrix-threema-bridge/releases  "
   echo "╚══════════════════════════════════════════════════════════════════╝"
   exit 0
 fi

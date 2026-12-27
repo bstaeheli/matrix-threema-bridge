@@ -143,7 +143,7 @@ ARG VCS_REF=
 ARG BUILD_DATE=
 
 LABEL org.opencontainers.image.title="matrix-threema-bridge" \
-      org.opencontainers.image.source="https://codeberg.org/bstaeheli/matrix-threema-bridge" \
+      org.opencontainers.image.source="https://github.com/bstaeheli/matrix-threema-bridge" \
       org.opencontainers.image.version="${BRIDGE_VERSION}" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}"

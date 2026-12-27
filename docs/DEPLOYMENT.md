@@ -39,8 +39,7 @@ The CI pipeline builds and pushes images on every release tag (see
 [RELEASING.md](RELEASING.md) for the tag scheme):
 
 ```bash
-docker login codeberg.org            # username: bstaeheli, password: access token
-docker pull codeberg.org/bstaeheli/matrix-threema-bridge:latest   # or a pinned :X.Y.Z
+docker pull ghcr.io/bstaeheli/matrix-threema-bridge:latest   # or a pinned :X.Y.Z
 ```
 
 ### Option B — Build locally
@@ -49,7 +48,7 @@ Uncomment the `build:` block of the `bridge` service in
 [`docker-compose.production.yml`](../docker-compose.production.yml), then:
 
 ```bash
-git clone --recursive https://codeberg.org/bstaeheli/matrix-threema-bridge.git
+git clone --recursive https://github.com/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
 docker compose -f docker-compose.production.yml build \
   --build-arg BRIDGE_VERSION="$(git describe --tags --always)"
@@ -173,6 +172,20 @@ docker compose -f docker-compose.production.yml up -d bridge
 ```
 
 Pin a specific `:X.Y.Z` tag in production rather than `:latest` so updates are deliberate.
+
+### Upgrading to v0.7.0 or later: new image location
+
+From v0.7.0 on, images are published to the GitHub container registry instead of Codeberg:
+
+| Versions           | Image                                          |
+| ------------------ | ---------------------------------------------- |
+| up to v0.6.0       | `codeberg.org/bstaeheli/matrix-threema-bridge` |
+| v0.7.0 and later   | `ghcr.io/bstaeheli/matrix-threema-bridge`      |
+
+Change the `image:` line of the `bridge` service in your compose file before you pull; the old
+location, including its `:latest` tag, gets no further updates. Older image tags are not carried
+over to `ghcr.io`: to run v0.6.0 or earlier, keep a local copy of the image or build it from the
+git tag (Step 1, Option B). Volumes, config and registration are unaffected by the move.
 
 ## Persistence
 

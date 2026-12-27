@@ -393,7 +393,7 @@ lets the bridge mint a real per-owner access token via `POST /login` with
 `m.login.application_service`, authorized by that appservice's own `as_token` (not the bridge's).
 
 Double puppeting is **implemented and opt-in** (`double_puppet.enabled` in config, off by default;
-tracked in [#26](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)). It closes four
+tracked in [#26](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)). It closes four
 gaps that plain ghosting cannot:
 
 - **Own reactions.** A reaction the owner makes on their Threema phone is mirrored into Matrix as
@@ -404,8 +404,8 @@ gaps that plain ghosting cannot:
 - **Own messages.** A message typed/sent on the Threema phone (text or media, 1:1 or group) is
   mirrored into the matching Matrix portal as the owner's own `m.room.message`, not a ghost's or
   the bot's — the canonical double-puppeting behavior (WP8, tracked alongside
-  [#26](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)/
-  [#7](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/7)). Message **create** only;
+  [#26](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)/
+  [#7](https://github.com/bstaeheli/matrix-threema-bridge/issues/7)). Message **create** only;
   editing/deleting a phone-sent message is not yet mirrored (separate follow-up; edits/deletes of
   messages sent *through* the bridge already work today, independent of double puppeting).
 - **Owner auto-join.** Portals and the personal space are joined directly as the owner in addition
@@ -441,7 +441,7 @@ Why the bridge otherwise still works without double puppeting (single-puppet mod
 #### Notes for future Matrix E2EE support (#8, non-blocking)
 
 `DoublePuppetService` is exactly the token machinery a future `EncryptedEventBroker` (or
-equivalent) for [#8](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/8) would need —
+equivalent) for [#8](https://github.com/bstaeheli/matrix-threema-bridge/issues/8) would need —
 E2EE work can reuse the stored per-owner tokens or mint its own via the same `/login` flow. The
 service is deliberately kept free of any room-content knowledge (it only issues plain Client-Server
 API calls), and the `bridge_state` key namespace it uses leaves room for future keys (e.g. an
@@ -754,7 +754,7 @@ Critical risks and the standing mitigations:
 | Future Matrix E2EE token handling (#8) | High | Parked/unimplemented; when built, reuse the same isolation approach as double puppeting above |
 
 Accepted limitations (deliberate design decisions, not bugs; actionable follow-ups live in the
-[Codeberg issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues)):
+[GitHub issues](https://github.com/bstaeheli/matrix-threema-bridge/issues)):
 
 - **All Threema logins share one key-storage password** — the operator's
   `THREEMA_KEY_STORAGE_PASSWORD` (`main.ts` `keyStoragePasswordForLogin`). Each user's profile/key

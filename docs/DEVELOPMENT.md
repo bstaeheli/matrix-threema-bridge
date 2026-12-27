@@ -12,7 +12,7 @@ sibling services (`.devcontainer/bridge-dev/`).
 1. Clone with submodules:
 
    ```bash
-   git clone --recursive https://codeberg.org/bstaeheli/matrix-threema-bridge.git
+   git clone --recursive https://github.com/bstaeheli/matrix-threema-bridge.git
    cd matrix-threema-bridge
    ```
 

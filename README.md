@@ -22,8 +22,8 @@ both directions: text, media, reactions, and read receipts, for 1:1s and groups.
 - **[License](./LICENSE.md)** (AGPL-3.0).
 
 The roadmap lives in the
-[milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) and
-[issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues) on Codeberg.
+[milestones](https://github.com/bstaeheli/matrix-threema-bridge/milestones) and
+[issues](https://github.com/bstaeheli/matrix-threema-bridge/issues) on GitHub.
 
 ## Community
 

@@ -7,13 +7,17 @@ on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
 
+permissions: {}
+
 jobs:
   lint:
-    runs-on: node-22
+    runs-on: ubuntu-latest
     steps:
       - name: Check PR title
+        env:
+          # Untrusted input: pass it through the environment, never into the script text.
+          TITLE: ${{ github.event.pull_request.title }}
         run: |
-          TITLE="${{ github.event.pull_request.title }}"
           PATTERN='^(feat|fix|docs|style|refactor|perf|test|chore|build|ci|revert)(\([^)]+\))?(!)?: .+'
           if ! printf '%s' "$TITLE" | grep -qE "$PATTERN"; then
             echo "PR title does not follow Conventional Commits: '$TITLE'"

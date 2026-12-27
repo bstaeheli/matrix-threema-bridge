@@ -1,5 +1,0 @@
-${PullRequestTitle}
-
-${PullRequestDescription}
-
-Closes ${PullRequestReference}

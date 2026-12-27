@@ -35,6 +35,10 @@ fork's own documentation:
 [docs/configuring-playbook-bridge-threema.md](https://codeberg.org/bstaeheli/matrix-docker-ansible-deploy/src/branch/master/docs/configuring-playbook-bridge-threema.md)
 for the full variable reference, verification steps, and troubleshooting.
 
+> From bridge v0.7.0 on, the image is published at `ghcr.io/bstaeheli/matrix-threema-bridge`; the
+> role must pull it from there. See the
+> [upgrade note](DEPLOYMENT.md#upgrading-to-v070-or-later-new-image-location).
+
 ### Double puppeting
 
 Double puppeting mirrors your own Threema-app reactions/reads into Matrix under your real account

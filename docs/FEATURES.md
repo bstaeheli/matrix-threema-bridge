@@ -1,8 +1,8 @@
 # Features
 
 What the bridge can do today, verified end-to-end. The live roadmap lives in the
-[milestones](https://codeberg.org/bstaeheli/matrix-threema-bridge/milestones) and
-[issues](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues) on Codeberg.
+[milestones](https://github.com/bstaeheli/matrix-threema-bridge/milestones) and
+[issues](https://github.com/bstaeheli/matrix-threema-bridge/issues) on GitHub.
 
 ## Bridged content
 
@@ -22,7 +22,7 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 transactions while the bridge is offline and redelivers them once it is back, so Matrix
 messages sent during downtime reach Threema through the normal send path.
 
-² Requires opt-in [double puppeting](https://codeberg.org/bstaeheli/matrix-threema-bridge/issues/26)
+² Requires opt-in [double puppeting](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)
 (`double_puppet.enabled` in config, off by default) and a dedicated homeserver appservice
 (`matrix-appservice-double-puppet`) — see [ARCHITECTURE.md](ARCHITECTURE.md#matrix-side-double-puppeting).
 With it enabled, a reaction, read, or message done on your Threema phone is mirrored into Matrix

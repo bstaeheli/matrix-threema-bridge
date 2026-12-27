@@ -21,7 +21,7 @@ source of truth for a release.
 The pipeline injects the release version at image build time — no source file is
 rewritten:
 
-1. `docker/metadata-action` derives the version from the git ref.
+1. The workflow derives the version from the tag name (`vX.Y.Z` without the `v`).
 2. It is passed as the `BRIDGE_VERSION` build-arg.
 3. The `Dockerfile` turns it into `ENV BRIDGE_VERSION` and OCI image labels.
 4. At runtime `main.ts` reads `process.env.BRIDGE_VERSION` (fallback `"dev"`) and
@@ -37,42 +37,46 @@ rewritten:
 | Trigger             | What is created                                           |
 |---------------------|-----------------------------------------------------------|
 | Pull request / main | Tests run only (no image, no release)                     |
-| Push tag `vX.Y.Z`   | Docker images `:X.Y.Z`, `:X.Y`, `:latest` + Forgejo release with auto-generated notes |
+| Push tag `vX.Y.Z`   | Docker images `:X.Y.Z`, `:X.Y`, `:latest` on `ghcr.io` + GitHub release with auto-generated notes |
 
 ## Cutting a release
 
-Use the release script — it validates all preconditions and runs every step in order:
+Direct pushes to `main` are blocked and PRs are squash-merged, so a release has two phases. The
+release script validates the preconditions of each. **Do not include the `v` prefix**, the script
+adds it.
 
-```bash
-pnpm release 0.2.0
-# or directly:
-bash dev/scripts/release.sh 0.2.0
-```
+1. Bump the version. This creates and pushes the branch `release/vX.Y.Z` with the commit
+   `chore: release vX.Y.Z` (root `package.json` and `apps/bridge/package.json`):
 
-**Do not include the `v` prefix** — the script adds it.
+   ```bash
+   pnpm release bump 0.7.0
+   ```
 
-What the script does:
-1. Validates format (`X.Y.Z`), clean working tree, `main` branch, in sync with `origin/main`.
-2. Bumps `package.json` (root) and `apps/bridge/package.json` to the new version.
-3. Commits: `chore: release vX.Y.Z`.
-4. Creates an annotated tag `vX.Y.Z`.
-5. Pushes the commit and the tag.
+2. Open a PR titled `chore: release vX.Y.Z`, wait for the checks and squash-merge it:
 
-The CI then runs tests, builds the Docker image, and creates a Forgejo release with
+   ```bash
+   gh pr create --base main --head release/v0.7.0 --title "chore: release v0.7.0" --body ""
+   gh pr checks release/v0.7.0 --watch
+   gh pr merge release/v0.7.0 --squash
+   ```
+
+3. Tag the merged commit. This creates and pushes the annotated tag `vX.Y.Z`:
+
+   ```bash
+   git checkout main && git pull
+   pnpm release tag 0.7.0
+   ```
+
+The CI then runs tests, builds and pushes the Docker image, and creates a GitHub release with
 auto-generated notes. Check progress under **Actions** and the result under **Releases** and
-**Packages** in the Forgejo project.
+**Packages** in the GitHub project.
 
 ## CI prerequisites
 
-- A Forgejo runner matching the `runs-on` labels in `.forgejo/workflows/docker.yml`
-  (`node-22` for test/release; the image job overrides its container to `docker:cli`
-  with a privileged `dind` service — the runner must allow privileged service containers).
-- **Registry auth — no secret needed by default.** The workflow pushes with the
-  automatic Actions job token (`github.token`) and `permissions: packages: write`.
-  Only if your instance restricts package push via the auto token do you need a
-  fallback: create a Codeberg access token with scope `write:package`
-  (https://codeberg.org/user/settings/applications) and add it as the repo secret
-  `REGISTRY_TOKEN` (https://codeberg.org/bstaeheli/matrix-threema-bridge/settings/actions/secrets).
-  Optionally set `REGISTRY_USER` (defaults to the pushing user).
-- Runner network access to github.com for the `vendor/threema-desktop` submodule
-  checkout and the reusable actions.
+The workflows in `.github/workflows/` run on GitHub-hosted runners and need no secrets:
+
+- **Registry and release auth** use the automatic `GITHUB_TOKEN`. Each job requests only the
+  permissions it needs (`packages: write` for the image, `contents: write` for the release).
+- **Package visibility**: the `matrix-threema-bridge` package must be public for anonymous pulls.
+  Check this once after the first release (package settings, **Change visibility**).
+- **Actions** are pinned by commit SHA with the version in a comment; update both together.

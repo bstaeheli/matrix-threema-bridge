@@ -1,6 +1,6 @@
 ---
 name: close-issue
-description: Create a Codeberg PR for the current branch that links and closes the given issue, check off all completed tasks in the issue, then clean up (checkout main, pull, delete branch). Usage: /close-issue <issue-number>
+description: Create a GitHub PR for the current branch that links and closes the given issue, check off all completed tasks in the issue, then clean up (checkout main, pull, delete branch). Usage: /close-issue <issue-number>
 argument-hint: <issue-number>
 ---
 
@@ -23,11 +23,11 @@ Follow these steps. You may use tools freely in steps 1–3; step 4 is delegated
 
 ### Step 2 — Fetch the issue
 
-Load and call the Forgejo MCP tool to retrieve the issue:
-  ToolSearch: select:mcp__forgejo-codeberg__get_issue_by_index
-  owner: bstaeheli, repo: matrix-threema-bridge, index: $ARGUMENTS
+```bash
+gh issue view $ARGUMENTS --json title,body,labels
+```
 
-Record the issue title, body, and label IDs (the `labels[].id` array from the response — may be empty).
+Record the issue title, body, and label names (`labels[].name`, may be empty).
 
 ### Step 3 — Draft the PR title and body
 
@@ -57,7 +57,7 @@ Spawn the `pr-closer` subagent and pass it a self-contained prompt that includes
 - `PR_BODY`: the body you drafted (verbatim, with the Closes link)
 - `ISSUE_NUMBER`: $ARGUMENTS
 - `ISSUE_BODY`: the full issue body text you retrieved in step 2
-- `ISSUE_LABEL_IDS`: JSON array of label IDs from the issue (e.g. `[1760021]`), or `[]` if none
+- `ISSUE_LABELS`: comma-separated label names from the issue (e.g. `bug,bridge`), or empty if none
 
 The agent will push the branch, create the PR, check off all tasks in the issue, switch to main, pull, and delete the branch.
 

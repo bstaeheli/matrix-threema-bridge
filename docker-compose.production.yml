@@ -14,7 +14,7 @@
 
 services:
   bridge:
-    image: codeberg.org/bstaeheli/matrix-threema-bridge:latest
+    image: ghcr.io/bstaeheli/matrix-threema-bridge:latest
     # Uncomment to build from source instead of pulling the pre-built image
     # (docs/DEPLOYMENT.md, Step 1 Option B):
     # build:
