@@ -141,6 +141,20 @@ Hard rules:
   personal or production identity to a dev/test setup.
 - Never commit `dev/config/bridge.dev.yaml` (it contains secrets).
 
+## Agent skills
+
+### Issue tracker
+
+Issues live on Codeberg (Forgejo), accessed via the Forgejo MCP server. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary, one label per triage role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
 ## Licensing
 
 Threema Desktop is AGPLv3. This project is AGPL-compatible. Preserve upstream license notices;
