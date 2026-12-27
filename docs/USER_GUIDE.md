@@ -13,8 +13,8 @@ their Threema account. If you operate the server yourself, set it up first with 
      invite you to a fresh **unencrypted** management room instead — just accept that invite
      and continue there. (Don't enable encryption in the management room or portal rooms.)
 2. Send `!threema pair`. The bot replies with a QR code.
-3. In the Threema app on your phone, go to **Settings → Linked Devices → Link new device**
-   and scan the QR code.
+3. In the Threema app on your phone, go to **Settings → Threema 2.0 for Desktop (Beta) → Add
+   device** and scan the QR code. (On Android, open **Settings** from the main menu, ⋮.)
 4. Wait for confirmation. The bridge then creates a portal room for each of your Threema
    1:1 and group conversations.
 

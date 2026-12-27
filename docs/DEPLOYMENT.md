@@ -162,7 +162,8 @@ To confirm the running version once paired, send `!threema status` in the manage
 ## Step 7: Pair your Threema account
 
 Pairing and usage are covered in the **[User Guide](USER_GUIDE.md)**: DM `@threemabot`,
-send `!threema pair`, and scan the QR code from Threema → Settings → Linked Devices.
+send `!threema pair`, and scan the QR code from Threema → Settings → Threema 2.0 for Desktop
+(Beta) → Add device.
 
 ## Updating the bridge
 
