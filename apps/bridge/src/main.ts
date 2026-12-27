@@ -20,6 +20,7 @@ import { createDeferredIntentProvider } from "./matrix/createDeferredIntentProvi
 import type { BridgeInstance } from "./matrix/createDeferredIntentProvider.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
+import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
@@ -320,7 +321,16 @@ async function main(): Promise<void> {
         const intent = bridgeInstance.getIntent();
         await intent.ensureRegistered();
         return await intent.botSdkIntent.underlyingClient.downloadContent(mxcUrl);
-      }
+      },
+      downloadMatrixThumbnail: async (mxcUrl, timeoutMs) => {
+        if (bridgeInstance === undefined) {
+          throw new Error("Matrix bridge is not running yet");
+        }
+        const intent = bridgeInstance.getIntent();
+        await intent.ensureRegistered();
+        return await downloadMatrixThumbnail(intent.botSdkIntent.underlyingClient, mxcUrl, timeoutMs);
+      },
+      logger
     });
 
     // --- AppService Runtime ---

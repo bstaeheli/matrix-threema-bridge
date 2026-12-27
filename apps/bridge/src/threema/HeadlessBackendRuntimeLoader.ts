@@ -16,7 +16,12 @@ import {
   factoryExportName
 } from "./HeadlessBackendFactoryRuntimeLoader.js";
 import type { BackendLoadInput, BackendPairInput } from "./HeadlessThreemaBackendHost.js";
-import type { LoadedThreemaIdentity, PairingResult, PairingState } from "./ThreemaBridgeClient.js";
+import type {
+  BackfillMessageMedia,
+  LoadedThreemaIdentity,
+  PairingResult,
+  PairingState
+} from "./ThreemaBridgeClient.js";
 import { createPairingQrCode } from "./pairingQrCode.js";
 import { rendezvousEmojisForBytes } from "./rendezvousEmoji.js";
 
@@ -109,31 +114,13 @@ export class HeadlessBackendRuntimeLoader {
       ...(onLog ? { onLog } : {})
     })) as {
       sendTextMessage?: (identity: string, text: string, quotedMessageId?: string) => Promise<{ messageId: string }>;
-      sendMediaMessage?: (
-        identity: string,
-        media: {
-          readonly type: "image" | "video" | "audio" | "file";
-          readonly mimeType: string;
-          readonly fileName?: string;
-          readonly caption?: string;
-          readonly bytes: Buffer;
-        }
-      ) => Promise<{ messageId: string }>;
+      sendMediaMessage?: (identity: string, media: BackfillMessageMedia) => Promise<{ messageId: string }>;
       sendGroupTextMessage?: (
         conversationTag: string,
         text: string,
         quotedMessageId?: string
       ) => Promise<{ messageId: string }>;
-      sendGroupMediaMessage?: (
-        conversationTag: string,
-        media: {
-          readonly type: "image" | "video" | "audio" | "file";
-          readonly mimeType: string;
-          readonly fileName?: string;
-          readonly caption?: string;
-          readonly bytes: Buffer;
-        }
-      ) => Promise<{ messageId: string }>;
+      sendGroupMediaMessage?: (conversationTag: string, media: BackfillMessageMedia) => Promise<{ messageId: string }>;
       sendReaction?: (
         conversationTag: string,
         targetMessageId: string,

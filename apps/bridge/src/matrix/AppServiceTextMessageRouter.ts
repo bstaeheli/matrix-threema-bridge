@@ -2,6 +2,24 @@ import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
 import type { BackfillMessageMedia, SentThreemaMessage, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { withTimeout } from "../worker/ChildWorkerClient.js";
+import {
+  detectHeifType,
+  detectImageType,
+  isClearlyNotAnImage,
+  positiveSize,
+  readImageSize,
+  type ImageSize
+} from "./imageContent.js";
+
+const DEFAULT_THUMBNAIL_TIMEOUT_MS = 3_000;
+/**
+ * Threema recommends at most 512x512 for thumbnails but does not enforce it. Synapse serves the
+ * next larger pre-generated size (640x480 or 800x600 by default) for a 512x512 request, and the
+ * bridge has no image library to shrink it, so accept up to that size and drop anything larger.
+ */
+const MAX_THUMBNAIL_EDGE = 800;
+const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
 
 export interface MatrixTextMessageEvent {
   readonly eventId: string;
@@ -34,6 +52,10 @@ export interface AppServiceTextMessageRouterOptions {
   /** Reaction mapping/dedup store. Defaults to an in-memory store (suitable for tests). */
   readonly reactions?: ReactionStore;
   readonly downloadMatrixContent?: (mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>;
+  /** Fetches a preview from the homeserver. Images are sent without one when absent or failing. */
+  readonly downloadMatrixThumbnail?: (mxcUrl: string, timeoutMs: number) => Promise<Buffer>;
+  readonly thumbnailTimeoutMs?: number;
+  readonly logger?: { warn(context: object, message: string): void };
 }
 
 export interface RoutedMatrixTextMessage {
@@ -118,6 +140,13 @@ export class MatrixMediaUrlMissingError extends Error {
   }
 }
 
+export class MatrixMediaNotAnImageError extends Error {
+  public constructor() {
+    super("The file sent as an image is not an image (it is empty, a web page or an error message)");
+    this.name = "MatrixMediaNotAnImageError";
+  }
+}
+
 export class MatrixMediaDownloadUnavailableError extends Error {
   public constructor() {
     super("Matrix media download is not configured for this bridge runtime");
@@ -132,6 +161,9 @@ export class AppServiceTextMessageRouter {
   readonly #reactions: ReactionStore;
   readonly #downloadMatrixContent:
     ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
+  readonly #downloadMatrixThumbnail: AppServiceTextMessageRouterOptions["downloadMatrixThumbnail"];
+  readonly #thumbnailTimeoutMs: number;
+  readonly #logger: AppServiceTextMessageRouterOptions["logger"];
 
   public constructor(options: AppServiceTextMessageRouterOptions) {
     this.#portals = options.portals;
@@ -139,6 +171,9 @@ export class AppServiceTextMessageRouter {
     this.#events = options.events;
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#downloadMatrixContent = options.downloadMatrixContent;
+    this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
+    this.#thumbnailTimeoutMs = options.thumbnailTimeoutMs ?? DEFAULT_THUMBNAIL_TIMEOUT_MS;
+    this.#logger = options.logger;
   }
 
   public async routeMatrixEvent(event: MatrixTextMessageEvent): Promise<RoutedMatrixTextMessage> {
@@ -408,16 +443,36 @@ export class AppServiceTextMessageRouter {
     }
 
     const downloaded = await this.#downloadMatrixContent(event.content.url);
-    const mimeType = normalizeMimeType(event.content.info?.mimetype ?? downloaded.contentType);
-    const fileName = event.content.filename ?? event.content.body;
+    const isImage = event.content.msgtype === "m.image";
+    const imageType = isImage ? detectImageType(downloaded.data) : undefined;
+    if (isImage && imageType === undefined && isClearlyNotAnImage(downloaded.data)) {
+      throw new MatrixMediaNotAnImageError();
+    }
+    let mimeType = imageType?.mimeType ?? normalizeMimeType(event.content.info?.mimetype ?? downloaded.contentType);
+    if (isImage && imageType === undefined) {
+      mimeType = correctUndetectedMimeType(mimeType, downloaded.data);
+    }
+    const originalFileName = event.content.filename ?? event.content.body;
+    const fileName =
+      imageType === undefined ? originalFileName : withFileExtension(originalFileName, imageType.extension);
+    // Other formats get no preview: upstream sends them as plain files without a thumbnail, except
+    // AVIF, which it sends as an image but Synapse cannot create a thumbnail for.
+    const thumbnail =
+      imageType === undefined ? undefined : await this.#fetchThumbnail(event.content.url, event.eventId);
+    const dimensions = isImage
+      ? (positiveSize(event.content.info?.w, event.content.info?.h) ??
+        displayedSize(readImageSize(downloaded.data), thumbnail?.size))
+      : undefined;
     const media: BackfillMessageMedia = {
-      type: event.content.msgtype === "m.image" ? "image" : "file",
+      type: isImage ? "image" : "file",
       mimeType,
       fileName,
       ...(event.content.filename !== undefined &&
         event.content.body !== event.content.filename &&
         event.content.body !== "" && { caption: event.content.body }),
-      bytes: downloaded.data
+      bytes: downloaded.data,
+      ...(thumbnail !== undefined && { thumbnail: { mimeType: thumbnail.mimeType, bytes: thumbnail.bytes } }),
+      ...(dimensions !== undefined && { dimensions })
     };
 
     return await client.sendMediaMessage({
@@ -425,6 +480,55 @@ export class AppServiceTextMessageRouter {
       media
     });
   }
+
+  /** Best effort: a missing preview must never block or fail the image itself. */
+  async #fetchThumbnail(
+    mxcUrl: string,
+    eventId: string
+  ): Promise<{ readonly mimeType: string; readonly bytes: Buffer; readonly size: ImageSize } | undefined> {
+    if (this.#downloadMatrixThumbnail === undefined) return undefined;
+    try {
+      const bytes = await withTimeout(
+        this.#downloadMatrixThumbnail(mxcUrl, this.#thumbnailTimeoutMs),
+        this.#thumbnailTimeoutMs,
+        `timed out after ${this.#thumbnailTimeoutMs}ms`
+      );
+      const mimeType = detectImageType(bytes)?.mimeType;
+      const size = readImageSize(bytes);
+      if (mimeType === undefined || size === undefined) {
+        throw new Error("not a valid JPEG or PNG");
+      }
+      if (Math.max(size.width, size.height) > MAX_THUMBNAIL_EDGE || bytes.length > MAX_THUMBNAIL_BYTES) {
+        throw new Error(`too large (${size.width}x${size.height}, ${bytes.length} bytes)`);
+      }
+      return { mimeType, bytes, size };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.#logger?.warn({ eventId, reason }, "No Matrix thumbnail available, sending image without preview");
+      return undefined;
+    }
+  }
+}
+
+/**
+ * Homeserver thumbnails have the EXIF rotation applied, image headers do not. Swap the sides when
+ * the two disagree about landscape vs. portrait.
+ */
+function displayedSize(stored: ImageSize | undefined, thumbnail: ImageSize | undefined): ImageSize | undefined {
+  if (stored === undefined || thumbnail === undefined) return stored;
+  const isRotated = (stored.width - stored.height) * (thumbnail.width - thumbnail.height) < 0;
+  return isRotated ? { width: stored.height, height: stored.width } : stored;
+}
+
+function withFileExtension(fileName: string, extension: string): string {
+  return /\.[a-z][a-z0-9]{1,4}$/i.test(fileName) ? fileName : `${fileName || "image"}.${extension}`;
+}
+
+/** Drop a JPEG, PNG, GIF or WebP label that the bytes contradict; keep any other declared type. */
+function correctUndetectedMimeType(declaredMimeType: string, bytes: Buffer): string {
+  return /^image\/(jpeg|png|gif|webp)$/i.test(declaredMimeType)
+    ? (detectHeifType(bytes) ?? "application/octet-stream")
+    : declaredMimeType;
 }
 
 function isSupportedMatrixMediaType(msgtype: string): boolean {
@@ -435,5 +539,6 @@ function normalizeMimeType(contentType: string | undefined): string {
   if (contentType === undefined || contentType.trim() === "") {
     return "application/octet-stream";
   }
-  return contentType.split(";", 1)[0]?.trim() || "application/octet-stream";
+  const mimeType = contentType.split(";", 1)[0]?.trim() || "application/octet-stream";
+  return mimeType.toLowerCase() === "image/jpg" ? "image/jpeg" : mimeType;
 }

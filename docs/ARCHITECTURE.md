@@ -637,6 +637,8 @@ torn down (the pairing process exits) before the session connects. See
 3. AppServiceTextMessageRouter resolves the portal (incl. owner) and checks event ownership.
 4. The owner's ThreemaBridgeClient sends the message to the portal's Threema conversation tag
    (1:1 or group). Media is downloaded from the Matrix content repo and sent as a Threema file/image.
+   Images also carry their dimensions and a homeserver-generated thumbnail (best effort); their type
+   is detected from the bytes, and HTML/JSON/empty content sent as m.image is rejected.
 5. The event mapping is stored.
 6. Delivery failures are reported as a notice in the room/management room.
 ```

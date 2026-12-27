@@ -53,6 +53,10 @@ export interface BackfillMessageMedia {
   readonly fileName?: string;
   readonly caption?: string;
   readonly bytes: Buffer;
+  /** Preview for an outgoing image. Threema clients show an empty placeholder without it. */
+  readonly thumbnail?: { readonly mimeType: string; readonly bytes: Buffer };
+  /** Pixel size of an outgoing image as displayed. */
+  readonly dimensions?: { readonly width: number; readonly height: number };
 }
 
 export interface BackfillMessage {

@@ -1223,6 +1223,21 @@
         return { messageId: id.toString() };
       }
 
+      // Upstream generates thumbnail and dimensions in its UI, so this caller must supply them.
+      function toUpstreamFile(media) {
+        return {
+          bytes: media.bytes,
+          caption: media.caption,
+          fileName: media.fileName ?? "attachment",
+          fileSize: media.bytes.length,
+          mediaType: media.mimeType,
+          sendAsFile: media.type !== "image",
+          thumbnailBytes: media.thumbnail?.bytes,
+          thumbnailMediaType: media.thumbnail?.mimeType,
+          dimensions: media.dimensions,
+        };
+      }
+
       async function sendMediaMessage(recipientIdentity, media) {
         if (!capturedHandle) {
           throw new Error("Backend handle not captured - cannot send messages");
@@ -1248,16 +1263,7 @@
 
         await conversationViewModel.viewModelController.sendMessage({
           type: "files",
-          files: [
-            {
-              bytes: media.bytes,
-              caption: media.caption,
-              fileName: media.fileName ?? "attachment",
-              fileSize: media.bytes.length,
-              mediaType: media.mimeType,
-              sendAsFile: media.type !== "image",
-            },
-          ],
+          files: [toUpstreamFile(media)],
         });
 
         let newestMessage = undefined;
@@ -1338,16 +1344,7 @@
 
         await conversationViewModel.viewModelController.sendMessage({
           type: "files",
-          files: [
-            {
-              bytes: media.bytes,
-              caption: media.caption,
-              fileName: media.fileName ?? "attachment",
-              fileSize: media.bytes.length,
-              mediaType: media.mimeType,
-              sendAsFile: media.type !== "image",
-            },
-          ],
+          files: [toUpstreamFile(media)],
         });
 
         let newestMessage = undefined;

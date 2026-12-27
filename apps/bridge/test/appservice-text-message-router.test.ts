@@ -5,6 +5,7 @@ import {
   MatrixEventOwnershipError,
   MatrixPortalNotFoundError,
   UnsupportedMatrixMessageError,
+  type MatrixTextMessageEvent,
   type ThreemaClientRegistry
 } from "../src/matrix/AppServiceTextMessageRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -20,6 +21,7 @@ import type {
   SendTextMessageOptions,
   ThreemaBridgeClient
 } from "../src/threema/ThreemaBridgeClient.js";
+import { avifBytes, heicBytes, jpegBytes, pngBytes, webpBytes } from "./_image-fixtures.js";
 
 class FakeTextClient implements ThreemaBridgeClient {
   public readonly sentTexts: SendTextMessageOptions[] = [];
@@ -204,7 +206,7 @@ void test("routes Matrix image messages to Threema media sending", async () => {
     portals,
     downloadMatrixContent: () =>
       Promise.resolve({
-        data: Buffer.from("img"),
+        data: jpegBytes(4, 3),
         contentType: "image/jpeg"
       })
   });
@@ -229,7 +231,8 @@ void test("routes Matrix image messages to Threema media sending", async () => {
         type: "image",
         mimeType: "image/jpeg",
         fileName: "photo.jpg",
-        bytes: Buffer.from("img")
+        bytes: jpegBytes(4, 3),
+        dimensions: { width: 4, height: 3 }
       }
     }
   ]);
@@ -1003,4 +1006,167 @@ void test("Matrix rich reply to an unmapped original degrades to a plain Threema
   });
 
   assert.deepEqual(aliceClient.sentTexts, [{ conversationId: "ECHOECHO", text: "my reply" }]);
+});
+
+async function routeImage(options: {
+  readonly data: Buffer;
+  readonly content?: Partial<MatrixTextMessageEvent["content"]>;
+  readonly contentType?: string;
+  readonly thumbnail?: () => Promise<Buffer>;
+}) {
+  const portals = new InMemoryPortalStore();
+  const clients = new FakeClientRegistry();
+  const client = new FakeTextClient();
+  const warnings: unknown[][] = [];
+  clients.addClient("@alice:localhost", "alice-login", client);
+  await portals.createPortal({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-threema:localhost",
+    threemaConversationId: "ECHOECHO",
+    conversationType: "direct"
+  });
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events: new InMemoryBridgeEventStore(),
+    portals,
+    logger: { warn: (...args: unknown[]) => void warnings.push(args) },
+    thumbnailTimeoutMs: 20,
+    downloadMatrixContent: () =>
+      Promise.resolve({ data: options.data, contentType: options.contentType ?? "application/octet-stream" }),
+    ...(options.thumbnail !== undefined && { downloadMatrixThumbnail: options.thumbnail })
+  });
+  const send = () =>
+    router.routeMatrixEvent({
+      eventId: "$image",
+      roomId: "!alice-threema:localhost",
+      sender: "@alice:localhost",
+      content: { msgtype: "m.image", body: "photo.jpg", url: "mxc://localhost/photo", ...options.content }
+    });
+  return { send, client, warnings, media: () => client.sentMedia[0]?.media };
+}
+
+void test("forwards thumbnail and dimensions with a Matrix image (#92)", async () => {
+  const thumbnail = jpegBytes(800, 533);
+  const image = await routeImage({
+    data: jpegBytes(2400, 1600),
+    content: { info: { mimetype: "image/jpeg", w: 1200, h: 800 } },
+    thumbnail: () => Promise.resolve(thumbnail)
+  });
+  await image.send();
+
+  assert.deepEqual(image.media()?.thumbnail, { mimeType: "image/jpeg", bytes: thumbnail });
+  assert.deepEqual(image.media()?.dimensions, { width: 1200, height: 800 });
+  assert.deepEqual(image.warnings, []);
+});
+
+void test("falls back to the size in the image bytes when the event dimensions are invalid (#92)", async () => {
+  for (const info of [
+    undefined,
+    { w: 0, h: 10 },
+    { w: 1.5, h: 10 },
+    { w: -1, h: 10 },
+    { w: "9" as never, h: 10 },
+    { w: 70000, h: 10 }
+  ]) {
+    const image = await routeImage({ data: pngBytes(640, 480), content: { ...(info && { info }) } });
+    await image.send();
+    assert.deepEqual(image.media()?.dimensions, { width: 640, height: 480 });
+  }
+});
+
+void test("swaps byte dimensions when the thumbnail shows an EXIF-rotated image (#92)", async () => {
+  const image = await routeImage({
+    data: jpegBytes(4000, 3000),
+    thumbnail: () => Promise.resolve(jpegBytes(600, 800))
+  });
+  await image.send();
+  assert.deepEqual(image.media()?.dimensions, { width: 3000, height: 4000 });
+});
+
+void test("sends the image without a thumbnail when fetching it fails, hangs or yields junk (#92)", async () => {
+  const cases: Record<string, () => Promise<Buffer>> = {
+    failure: () => Promise.reject(new Error("HTTP 404")),
+    timeout: () => new Promise(() => {}),
+    html: () => Promise.resolve(Buffer.from("<html></html>")),
+    webp: () => Promise.resolve(webpBytes),
+    "too many pixels": () => Promise.resolve(jpegBytes(801, 10)),
+    "too many bytes": () => Promise.resolve(Buffer.concat([jpegBytes(512, 512), Buffer.alloc(2 * 1024 * 1024)]))
+  };
+  for (const [name, thumbnail] of Object.entries(cases)) {
+    const image = await routeImage({ data: jpegBytes(2400, 1600), thumbnail });
+    await image.send();
+    assert.equal(image.client.sentMedia.length, 1, name);
+    assert.equal(image.media()?.thumbnail, undefined, name);
+    assert.deepEqual(image.media()?.dimensions, { width: 2400, height: 1600 }, name);
+    assert.equal(image.warnings.length, 1, name);
+  }
+});
+
+void test("corrects mislabelled, missing and image/jpg types from the image bytes (#92)", async () => {
+  const cases = [
+    { data: webpBytes, declared: "image/jpeg", expected: "image/webp" },
+    { data: pngBytes(1, 1), declared: undefined, expected: "image/png" },
+    { data: jpegBytes(1, 1), declared: "image/jpg", expected: "image/jpeg" },
+    // Bytes that contradict a JPEG, PNG, GIF or WebP label must not be sent under that label.
+    { data: heicBytes, declared: "image/jpeg", expected: "image/heic" },
+    { data: avifBytes, declared: "IMAGE/PNG", expected: "image/avif" },
+    { data: Buffer.from("img"), declared: "image/jpg", expected: "application/octet-stream" },
+    { data: Buffer.from("img"), declared: "image/webp", expected: "application/octet-stream" },
+    // Any other declared type is kept.
+    { data: heicBytes, declared: "image/heic", expected: "image/heic" },
+    { data: Buffer.from("img"), declared: "image/tiff", expected: "image/tiff" }
+  ];
+  for (const { data, declared, expected } of cases) {
+    const image = await routeImage({ data, content: { info: { ...(declared && { mimetype: declared }) } } });
+    await image.send();
+    assert.equal(image.media()?.mimeType, expected);
+    assert.equal(image.media()?.type, "image");
+  }
+});
+
+void test("adds a file extension only when the image name has none (#92)", async () => {
+  for (const [body, expected] of [
+    ["image", "image.jpg"],
+    ["", "image.jpg"],
+    ["v1.2 draft", "v1.2 draft.jpg"],
+    ["photo.JPEG", "photo.JPEG"]
+  ] as const) {
+    const image = await routeImage({ data: jpegBytes(1, 1), content: { body } });
+    await image.send();
+    assert.equal(image.media()?.fileName, expected);
+    assert.equal(image.media()?.caption, undefined);
+  }
+});
+
+void test("does not add an extension when the image format was not recognised (#92)", async () => {
+  for (const data of [heicBytes, Buffer.from("img")]) {
+    const image = await routeImage({ data, content: { body: "image", info: { mimetype: "image/jpeg" } } });
+    await image.send();
+    assert.equal(image.media()?.fileName, "image");
+  }
+});
+
+void test("rejects an HTML page sent as m.image (#92)", async () => {
+  const image = await routeImage({
+    data: Buffer.from("<!DOCTYPE html><html>502 Bad Gateway</html>"),
+    content: { info: { mimetype: "image/jpeg" } }
+  });
+  await assert.rejects(image.send(), { name: "MatrixMediaNotAnImageError" });
+  assert.equal(image.client.sentMedia.length, 0);
+});
+
+void test("still sends HEIC unchanged and does not request a thumbnail for it (#92)", async () => {
+  const image = await routeImage({
+    data: heicBytes,
+    content: { body: "IMG_1.HEIC", info: { mimetype: "image/heic" } },
+    thumbnail: () => assert.fail("must not be called")
+  });
+  await image.send();
+  assert.deepEqual(image.media(), {
+    type: "image",
+    mimeType: "image/heic",
+    fileName: "IMG_1.HEIC",
+    bytes: heicBytes
+  });
 });

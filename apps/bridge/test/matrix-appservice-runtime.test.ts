@@ -36,6 +36,7 @@ import type {
   StartPairingOptions,
   ThreemaBridgeClient
 } from "../src/threema/ThreemaBridgeClient.js";
+import { jpegBytes } from "./_image-fixtures.js";
 import { Request, type WeakEvent } from "matrix-appservice-bridge";
 
 class RecordingIntent implements MatrixAppServiceIntent {
@@ -577,7 +578,7 @@ void test("routes Matrix m.image events to Threema media sending", async () => {
       clients,
       events,
       portals,
-      downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("img"), contentType: "image/jpeg" })
+      downloadMatrixContent: () => Promise.resolve({ data: jpegBytes(4, 3), contentType: "image/jpeg" })
     })
   });
 
@@ -603,7 +604,8 @@ void test("routes Matrix m.image events to Threema media sending", async () => {
         type: "image",
         mimeType: "image/jpeg",
         fileName: "photo.jpg",
-        bytes: Buffer.from("img")
+        bytes: jpegBytes(4, 3),
+        dimensions: { width: 4, height: 3 }
       }
     }
   ]);
