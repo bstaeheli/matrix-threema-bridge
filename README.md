@@ -1,6 +1,6 @@
 # Matrix Threema Bridge
 
-[![Matrix](https://img.shields.io/matrix/matrix-threema-bridge%3Amatrix.org?label=Chat%20on%20Matrix&style=social)](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
+[![Chat on Matrix](https://raster.shields.io/matrix/matrix-threema-bridge%3Amatrix.org?label=Chat%20on%20Matrix&logo=matrix)](https://matrix.to/#/#matrix-threema-bridge:matrix.org)
 
 A headless, multi-user Matrix Application Service bridge for Threema, built on top of the
 official [`threema-desktop`](https://github.com/threema-ch/threema-desktop) codebase. It
