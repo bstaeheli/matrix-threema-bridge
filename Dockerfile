@@ -4,14 +4,14 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Build
 # ---------------------------------------------------------------------------
-FROM node:22.17.0-bookworm-slim AS builder
+FROM node:24.22.1-bookworm-slim AS builder
 
 RUN corepack enable && corepack prepare pnpm@10.34.6 --activate
 
 # The vendored Threema Desktop workspace pins its own package manager (packageManager:
-# pnpm@11.15.1, engineStrict, pmOnFail: error) and no longer ships an .npmrc. Its install must
+# pnpm@11.26.0, engineStrict, pmOnFail: error) and no longer ships an .npmrc. Its install must
 # run with exactly that pnpm version; the bridge workspace root stays on its own pnpm.
-ARG VENDOR_PNPM_VERSION=11.15.1
+ARG VENDOR_PNPM_VERSION=11.26.0
 
 WORKDIR /build
 
@@ -76,7 +76,7 @@ RUN pnpm build:bridge
 # ---------------------------------------------------------------------------
 # Stage 2: Production runtime
 # ---------------------------------------------------------------------------
-FROM node:22.17.0-bookworm-slim AS runtime
+FROM node:24.22.1-bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -85,7 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN corepack enable && corepack prepare pnpm@10.34.6 --activate
 
 # See the builder stage: the vendor workspace is installed with upstream's pinned pnpm.
-ARG VENDOR_PNPM_VERSION=11.15.1
+ARG VENDOR_PNPM_VERSION=11.26.0
 
 WORKDIR /app
 

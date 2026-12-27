@@ -7,7 +7,8 @@
 #   - push tag v*                  -> test, then build + push :X.Y.Z, :X.Y, :latest
 #
 # Prerequisites (see docs/RELEASING.md):
-#   - A Forgejo runner matching `runs-on` below (label `node-22`). The test job
+#   - A Forgejo runner matching `runs-on` below (label `node-22`; the label picks the
+#     runner job image, the Node version used comes from NODE_VERSION via setup-node). The test job
 #     runs in a Node image; the image job overrides its container to Forgejo's
 #     docker:cli and gets a Docker daemon from a privileged `dind` service, so
 #     the runner must allow privileged service containers.
@@ -30,10 +31,10 @@ on:
 
 env:
   IMAGE: codeberg.org/bstaeheli/matrix-threema-bridge
-  NODE_VERSION: "22.17.0"
+  NODE_VERSION: "24.22.1"
   PNPM_VERSION: "10.34.6"
   # pnpm version for the vendored Threema Desktop workspace (its packageManager field).
-  VENDOR_PNPM_VERSION: "11.15.1"
+  VENDOR_PNPM_VERSION: "11.26.0"
   NO_UPDATE_NOTIFIER: "1"
 
 jobs:

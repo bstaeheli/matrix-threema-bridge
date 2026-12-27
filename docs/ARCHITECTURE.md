@@ -36,7 +36,7 @@ The bridge needs a stable server process, not a desktop shell.
 
 Threema Desktop is already structured in a way that suggests a headless integration may be possible:
 
-- The project is a Node.js 22 / TypeScript / Rust / WASM monorepo.
+- The project is a Node.js 24 / TypeScript / Rust / WASM monorepo.
 - The Electron app is under `apps/desktop`.
 - Shared packages are under `packages`.
 - `packages/libthreema-wasm` contains the WASM integration for Threema protocol functionality.

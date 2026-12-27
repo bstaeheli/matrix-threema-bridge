@@ -82,14 +82,14 @@ done.
 
 ## Upstream Threema Desktop dependencies
 
-`vendor/threema-desktop` (pinned to upstream tag `v2.0-beta66`) is its own pnpm workspace and
-declares its own package manager (`pnpm@11.15.1`, `engineStrict: true`, Node.js `22.17.0`). The
+`vendor/threema-desktop` (pinned to upstream tag `v2.0-beta68`) is its own pnpm workspace and
+declares its own package manager (`pnpm@11.26.0`, `engineStrict: true`, Node.js `24.22.1`). The
 repository root stays on pnpm 10; only the vendor install uses pnpm 11, run through `npx`:
 
 ```sh
 cd vendor/threema-desktop
-npx --yes pnpm@11.15.1 install --frozen-lockfile --ignore-scripts
-npx --yes pnpm@11.15.1 rebuild -r argon2 better-sqlcipher   # native addons used by the backend
+npx --yes pnpm@11.26.0 install --frozen-lockfile --ignore-scripts
+npx --yes pnpm@11.26.0 rebuild -r argon2 better-sqlcipher   # native addons used by the backend
 ```
 
 Upstream no longer ships an `.npmrc`; build-script permissions come from `allowBuilds` in its

@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-runtime-source.mjs",
@@ -15,18 +15,19 @@
   },
   "dependencies": {
     "esbuild": "^0.28.2",
-    "matrix-appservice-bridge": "^11.2.0",
+    "matrix-appservice-bridge": "^12.0.1",
     "pg": "^8.23.1",
     "pino": "^10.4.0",
     "qrcode": "^1.5.4",
     "yaml": "^2.9.1",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.20.5",
+    "@types/express": "^4.17.25",
+    "@types/node": "^24.19.5",
     "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3"
   }
 }

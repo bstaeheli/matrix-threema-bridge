@@ -679,6 +679,7 @@ void test("creates a Matrix AppService registration template for bridge bot and 
     url: "http://bridge:29335",
     sender_localpart: "threemabridge",
     rate_limited: false,
+    receive_ephemeral: true,
     "de.sorunome.msc2409.push_ephemeral": true,
     namespaces: {
       users: [
@@ -692,6 +693,15 @@ void test("creates a Matrix AppService registration template for bridge bot and 
     }
   });
   assert.match(createMatrixAppServiceRegistrationYaml(registrationFromOptions()), /sender_localpart: threemabridge/);
+});
+
+void test("emits both the stable and the MSC2409 ephemeral keys, and disables both when pushEphemeral is false", () => {
+  const registration = createMatrixAppServiceRegistration({ ...registrationFromOptions(), pushEphemeral: false });
+  assert.equal(registration.receive_ephemeral, false);
+  assert.equal(registration["de.sorunome.msc2409.push_ephemeral"], false);
+  const yaml = createMatrixAppServiceRegistrationYaml(registrationFromOptions());
+  assert.match(yaml, /^receive_ephemeral: true$/m);
+  assert.match(yaml, /^de\.sorunome\.msc2409\.push_ephemeral: true$/m);
 });
 
 void test("anchors the AppService namespaces to the homeserver domain (SEC-04)", () => {

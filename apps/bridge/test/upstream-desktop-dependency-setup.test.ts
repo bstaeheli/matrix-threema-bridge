@@ -20,9 +20,9 @@ void test("reports a safe upstream Desktop dependency setup command and prerequi
 
     const report = await inspectUpstreamDesktopDependencySetup(upstreamRoot);
 
-    assert.equal(report.packageManager, "pnpm@11.15.1");
+    assert.equal(report.packageManager, "pnpm@11.26.0");
     assert.equal(report.packageManagerName, "pnpm");
-    assert.equal(report.packageManagerVersion, "11.15.1");
+    assert.equal(report.packageManagerVersion, "11.26.0");
     assert.equal(report.expectedNodeVersion, process.versions.node);
     assert.equal(report.nodeVersionMatches, true);
     assert.equal(report.lockfilePresent, true);
@@ -35,7 +35,7 @@ void test("reports a safe upstream Desktop dependency setup command and prerequi
     assert.equal(report.wasmBuildOutputPresent, true);
     assert.equal(report.npxExecutableAvailable, report.npxExecutableVersion !== undefined);
     assert.equal(report.packageManagerRunnerAvailable, report.pnpmExecutableMatches || report.npxExecutableAvailable);
-    assert.match(report.installCommand ?? "", /^npx --yes pnpm@11\.15\.1 install --dir .+ --frozen-lockfile$/);
+    assert.match(report.installCommand ?? "", /^npx --yes pnpm@11\.26\.0 install --dir .+ --frozen-lockfile$/);
     assert.doesNotMatch(report.blockers.join(" "), /pnpm-lock/);
   } finally {
     await rm(upstreamRoot, { recursive: true, force: true });
@@ -56,7 +56,7 @@ void test("blocks unsafe upstream dependency installation when the checkout or t
 
   try {
     await writeDependencySetupFixture(upstreamRoot, {
-      nodeVersion: "22.17.0",
+      nodeVersion: "24.22.1",
       includeLockfile: false,
       includeWasmOutput: false
     });
@@ -64,10 +64,10 @@ void test("blocks unsafe upstream dependency installation when the checkout or t
     const report = await inspectUpstreamDesktopDependencySetup(upstreamRoot);
 
     assert.equal(report.lockfilePresent, false);
-    assert.equal(report.nodeVersionMatches, process.versions.node === "22.17.0");
+    assert.equal(report.nodeVersionMatches, process.versions.node === "24.22.1");
     assert.match(report.blockers.join(" "), /pnpm-lock\.yaml/);
-    if (process.versions.node !== "22.17.0") {
-      assert.match(report.blockers.join(" "), /upstream requires 22\.17\.0/);
+    if (process.versions.node !== "24.22.1") {
+      assert.match(report.blockers.join(" "), /upstream requires 24\.22\.1/);
     }
     if (!report.rustcAvailable || !report.cargoAvailable) {
       assert.match(report.blockers.join(" "), /Rust\/Cargo/);
@@ -92,7 +92,7 @@ async function writeDependencySetupFixture(
       "package.json",
       JSON.stringify(
         {
-          packageManager: "pnpm@11.15.1",
+          packageManager: "pnpm@11.26.0",
           engines: { node: options.nodeVersion }
         },
         null,

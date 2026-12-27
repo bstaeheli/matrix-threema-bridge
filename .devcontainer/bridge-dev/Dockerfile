@@ -1,4 +1,4 @@
-FROM node:22.17.0-bookworm
+FROM node:24.22.1-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV RUSTUP_HOME=/usr/local/rustup
