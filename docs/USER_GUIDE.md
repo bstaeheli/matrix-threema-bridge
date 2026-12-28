@@ -23,7 +23,8 @@ Threema Desktop. Your phone remains the primary device.
 
 The app's list of linked devices shows the bridge as "Matrix-Bridge" with the bridge version and the
 name of your homeserver. If you remove it there, the bridge stops the session and tells you in the
-management room. Send `!threema pair` to link it again; your rooms and messages stay.
+management room. `!threema status` shows it too. Send `!threema pair` to link it again; your rooms and
+messages stay.
 
 ## What to expect after pairing
 
@@ -31,6 +32,18 @@ management room. Send `!threema pair` to link it again; your rooms and messages 
 - Messages bridge **both directions**: text and media (images, video, audio, files) with
   captions, plus reactions and read receipts.
 - Messages your contacts sent while the bridge was offline are backfilled on restart.
+
+### What you do on your own phone
+
+Messages, reactions and read receipts that you make in the Threema app on your own phone appear in
+Matrix only if **double puppeting** is enabled. Without it, they are missing in the portal rooms, and
+you have to accept the invitation to each new portal room yourself. Everything your contacts send, and
+everything you send from Matrix, works either way.
+
+`!threema status` shows whether it is on ("Double puppeting: enabled" or "disabled"). Only the
+administrator of the bridge can enable it, for all users at once: see
+[Double puppeting](DEPLOYMENT.md#optional-double-puppeting) for Docker Compose. With the Ansible
+playbook, it is the [Appservice Double Puppet service](DEPLOYMENT-MDAD.md#double-puppeting).
 
 See [FEATURES.md](FEATURES.md) for the full capability matrix and current limitations.
 

@@ -51,7 +51,7 @@ for all variables.
 
 ### Double puppeting
 
-Double puppeting mirrors your own Threema-app reactions/reads into Matrix under your real account
+Double puppeting mirrors your own Threema-app messages/reactions/reads into Matrix under your real account
 and auto-joins you into portals/spaces (instead of only inviting). It is off by default and every
 piece of it is best-effort — leaving it disabled, or misconfiguring it, changes nothing about the
 bridge's normal operation. See [FEATURES.md](FEATURES.md) and

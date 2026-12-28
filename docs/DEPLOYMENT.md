@@ -165,6 +165,49 @@ Pairing and usage are covered in the **[User Guide](USER_GUIDE.md)**: DM `@three
 send `!threema pair`, and scan the QR code from Threema → Settings → Threema 2.0 for Desktop
 (Beta) → Add device.
 
+## Optional: double puppeting
+
+Without double puppeting, messages, reactions and read receipts that users make in the Threema app on
+their own phone do not appear in Matrix. With it, the bridge sends them under the user's own Matrix
+account and joins the user to new portal rooms. It is off by default and applies to all users of the
+bridge. [FEATURES.md](FEATURES.md#bridged-content) lists what is not covered.
+
+It needs a second AppService registration on your homeserver. If you already have one for other
+bridges (for example mautrix), use its `as_token` and continue with step 3.
+
+1. Create `doublepuppet.yaml`. Generate the three random values with `openssl rand -hex 32`:
+
+   ```yaml
+   id: doublepuppet
+   url: null # the homeserver sends nothing to this AppService
+   as_token: "<random value 1>"
+   hs_token: "<random value 2>"
+   sender_localpart: "<random value 3>"
+   rate_limited: false
+   namespaces:
+     users:
+       - regex: '@.*:example\.com' # your server_name
+         exclusive: false
+   ```
+
+2. Register it in the same way as in [Step 5](#step-5-register-the-appservice-with-your-homeserver),
+   in addition to the `registration.yaml` of the bridge, and restart the homeserver. The homeserver must
+   support the login type `m.login.application_service`.
+3. Add this to `config/config.yaml` and restart the bridge:
+
+   ```yaml
+   double_puppet:
+     enabled: true
+     as_token: "<random value 1>" # the as_token from doublepuppet.yaml, not the one of the bridge
+   ```
+
+`!threema status` then shows "Double puppeting: enabled". This only tells that it is configured: if the
+homeserver refuses the login, the bridge logs `Double-puppet token mint failed` and works as before,
+without double puppeting. Fix the registration and restart the bridge.
+
+> With this `as_token`, one can log in as any user of your homeserver. Protect both files like
+> `registration.yaml`.
+
 ## Updating the bridge
 
 ```bash

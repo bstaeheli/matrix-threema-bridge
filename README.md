@@ -8,7 +8,9 @@ reuses Threema Desktop's pairing, protocol, cryptography, and storage, and layer
 AppService on top — no reverse-engineering, no custom Threema protocol implementation.
 
 Each Matrix user links their own Threema identity as a secondary device, and chats bridge
-both directions: text, media, reactions, and read receipts, for 1:1s and groups.
+both directions: text, media, reactions, and read receipts, for 1:1s and groups. What you send, react
+to or read on your own phone appears in Matrix only with
+[double puppeting](./docs/DEPLOYMENT.md#optional-double-puppeting) enabled.
 
 ## Documentation
 
