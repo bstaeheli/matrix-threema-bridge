@@ -1,5 +1,6 @@
 import { access, constants, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import type { Logger } from "pino";
 
 const { R_OK, W_OK, X_OK } = constants;
 
@@ -35,14 +36,17 @@ export async function assertProfileLoadable(profileDir: string): Promise<void> {
 /**
  * Rejects unless the whole profile can be replaced or deleted. Deleting a file only needs write access
  * to its directory, so without this check a profile that is merely unreadable could be destroyed, and
- * a recursive delete could stop halfway. A missing profile passes if it could be created.
+ * a recursive delete could stop halfway. A missing profile passes if it could be created. Leftovers of
+ * an interrupted pairing count too, because they are deleted together with the profile.
  */
 export async function assertProfileReplaceable(profileDir: string): Promise<void> {
   const profilesRoot = path.dirname(profileDir);
   await explainNoAccess(profileDir, async () => {
     await mkdir(profilesRoot, { recursive: true });
     await access(profilesRoot, W_OK | X_OK);
-    if (await exists(profileDir)) await assertTreeAccessible(profileDir);
+    for (const dir of profileDirs(profileDir)) {
+      if (await exists(dir)) await assertTreeAccessible(dir);
+    }
   });
 }
 
@@ -68,22 +72,62 @@ export function replacedProfileDir(profileDir: string): string {
   return `${profileDir}.replaced`;
 }
 
+/** Every directory that can hold key material of this profile. */
+export function profileDirs(profileDir: string): readonly string[] {
+  return [profileDir, pairingProfileDir(profileDir), replacedProfileDir(profileDir)];
+}
+
+/**
+ * Empties the place for a new pairing. The replaced profile must go first: as long as it exists,
+ * {@link recoverProfile} takes the pairing directory for a complete profile.
+ */
+export async function preparePairing(profileDir: string, logger?: Pick<Logger, "warn">): Promise<string> {
+  await assertProfileReplaceable(profileDir);
+  await recoverProfile(profileDir, logger);
+  await rm(replacedProfileDir(profileDir), { recursive: true, force: true });
+  const pairingDir = pairingProfileDir(profileDir);
+  await rm(pairingDir, { recursive: true, force: true });
+  await mkdir(pairingDir);
+  return pairingDir;
+}
+
 /**
  * Puts the newly paired profile in place of the old one, which is moved aside but not deleted yet.
  * Only call this once the pairing process has exited: it uses the files by path.
  */
 export async function activatePairedProfile(profileDir: string): Promise<void> {
-  const replacedDir = replacedProfileDir(profileDir);
-  await rm(replacedDir, { recursive: true, force: true });
-  if (await exists(profileDir)) await rename(profileDir, replacedDir);
-  await rename(pairingProfileDir(profileDir), profileDir);
+  try {
+    if (await exists(profileDir)) await rename(profileDir, replacedProfileDir(profileDir));
+    await rename(pairingProfileDir(profileDir), profileDir);
+  } catch (error) {
+    const pairAgain = "Fix the cause, remove the new device in the Threema app and pair again.";
+    let advice = `No profile is in use. ${pairAgain}`;
+    if (await exists(profileDir)) {
+      advice = `The previous profile is still in use. ${pairAgain}`;
+    } else if (await exists(replacedProfileDir(profileDir))) {
+      advice = "No profile is in use right now. Fix the cause and restart the bridge, which then finishes the change.";
+    }
+    throw new Error(
+      `Threema has already linked the new device, but its profile could not be put in place: ` +
+        `${(error as Error).message}. ${advice}`,
+      { cause: error }
+    );
+  }
 }
 
-/** Deletes a profile, including anything that an interrupted pairing left next to it. */
-export async function deleteProfile(profileDir: string): Promise<void> {
-  for (const dir of [profileDir, pairingProfileDir(profileDir), replacedProfileDir(profileDir)]) {
-    await rm(dir, { recursive: true, force: true });
-  }
+/**
+ * Finishes an {@link activatePairedProfile} that was interrupted between its two renames. Only then is
+ * the profile missing while the replaced one exists, so a pairing directory found next to it is complete.
+ */
+export async function recoverProfile(profileDir: string, logger?: Pick<Logger, "warn">): Promise<void> {
+  await explainNoAccess(profileDir, async () => {
+    const replacedDir = replacedProfileDir(profileDir);
+    if ((await exists(profileDir)) || !(await exists(replacedDir))) return;
+    const pairingDir = pairingProfileDir(profileDir);
+    const source = (await exists(pairingDir)) ? pairingDir : replacedDir;
+    await rename(source, profileDir);
+    logger?.warn({ profileDir, source }, "Recovered a Threema profile after an interrupted pairing");
+  });
 }
 
 /** Does not follow a symlink, so a dangling one counts as existing. */

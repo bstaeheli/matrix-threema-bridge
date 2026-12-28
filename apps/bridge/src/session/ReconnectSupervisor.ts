@@ -1,4 +1,5 @@
 import type { Logger } from "pino";
+import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
 
 export interface ReconnectTarget {
   readonly ownerMatrixUserId: string;
@@ -97,7 +98,11 @@ export class ReconnectSupervisor {
     this.#entries.clear();
   }
 
-  #schedule(target: ReconnectTarget, entry: ReconnectEntry): void {
+  #schedule(
+    target: ReconnectTarget,
+    entry: ReconnectEntry,
+    delay = Math.min(this.#baseDelayMs * 2 ** entry.attempts, this.#maxDelayMs)
+  ): void {
     if (entry.attempts >= this.#maxAttempts) {
       this.#logger?.error(
         { loginId: target.loginId, attempts: entry.attempts },
@@ -107,7 +112,6 @@ export class ReconnectSupervisor {
       return;
     }
 
-    const delay = Math.min(this.#baseDelayMs * 2 ** entry.attempts, this.#maxDelayMs);
     this.#logger?.warn(
       { loginId: target.loginId, attempt: entry.attempts + 1, delayMs: delay },
       "Scheduling Threema session reconnect"
@@ -127,6 +131,11 @@ export class ReconnectSupervisor {
       this.#logger?.info({ loginId: target.loginId }, "Reconnected Threema session");
     } catch (err) {
       entry.inFlight = false;
+      if (err instanceof PairingInProgressError) {
+        // Not a failed attempt: the old profile is still good if the pairing fails.
+        this.#schedule(target, entry, this.#maxDelayMs);
+        return;
+      }
       entry.attempts += 1;
       this.#logger?.error(
         { err, loginId: target.loginId, attempts: entry.attempts },

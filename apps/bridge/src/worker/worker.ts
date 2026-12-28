@@ -294,6 +294,7 @@ async function bootstrap(): Promise<void> {
   const client = new ThreemaDesktopAdapter({
     profileDir,
     loginId,
+    logger,
     backendHost,
     onIncomingMessage: (msg) => {
       send({ kind: "event", type: "incomingMessage", event: msg });

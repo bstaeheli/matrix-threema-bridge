@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
+import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 
 // ---------------------------------------------------------------------------
 // FakeClock — a controllable timer source. setTimeout records the callback and
@@ -104,6 +105,30 @@ void test("repeated failures back off exponentially (capped) then give up at max
   assert.deepEqual(observedDelays, [10, 20, 40, 50]);
   assert.equal(attempts, 4, "reconnect attempted exactly maxAttempts times");
   assert.equal(clock.pending.length, 0, "after giving up nothing remains scheduled");
+});
+
+void test("attempts during a pairing do not count", async () => {
+  const clock = new FakeClock();
+  let pairing = true;
+  let reconnected = false;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => {
+      if (pairing) return Promise.reject(new PairingInProgressError("login-1"));
+      reconnected = true;
+      return Promise.resolve();
+    },
+    baseDelayMs: 10,
+    maxDelayMs: 1_000,
+    maxAttempts: 2,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  supervisor.notifyConnectionLost(TARGET);
+  for (let i = 0; i < 5; i++) await clock.fireNext();
+  assert.equal(clock.pending[0]!.delay, 1_000);
+  pairing = false;
+  await clock.fireNext();
+  assert.equal(reconnected, true);
 });
 
 void test("coalesces multiple loss notifications while a reconnect is pending", async () => {

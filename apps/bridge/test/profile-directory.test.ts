@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import { ThreemaDesktopAdapter } from "../src/threema/ThreemaDesktopAdapter.js";
+import { activatePairedProfile } from "../src/threema/profileDirectory.js";
 import { ChildWorkerClient } from "../src/worker/ChildWorkerClient.js";
 
 // To the bridge, files of another uid look like files without permissions. Root ignores file modes.
@@ -163,5 +164,97 @@ void test("unpair keeps the profile if the login cannot be deleted", async () =>
     const sessions = new BridgeSessionManager({ logins, clientFactory: () => assert.fail("not used") });
     await assert.rejects(sessions.unpairUser(owner), /database is down/);
     assert.deepEqual(await files(), before);
+  });
+});
+
+for (const suffix of [".pairing", ".replaced"]) {
+  void test(`a "${suffix}" directory without access stops pairing and unpairing`, options, async () => {
+    await withProfile(async ({ profileDir, files, load, pair, unpair, hasLogin }) => {
+      await mkdir(`${profileDir}${suffix}`);
+      await writeFile(path.join(`${profileDir}${suffix}`, "key"), "other");
+      const before = await files();
+      await chmod(`${profileDir}${suffix}`, 0o000);
+      try {
+        assert.equal(await load(), true);
+        await assert.rejects(pair(), noAccess);
+        await assert.rejects(unpair(), noAccess);
+      } finally {
+        await chmod(`${profileDir}${suffix}`, 0o700);
+      }
+      assert.deepEqual(await files(), before);
+      assert.equal(await hasLogin(), true);
+    });
+  });
+}
+
+for (const paired of [true, false]) {
+  const expected = paired ? "new" : "old";
+  for (const next of ["load", "pair"] as const) {
+    void test(`an interrupted swap is recovered to the ${expected} profile by the next ${next}`, async () => {
+      await withProfile(async (context) => {
+        const { root, profileDir } = context;
+        const key = path.join("data", "keystorage.bin");
+        await writeFile(path.join(profileDir, key), "old");
+        await rename(profileDir, `${profileDir}.replaced`);
+        if (paired) {
+          await mkdir(path.join(`${profileDir}.pairing`, "data"), { recursive: true });
+          await writeFile(path.join(`${profileDir}.pairing`, key), "new");
+        }
+        await context[next]();
+        assert.equal(await readFile(path.join(profileDir, key), "utf8"), expected);
+        if (next === "pair") {
+          // The new attempt is incomplete now. Without the replaced profile it cannot be taken for a complete one.
+          const name = path.basename(profileDir);
+          assert.deepEqual((await readdir(root)).sort(), [name, `${name}.pairing`]);
+          assert.deepEqual(await readdir(`${profileDir}.pairing`), []);
+          await rm(profileDir, { recursive: true });
+          assert.equal(await context.load(), false);
+        }
+      });
+    });
+  }
+}
+
+void test("a failed swap says which profile is in use and what to do", options, async () => {
+  await withProfile(async ({ root, profileDir }) => {
+    await mkdir(`${profileDir}.pairing`);
+    await chmod(root, 0o500);
+    try {
+      await assert.rejects(
+        activatePairedProfile(profileDir),
+        /already linked the new device.*EACCES.*previous profile is still in use.*remove the new device.*pair again/
+      );
+    } finally {
+      await chmod(root, 0o700);
+    }
+    await rm(`${profileDir}.pairing`, { recursive: true });
+    await assert.rejects(activatePairedProfile(profileDir), /No profile is in use right now.*restart the bridge/);
+    await rm(`${profileDir}.replaced`, { recursive: true });
+    await assert.rejects(activatePairedProfile(profileDir), /No profile is in use\. .*pair again/);
+  });
+});
+
+void test("unpair logs and reports files that it could not delete", options, async () => {
+  await withProfile(async ({ root, profileDir }) => {
+    const logins = new InMemoryUserLoginStore({ profileRoot: root });
+    await logins.createUserLogin({ ownerMatrixUserId: owner });
+    const logged: unknown[] = [];
+    const sessions = new BridgeSessionManager({
+      logins,
+      clientFactory: () => assert.fail("not used"),
+      logger: { error: (details: unknown) => void logged.push(details) }
+    });
+    // The access is lost after the check.
+    const deleteUserLogin = logins.deleteUserLogin.bind(logins);
+    logins.deleteUserLogin = async (loginId) => {
+      await chmod(root, 0o500);
+      return await deleteUserLogin(loginId);
+    };
+    try {
+      await assert.rejects(sessions.unpairUser(owner), new RegExp(`login was removed.*${path.basename(profileDir)}`));
+    } finally {
+      await chmod(root, 0o700);
+    }
+    assert.equal((logged[0] as { dir: string }).dir, profileDir);
   });
 });

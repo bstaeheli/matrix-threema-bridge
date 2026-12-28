@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 import type {
   IncomingThreemaMessageEvent,
   IncomingThreemaReactionEvent,
@@ -576,6 +578,7 @@ void test("startPairing: replaces the old profile only after a successful pairin
     // A reconnect creates a new client for the same profile.
     const reconnect = makeClient({ profileDir });
     await assert.rejects(reconnect.client.loadExistingIdentity({ keyStoragePassword: "pw" }), /pairing is in progress/);
+    await assert.rejects(reconnect.client.hasIdentity(), PairingInProgressError);
     await assert.rejects(reconnect.client.startPairing({ keyStoragePassword: "pw" }), /already running/);
     assert.equal(reconnect.spawnedParams.length, 0);
     // The worker writes the new profile next to the old one.
@@ -605,6 +608,47 @@ void test("startPairing: replaces the old profile only after a successful pairin
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+void test("startPairing: a failure before the pairing starts does not delete a complete new profile", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "bridge-profiles-"));
+  const profileDir = path.join(root, "login");
+  try {
+    // Left behind by a stop between the two renames of a successful pairing.
+    await mkdir(`${profileDir}.pairing`);
+    await writeFile(path.join(`${profileDir}.pairing`, "key"), "new");
+    await mkdir(`${profileDir}.replaced`);
+    const { client, fakeChild } = makeClient({ profileDir });
+    const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+    fakeChild.emit("exit", 1, null);
+    await assert.rejects(pairPromise);
+    assert.equal(await readFile(path.join(profileDir, "key"), "utf8"), "new");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+void test("startPairing: a timeout escalates to SIGKILL and blocks until the child is gone", async () => {
+  const { client, fakeChild } = makeClient({ pairingTimeoutMs: 10, killGraceMs: 20 });
+  const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+  pairPromise.catch(() => {});
+  await sleep(100);
+  assert.deepEqual(fakeChild.killSignals, ["SIGTERM", "SIGKILL"]);
+  await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), /already running/);
+  fakeChild.emit("exit", null, "SIGKILL");
+  await assert.rejects(pairPromise, /timed out/);
+});
+
+void test("startPairing: an error event ends the pairing only when the child is gone", async () => {
+  const { client, fakeChild } = makeClient();
+  const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+  pairPromise.catch(() => {});
+  fakeChild.emit("error", new Error("channel error"));
+  await sleep(10);
+  assert.deepEqual(fakeChild.killSignals, ["SIGTERM"]);
+  await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), /already running/);
+  fakeChild.emit("exit", null, "SIGTERM");
+  await assert.rejects(pairPromise, /channel error/);
 });
 
 void test("startPairing: rejects on a fatal event from the pairing child", async () => {

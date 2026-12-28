@@ -1,3 +1,5 @@
+import type { Logger } from "pino";
+
 export type ReactionAction = "apply" | "withdraw";
 
 export interface ThreemaBridgeClient {
@@ -187,6 +189,7 @@ export interface IncomingThreemaOwnReadReceiptEvent {
 }
 
 export interface ThreemaDesktopAdapterOptions {
+  readonly logger?: Pick<Logger, "warn">;
   readonly profileDir: string;
   readonly ownerMatrixUserId?: string;
   readonly loginId?: string;
@@ -336,6 +339,14 @@ export interface PairingQrCode {
   readonly payload: string;
   readonly svg: string;
   readonly terminal: string;
+}
+
+/** The profile cannot be loaded now, but the attempt says nothing about its state. */
+export class PairingInProgressError extends Error {
+  public constructor(loginId: string) {
+    super(`Threema pairing is in progress for loginId=${loginId}`);
+    this.name = "PairingInProgressError";
+  }
 }
 
 export class NoThreemaIdentityError extends Error {

@@ -33,6 +33,7 @@ import {
   activatePairedProfile,
   assertProfileLoadable,
   pairingProfileDir,
+  recoverProfile,
   replacedProfileDir
 } from "../threema/profileDirectory.js";
 import type {
@@ -51,6 +52,7 @@ import type {
   StartPairingCommand,
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
+import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -270,6 +272,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
+    if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
+      throw new PairingInProgressError(this.#loginId);
+    }
+    await recoverProfile(this.#profileDir, this.#logger);
     await assertProfileLoadable(this.#profileDir);
     for (const segments of KEY_STORAGE_PATHS) {
       if (await fileExists(path.join(this.#profileDir, ...segments))) {
@@ -295,7 +301,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     }
 
     if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
-      return Promise.reject(new Error(`ChildWorkerClient: pairing is in progress for loginId=${this.#loginId}.`));
+      return Promise.reject(new PairingInProgressError(this.#loginId));
     }
 
     // The password travels ONLY via the child's environment variable.
@@ -668,10 +674,12 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         endpoint.dispose();
         resolveExit();
       });
+      // The child may still be alive (e.g. a failed IPC send), and then it still writes to the profile.
       child.on("error", (err) => {
-        fatalError = err;
         endpoint.dispose();
-        resolveExit();
+        if (fatalError !== undefined) return;
+        fatalError = err;
+        void this.#terminateChild(child).then(resolveExit);
       });
     });
 
@@ -680,7 +688,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         fatalError = new Error(
           `ChildWorkerClient: pairing for loginId=${this.#loginId} timed out after ${this.#pairingTimeoutMs}ms`
         );
-        child.kill("SIGTERM");
+        void this.#terminateChild(child);
       }, this.#pairingTimeoutMs);
 
       try {
@@ -690,7 +698,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         } catch (err) {
           // Pairing failed or the child died mid-pairing — make sure it is gone.
           await exited;
-          await this.#removeProfileCopy(pairingProfileDir(this.#profileDir));
+          await this.#discardFailedPairing();
           throw fatalError ?? (err instanceof Error ? err : new Error(String(err)));
         }
 
@@ -710,6 +718,17 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  /** Recovers first: if the pairing failed before it started, the directory can be a complete profile. */
+  async #discardFailedPairing(): Promise<void> {
+    try {
+      await recoverProfile(this.#profileDir, this.#logger);
+    } catch (err) {
+      this.#logger?.warn({ err }, "Could not recover the Threema profile");
+      return;
+    }
+    await this.#removeProfileCopy(pairingProfileDir(this.#profileDir));
+  }
 
   /** Best-effort: it must not change the pairing result. The next pairing or unpairing tries again. */
   async #removeProfileCopy(dir: string): Promise<void> {
