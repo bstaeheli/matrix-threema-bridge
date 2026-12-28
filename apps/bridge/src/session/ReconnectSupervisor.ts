@@ -20,6 +20,8 @@ export interface ReconnectSupervisorOptions {
   readonly maxDelayMs?: number;
   /** Give up after this many consecutive failed attempts. Default 10. */
   readonly maxAttempts?: number;
+  /** Called once when the attempts are used up and the login stays offline. */
+  readonly onGiveUp?: (target: ReconnectTarget) => void;
   readonly logger?: Logger;
   // Injectable timers for deterministic testing.
   readonly setTimeoutFn?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -55,6 +57,7 @@ export class ReconnectSupervisor {
   readonly #baseDelayMs: number;
   readonly #maxDelayMs: number;
   readonly #maxAttempts: number;
+  readonly #onGiveUp: ((target: ReconnectTarget) => void) | undefined;
   readonly #logger: Logger | undefined;
   readonly #setTimeout: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly #clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
@@ -66,6 +69,7 @@ export class ReconnectSupervisor {
     this.#baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
     this.#maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
     this.#maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    this.#onGiveUp = options.onGiveUp;
     this.#logger = options.logger;
     this.#setTimeout = options.setTimeoutFn ?? ((cb, ms) => setTimeout(cb, ms));
     this.#clearTimeout = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
@@ -129,6 +133,7 @@ export class ReconnectSupervisor {
         "Giving up reconnecting Threema session after exhausting retries"
       );
       this.#entries.delete(target.loginId);
+      this.#onGiveUp?.(target);
       return;
     }
 

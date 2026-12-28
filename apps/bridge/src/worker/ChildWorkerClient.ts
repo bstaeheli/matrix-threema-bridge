@@ -158,6 +158,8 @@ export interface ChildWorkerClientOptions {
   readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
+  /** Management command prefix for messages to the user. Default `!threema`. */
+  readonly commandPrefix?: string;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
   readonly pairingTimeoutMs?: number;
@@ -231,6 +233,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onOwnReadReceipt: ((receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
+  readonly #commandPrefix: string;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
   readonly #pairingTimeoutMs: number;
@@ -260,6 +263,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onOwnReadReceipt = options.onOwnReadReceipt;
     this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
+    this.#commandPrefix = options.commandPrefix ?? "!threema";
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
@@ -761,9 +765,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   #notLoadedError(): Error {
-    return new Error(
-      `ChildWorkerClient: no active session for loginId=${this.#loginId}. Call loadExistingIdentity first.`
-    );
+    // Shown to the user in the room of the message that could not be sent.
+    return new Error(`Your Threema session is not active. Send \`${this.#commandPrefix} status\` to see why.`);
   }
 
   #clearChildState(): void {

@@ -1,8 +1,13 @@
-import type { Logger } from "pino";
-import type { ManagementMessenger } from "../management/ManagementCommandHandler.js";
-import type { ManagementRoomManager } from "../matrix/ManagementRoomManager.js";
 import type { BridgeSessionManager } from "./BridgeSessionManager.js";
-import type { ReconnectSupervisor, ReconnectTarget } from "./ReconnectSupervisor.js";
+import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
+import { sendSessionDownNotice, type SessionNoticeOptions } from "./sessionNotice.js";
+
+interface Refusal {
+  readonly relink: boolean;
+  readonly text: string;
+  /** Replaces the usual advice. */
+  readonly advice?: (commandPrefix: string) => string;
+}
 
 /**
  * Why Threema refuses a session for good, so that reconnecting is pointless. The keys are the upstream
@@ -14,10 +19,11 @@ const REFUSALS = {
   "device-slot-state-mismatch": { relink: true, text: "Threema does not accept this linked device." },
   "unrecoverable-state": { relink: true, text: "The Threema data of this session is in an invalid state." },
   "device-cookie-mismatch": {
-    relink: true,
-    text:
-      "Threema detected a connection from another device with your Threema ID. " +
-      "If you have not used your ID on another device, contact the Threema support."
+    relink: false, // like upstream, which only recommends it and tries the same profile again at the next start
+    text: "Threema detected a connection from another device with your Threema ID.",
+    advice: (commandPrefix) =>
+      `If you have used your ID on another device, send \`${commandPrefix} pair\` to link the bridge again. ` +
+      "If not, contact the Threema support. The bridge tries this session again when it is restarted."
   },
   "device-limit-reached": {
     relink: true,
@@ -35,7 +41,7 @@ const REFUSALS = {
     relink: false,
     text: "The Threema server does not support this bridge version yet. Ask your bridge administrator to restart the bridge later."
   }
-} as const;
+} satisfies Record<string, Refusal>;
 
 export type SessionRefusal = keyof typeof REFUSALS;
 
@@ -59,29 +65,26 @@ export function parseSessionRefusal(message: string): SessionRefusal | undefined
 }
 
 /** Stops reconnecting, keeps the login from starting again if only a new pairing helps, and tells the user once. */
-export async function endRefusedSession(options: {
-  readonly target: ReconnectTarget;
-  readonly refusal: SessionRefusal;
-  readonly reconnectSupervisor: Pick<ReconnectSupervisor, "cancel">;
-  readonly sessionManager: Pick<BridgeSessionManager, "endSession">;
-  readonly managementRooms: Pick<ManagementRoomManager, "ensureManagementRoom">;
-  readonly messenger: Pick<ManagementMessenger, "sendNotice">;
-  readonly commandPrefix: string;
-  readonly logger: Logger;
-}): Promise<void> {
+export async function endRefusedSession(
+  options: SessionNoticeOptions & {
+    readonly refusal: SessionRefusal;
+    readonly reconnectSupervisor: Pick<ReconnectSupervisor, "cancel">;
+    readonly sessionManager: Pick<BridgeSessionManager, "endSession">;
+    readonly commandPrefix: string;
+  }
+): Promise<void> {
   const { target, refusal, logger } = options;
-  const { text, relink } = REFUSALS[refusal];
+  const { text, relink, advice }: Refusal = REFUSALS[refusal];
   options.reconnectSupervisor.cancel(target.loginId);
   logger.warn({ loginId: target.loginId, refusal }, "Threema refused the session; not reconnecting");
-  const advice = relink
+  const usualAdvice = relink
     ? `Send \`${options.commandPrefix} pair\` to link it again. Your rooms and messages stay.`
     : "You do not have to pair again.";
-  const message = `${text} ${advice}`;
+  const message = `${text} ${advice?.(options.commandPrefix) ?? usualAdvice}`;
   try {
     await options.sessionManager.endSession(target.loginId, message, relink);
-    const roomId = await options.managementRooms.ensureManagementRoom(target);
-    await options.messenger.sendNotice(roomId, `⚠️ Threema session ended. ${message}`);
   } catch (err) {
-    logger.error({ err, loginId: target.loginId }, "Could not report the end of a Threema session");
+    logger.error({ err, loginId: target.loginId }, "Could not store the end of a Threema session");
   }
+  await sendSessionDownNotice(options, `⚠️ Threema session ended. ${message}`);
 }

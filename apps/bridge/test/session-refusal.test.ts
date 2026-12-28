@@ -40,6 +40,7 @@ async function setup() {
   await manager.completePairing(owner);
   const canceled: string[] = [];
   const notices: string[] = [];
+  const homeserver = { failures: 0, onFailure: () => Promise.resolve() };
   const refuse = (refusal: SessionRefusal) =>
     endRefusedSession({
       target: { ownerMatrixUserId: owner, loginId },
@@ -47,11 +48,30 @@ async function setup() {
       reconnectSupervisor: { cancel: (id) => void canceled.push(id) },
       sessionManager: manager,
       managementRooms: { ensureManagementRoom: () => Promise.resolve("!mgmt:example.com") },
-      messenger: { sendNotice: (_room, body) => Promise.resolve(void notices.push(body)) },
+      messenger: {
+        sendNotice: async (_room, body) => {
+          if (homeserver.failures-- > 0) {
+            await homeserver.onFailure();
+            throw new Error("homeserver is away");
+          }
+          notices.push(body);
+        }
+      },
+      retryDelayMs: 1,
       commandPrefix: "!threema",
       logger: pino({ enabled: false })
     });
-  return { loginId, manager, createManager, canceled, notices, refuse, loads: () => loads, clients: () => clients };
+  return {
+    loginId,
+    manager,
+    createManager,
+    canceled,
+    notices,
+    homeserver,
+    refuse,
+    loads: () => loads,
+    clients: () => clients
+  };
 }
 
 void test("a removed device ends the session for good, tells the user once, and pairing works again", async () => {
@@ -109,6 +129,36 @@ void test("an unsupported protocol version does not ask for a new pairing and st
   assert.match(notices[0]!, /update the bridge.*do not have to pair again/);
   assert.equal((await manager.getStatus(owner))?.sessionStatus, "error");
   assert.equal((await createManager().startStoredSessions())[0]?.sessionStatus, "running");
+});
+
+void test("a device cookie mismatch keeps the login paired and starts again after a restart", async () => {
+  const { manager, createManager, notices, refuse } = await setup();
+  await refuse("device-cookie-mismatch");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /another device.*!threema pair.*Threema support.*restarted/);
+  assert.doesNotMatch(notices[0]!, /do not have to pair/);
+  const status = await manager.getStatus(owner);
+  assert.equal(status?.sessionStatus, "error");
+  assert.equal(status?.loginStatus, "paired");
+  assert.equal((await createManager().startStoredSessions())[0]?.sessionStatus, "running");
+});
+
+void test("the notice is sent once the homeserver is back, but not if the session is up again", async () => {
+  const away = await setup();
+  away.homeserver.failures = 2;
+  await away.refuse("client-was-dropped");
+  assert.equal(away.notices.length, 1);
+
+  const pairedMeanwhile = await setup();
+  pairedMeanwhile.homeserver.failures = 1;
+  pairedMeanwhile.homeserver.onFailure = async () => void (await pairedMeanwhile.manager.completePairing(owner));
+  await pairedMeanwhile.refuse("client-was-dropped");
+  assert.deepEqual(pairedMeanwhile.notices, []);
+
+  const gone = await setup();
+  gone.homeserver.failures = Infinity;
+  await gone.refuse("client-was-dropped"); // gives up in the end
+  assert.deepEqual(gone.notices, []);
 });
 
 void test("status tells what to do after a restart", async () => {

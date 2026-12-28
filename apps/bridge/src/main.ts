@@ -24,6 +24,7 @@ import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
+import { sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession } from "./session/sessionRefusal.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
@@ -179,6 +180,13 @@ async function main(): Promise<void> {
     reconnectSupervisor = new ReconnectSupervisor({
       reconnect: async ({ ownerMatrixUserId, loginId }) => {
         await sessionManager.reconnectSession(ownerMatrixUserId, loginId);
+      },
+      onGiveUp: (target) => {
+        void sendSessionDownNotice(
+          { target, sessionManager, managementRooms: managementRoomManager, messenger, logger },
+          "⚠️ Threema session stopped. Reconnecting failed too many times, so the bridge does not try it again. " +
+            "Ask your bridge administrator to restart the bridge. You do not have to pair again."
+        );
       },
       logger
     });

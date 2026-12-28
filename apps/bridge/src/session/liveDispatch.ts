@@ -344,6 +344,7 @@ export function createClientFactory(deps: {
               });
           }
         : undefined,
+      commandPrefix: config.bridge.command_prefix,
       onConnectionError: (error) => {
         const target = { ownerMatrixUserId: login.ownerMatrixUserId, loginId: login.loginId };
         if (error instanceof SessionRefusedError) {

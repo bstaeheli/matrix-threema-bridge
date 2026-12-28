@@ -381,7 +381,9 @@ void test("unexpected child exit after ready surfaces onConnectionError", async 
 
 void test("waitForBacklogProcessed resolves on the child's answer and rejects when the child dies first", async () => {
   const { client, fakeChild } = makeClient();
-  await assert.rejects(client.waitForBacklogProcessed(), /no active session/);
+  await assert.rejects(client.waitForBacklogProcessed(), {
+    message: "Your Threema session is not active. Send `!threema status` to see why."
+  });
   const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
   fakeChild.emitReady();
   await loadPromise;
@@ -756,6 +758,6 @@ void test("loadExistingIdentity: rejects if a session child is already running",
 
 void test("listBackfillCandidates and fetchBackfillMessage reject without a session", async () => {
   const { client } = makeClient();
-  await assert.rejects(client.listBackfillCandidates(0), /no active session/);
-  await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /no active session/);
+  await assert.rejects(client.listBackfillCandidates(0), /session is not active/);
+  await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /session is not active/);
 });
