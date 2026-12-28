@@ -20,17 +20,21 @@ git remote set-url origin https://github.com/bstaeheli/matrix-docker-ansible-dep
 just update   # without just: git pull, then install the roles from requirements.yml
 ```
 
-Use the same commands if your checkout still points at the fork's old location on Codeberg, which
-gets no further updates to the bridge role. Your inventory and `vars.yml` stay as they are.
+Use the same commands if your checkout still points at the fork's old location on Codeberg: the
+Codeberg fork no longer exists.
+
+If your `vars.yml` still contains variables that start with `matrix_threema_bridge_`, rename them
+after updating. The playbook stops and shows the command if you forget. See
+[Renaming the variables of an existing installation](https://github.com/bstaeheli/matrix-docker-ansible-deploy/blob/master/docs/configuring-playbook-bridge-threema.md#renaming-the-variables-of-an-existing-installation).
 
 Then your entire `vars.yml` configuration for the bridge is:
 
 ```yaml
-matrix_threema_bridge_enabled: true
+matrix_bridge_threema_enabled: true
 
 # Generate with: openssl rand -hex 32. Do NOT change it later — it encrypts the
 # bridge's Threema identity keys.
-matrix_threema_bridge_key_storage_password: "<key storage password>"
+matrix_bridge_threema_key_storage_password: "<key storage password>"
 ```
 
 Deploy with a single `just install-all` (no separate playbook run). See the
@@ -42,7 +46,7 @@ for all variables.
 
 > From bridge v0.7.0 on, the image is published at `ghcr.io/bstaeheli/matrix-threema-bridge`, and
 > the fork's role pulls it from there by default. An override of
-> `matrix_threema_bridge_container_image_registry_prefix` in your `vars.yml` is no longer needed.
+> `matrix_bridge_threema_container_image_registry_prefix` in your `vars.yml` is no longer needed.
 > See the [upgrade note](DEPLOYMENT.md#upgrading-to-v070-or-later-new-image-location).
 
 ### Double puppeting
