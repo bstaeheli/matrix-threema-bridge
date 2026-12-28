@@ -156,7 +156,11 @@ export class ManagementCommandHandler {
         ...(status.doublePuppetEnabled === undefined
           ? []
           : [`Double puppeting: ${status.doublePuppetEnabled ? "enabled" : "disabled"}`]),
-        ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`])
+        ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`]),
+        // After a restart, only the login status tells that the session ended for good.
+        ...(status.loginStatus === "error" && status.lastError === undefined
+          ? [`Threema ended this session. Send \`${this.#commandPrefix} pair\` to link it again.`]
+          : [])
       ].join("\n")
     );
   }

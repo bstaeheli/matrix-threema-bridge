@@ -1,7 +1,8 @@
 import type { Logger } from "pino";
 import type { BridgeConfig } from "../config.js";
 import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
-import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
+import type { ReconnectSupervisor, ReconnectTarget } from "./ReconnectSupervisor.js";
+import { SessionRefusedError, type SessionRefusal } from "./sessionRefusal.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { ChildWorkerClient } from "../worker/ChildWorkerClient.js";
 import type { IncomingThreemaMessageEvent } from "../threema/ThreemaBridgeClient.js";
@@ -88,6 +89,8 @@ export function createClientFactory(deps: {
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
   getReconnectSupervisor: () => ReconnectSupervisor;
+  onSessionFailed: (loginId: string, reason: string) => void;
+  onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
   const { config, logger, getIncomingText, getReconnectSupervisor } = deps;
 
@@ -342,11 +345,14 @@ export function createClientFactory(deps: {
           }
         : undefined,
       onConnectionError: (error) => {
+        const target = { ownerMatrixUserId: login.ownerMatrixUserId, loginId: login.loginId };
+        if (error instanceof SessionRefusedError) {
+          deps.onSessionRefused(target, error.refusal);
+          return;
+        }
         logger.warn({ err: error, loginId: login.loginId }, "Threema connection error — scheduling reconnect");
-        getReconnectSupervisor().notifyConnectionLost({
-          ownerMatrixUserId: login.ownerMatrixUserId,
-          loginId: login.loginId
-        });
+        deps.onSessionFailed(login.loginId, error.message);
+        getReconnectSupervisor().notifyConnectionLost(target);
       }
     });
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
+import { SessionRefusedError } from "../src/session/sessionRefusal.js";
 import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 
 // ---------------------------------------------------------------------------
@@ -155,15 +156,60 @@ void test("coalesces multiple loss notifications while a reconnect is pending", 
   assert.equal(attempts, 1);
 });
 
+void test("a session that dies soon after each start keeps the backoff and the retry limit", async () => {
+  const clock = new FakeClock();
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(),
+    baseDelayMs: 10,
+    maxAttempts: 4,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    now: () => 0
+  });
+  const delays: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    supervisor.notifyConnectionLost(TARGET);
+    delays.push(clock.pending[0]!.delay);
+    await clock.fireNext();
+  }
+  assert.deepEqual(delays, [10, 20, 40, 80]);
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending.length, 0, "gives up");
+});
+
+void test("a refused session is not retried", async () => {
+  const clock = new FakeClock();
+  const refused = new SessionRefusedError("client-was-dropped");
+  const supervisor = new ReconnectSupervisor({
+    // The refusal is reported before the start fails.
+    reconnect: () => {
+      supervisor.cancel(TARGET.loginId);
+      return Promise.reject(refused);
+    },
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  supervisor.notifyConnectionLost(TARGET);
+  await clock.fireNext();
+  assert.equal(clock.pending.length, 0);
+  await assert.rejects(
+    supervisor.startInstead(TARGET, () => Promise.reject(refused)),
+    SessionRefusedError
+  );
+  assert.equal(clock.pending.length, 0);
+});
+
 void test("a successful reconnect resets the backoff for a later loss", async () => {
   const clock = new FakeClock();
+  let now = 0;
   let shouldFail = true;
   const supervisor = new ReconnectSupervisor({
     reconnect: () => (shouldFail ? Promise.reject(new Error("down")) : Promise.resolve()),
     baseDelayMs: 10,
     maxDelayMs: 1000,
     setTimeoutFn: clock.setTimeoutFn,
-    clearTimeoutFn: clock.clearTimeoutFn
+    clearTimeoutFn: clock.clearTimeoutFn,
+    now: () => now
   });
 
   // First loss: one failure (delay 10) then a success (delay 20).
@@ -172,11 +218,12 @@ void test("a successful reconnect resets the backoff for a later loss", async ()
   await clock.fireNext(); // fails -> attempts=1
   assert.equal(clock.pending[0]!.delay, 20);
   shouldFail = false;
-  await clock.fireNext(); // succeeds -> entry cleared
+  await clock.fireNext(); // succeeds
   assert.equal(clock.pending.length, 0);
 
   // A later loss must start from the base delay again, not the escalated one.
   shouldFail = true;
+  now += 2000;
   supervisor.notifyConnectionLost(TARGET);
   assert.equal(clock.pending[0]!.delay, 10, "backoff resets after a successful reconnect");
 });

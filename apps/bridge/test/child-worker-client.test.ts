@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { SessionRefusedError } from "../src/session/sessionRefusal.js";
 import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 import type {
   IncomingThreemaMessageEvent,
@@ -508,6 +509,37 @@ void test("disconnect: safe to call when no session was ever loaded (no-op)", as
   const { client } = makeClient();
   // Should not throw.
   await client.disconnect();
+});
+
+for (const report of ["connectionError", "fatal"] as const) {
+  void test(`a refusal reported as ${report} stops the worker and is reported once`, async () => {
+    const errors: Error[] = [];
+    const { client, fakeChild } = makeClient({ onConnectionError: (err) => errors.push(err) });
+    fakeChild.exitOnSigterm = true;
+    const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    fakeChild.emitReady();
+    await loadPromise;
+    if (report === "connectionError") fakeChild.emitConnectionError("Threema refused the session: client-was-dropped");
+    else fakeChild.emitFatal("TODO(DESK-487): Connection closed (code=4111, reason=x)");
+    fakeChild.emitConnectionError("something that follows");
+    await sleep(10); // the child exits
+    assert.equal(fakeChild.killSignals[0], "SIGTERM");
+    assert.deepEqual(
+      errors.map((err) => err instanceof SessionRefusedError && err.refusal),
+      [report === "fatal" ? "device-limit-reached" : "client-was-dropped"]
+    );
+  });
+}
+
+void test("a refusal while loading rejects the load and is reported once", async () => {
+  const errors: Error[] = [];
+  const { client, fakeChild } = makeClient({ onConnectionError: (err) => errors.push(err) });
+  fakeChild.exitOnSigterm = true;
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitConnectionError("Threema refused the session: client-was-dropped");
+  await assert.rejects(loadPromise, SessionRefusedError);
+  await sleep(10);
+  assert.equal(errors.length, 1);
 });
 
 void test("startPairing: forks a pair-mode child, streams state, resolves after the child exits", async () => {

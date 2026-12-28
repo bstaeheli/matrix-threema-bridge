@@ -21,6 +21,10 @@ their Threema account. If you operate the server yourself, set it up first with 
 Pairing links the bridge as a **secondary device** on your Threema account, exactly like
 Threema Desktop. Your phone remains the primary device.
 
+The app's list of linked devices shows the bridge as "Matrix-Bridge" with the bridge version and the
+name of your homeserver. If you remove it there, the bridge stops the session and tells you in the
+management room. Send `!threema pair` to link it again; your rooms and messages stay.
+
 ## What to expect after pairing
 
 - A portal room appears for each Threema 1:1 and group conversation.

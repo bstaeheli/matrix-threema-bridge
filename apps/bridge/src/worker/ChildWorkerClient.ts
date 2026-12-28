@@ -52,6 +52,7 @@ import type {
   StartPairingCommand,
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
+import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
 import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
@@ -362,10 +363,13 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               break;
             }
 
-            case "fatal":
+            case "fatal": {
+              const err = new Error(`ChildWorkerClient: worker fatal error: ${event.error.message}`);
+              const refused = this.#endIfRefused(err);
               this.#teardownChild();
-              settleReject(new Error(`ChildWorkerClient: worker fatal error: ${event.error.message}`));
+              settleReject(refused ?? err);
               break;
+            }
 
             case "incomingMessage":
               void this.#onIncomingMessage?.(event.event);
@@ -404,7 +408,9 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               if (event.error.name !== undefined) {
                 err.name = event.error.name;
               }
-              this.#onConnectionError?.(err);
+              const refused = this.#endIfRefused(err);
+              if (refused !== undefined) settleReject(refused);
+              else if (!this.#stopping) this.#onConnectionError?.(err);
               break;
             }
 
@@ -735,6 +741,23 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     await rm(dir, { recursive: true, force: true }).catch((err: unknown) => {
       this.#logger?.warn({ err, dir }, "Could not delete an obsolete Threema profile copy");
     });
+  }
+
+  /**
+   * If Threema refused the session for good, stops the worker and reports that once, instead of the
+   * worker exit that follows.
+   */
+  #endIfRefused(err: Error): SessionRefusedError | undefined {
+    const refusal = parseSessionRefusal(err.message);
+    if (refusal === undefined) return undefined;
+    const refused = new SessionRefusedError(refusal);
+    if (this.#stopping) return refused;
+    this.#stopping = true;
+    this.#endpoint?.dispose();
+    if (this.#child !== undefined) void this.#terminateChild(this.#child);
+    this.#clearChildState();
+    this.#onConnectionError?.(refused);
+    return refused;
   }
 
   #notLoadedError(): Error {

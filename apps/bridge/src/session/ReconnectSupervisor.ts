@@ -1,5 +1,6 @@
 import type { Logger } from "pino";
 import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
+import { SessionRefusedError } from "./sessionRefusal.js";
 
 export interface ReconnectTarget {
   readonly ownerMatrixUserId: string;
@@ -23,11 +24,14 @@ export interface ReconnectSupervisorOptions {
   // Injectable timers for deterministic testing.
   readonly setTimeoutFn?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimeoutFn?: (handle: ReturnType<typeof setTimeout>) => void;
+  readonly now?: () => number;
 }
 
 interface ReconnectEntry {
-  /** Number of failed attempts so far (0 = the first retry has not failed yet). */
+  /** Number of attempts so far that failed or did not lead to a lasting session. */
   attempts: number;
+  /** When the last attempt brought the session up. */
+  startedAt?: number;
   timer: ReturnType<typeof setTimeout> | undefined;
   inFlight: boolean;
 }
@@ -54,6 +58,7 @@ export class ReconnectSupervisor {
   readonly #logger: Logger | undefined;
   readonly #setTimeout: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly #clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
+  readonly #now: () => number;
   readonly #entries = new Map<string, ReconnectEntry>();
 
   public constructor(options: ReconnectSupervisorOptions) {
@@ -64,6 +69,7 @@ export class ReconnectSupervisor {
     this.#logger = options.logger;
     this.#setTimeout = options.setTimeoutFn ?? ((cb, ms) => setTimeout(cb, ms));
     this.#clearTimeout = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
+    this.#now = options.now ?? Date.now;
   }
 
   /** Report that a login's connection was lost; schedules a backed-off reconnect. */
@@ -74,7 +80,10 @@ export class ReconnectSupervisor {
       return;
     }
 
-    const entry: ReconnectEntry = existing ?? { attempts: 0, timer: undefined, inFlight: false };
+    // A session that dies soon after each start must not start a fresh backoff every time.
+    const lasted = existing?.startedAt !== undefined && this.#now() - existing.startedAt >= 2 * this.#maxDelayMs;
+    const entry: ReconnectEntry =
+      existing === undefined || lasted ? { attempts: 0, timer: undefined, inFlight: false } : existing;
     this.#entries.set(target.loginId, entry);
     this.#schedule(target, entry);
   }
@@ -94,7 +103,7 @@ export class ReconnectSupervisor {
     try {
       return await start();
     } catch (err) {
-      this.notifyConnectionLost(target);
+      if (!(err instanceof SessionRefusedError)) this.notifyConnectionLost(target);
       throw err;
     }
   }
@@ -137,11 +146,13 @@ export class ReconnectSupervisor {
     entry.inFlight = true;
     try {
       await this.#reconnect(target);
-      // Success — reset state so a future loss starts a fresh backoff.
-      this.#entries.delete(target.loginId);
+      entry.inFlight = false;
+      entry.attempts += 1; // forgotten by notifyConnectionLost once the session has lasted
+      entry.startedAt = this.#now();
       this.#logger?.info({ loginId: target.loginId }, "Reconnected Threema session");
     } catch (err) {
       entry.inFlight = false;
+      if (this.#entries.get(target.loginId) !== entry) return; // canceled meanwhile
       if (err instanceof PairingInProgressError) {
         // Not a failed attempt: the old profile is still good if the pairing fails.
         this.#schedule(target, entry, this.#maxDelayMs);

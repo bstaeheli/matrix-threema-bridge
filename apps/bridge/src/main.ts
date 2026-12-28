@@ -24,6 +24,7 @@ import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
+import { endRefusedSession } from "./session/sessionRefusal.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
@@ -146,7 +147,20 @@ async function main(): Promise<void> {
       config,
       logger,
       getIncomingText: () => incomingText,
-      getReconnectSupervisor: () => reconnectSupervisor
+      getReconnectSupervisor: () => reconnectSupervisor,
+      onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
+      onSessionRefused: (target, refusal) => {
+        void endRefusedSession({
+          target,
+          refusal,
+          reconnectSupervisor,
+          sessionManager,
+          managementRooms: managementRoomManager,
+          messenger,
+          commandPrefix: config.bridge.command_prefix,
+          logger
+        });
+      }
     });
 
     const sessionManager = new BridgeSessionManager({
@@ -392,6 +406,9 @@ async function main(): Promise<void> {
 
     // --- Ensure management bot profile (display name + avatar) ---
     await ensureBotProfile({ intentProvider: deferredIntentProvider, config, botUserId, logger });
+
+    // The workers show this in the Threema app's list of linked devices.
+    process.env.BRIDGE_HOMESERVER_NAME = config.homeserver.domain;
 
     // --- Prebuild the headless runtime artifact once (WI-9) ---
     // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
