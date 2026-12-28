@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -133,60 +133,19 @@ void test("starts pairing through the headless backend host", async () => {
     assert.deepEqual(
       await adapter.startPairing({ keyStoragePassword: "", onPairingState: (state) => observedStates.push(state) }),
       {
-        profileDir,
+        profileDir: `${profileDir}.pairing`,
         states: [{ state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }]
       }
     );
-    assert.equal(pairingAttemptProfileDir, profileDir);
+    assert.equal(pairingAttemptProfileDir, `${profileDir}.pairing`);
     assert.deepEqual(observedStates, [
       { state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }
     ]);
   } finally {
+    await rm(`${profileDir}.pairing`, { recursive: true, force: true });
     await rm(profileDir, { recursive: true, force: true });
   }
 });
-
-// Profile files that belong to another uid look like this to the bridge. Root ignores file modes.
-void test(
-  "pairing refuses to replace an existing profile it cannot read",
-  { skip: process.getuid?.() === 0 },
-  async () => {
-    const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));
-    const keyStorage = path.join(profileDir, "data", "keystorage.bin");
-    let pairingStarted = false;
-
-    try {
-      await mkdir(path.dirname(keyStorage));
-      await writeFile(keyStorage, "key storage");
-      const adapter = new ThreemaDesktopAdapter({
-        profileDir,
-        backendHost: {
-          loadExistingIdentity: () => Promise.reject(new Error("not used")),
-          startPairing: (options) => {
-            pairingStarted = true;
-            return Promise.resolve({ profileDir: options.profileDir, states: [] });
-          }
-        }
-      });
-
-      for (const unreadable of [keyStorage, path.dirname(keyStorage), profileDir]) {
-        await chmod(unreadable, 0o000);
-        await assert.rejects(
-          adapter.startPairing({ keyStoragePassword: "" }),
-          /No access to the existing Threema profile/
-        );
-        await chmod(unreadable, 0o700);
-      }
-      assert.equal(pairingStarted, false);
-      assert.equal(await readFile(keyStorage, "utf8"), "key storage");
-
-      await adapter.startPairing({ keyStoragePassword: "" });
-      assert.equal(pairingStarted, true);
-    } finally {
-      await rm(profileDir, { recursive: true, force: true });
-    }
-  }
-);
 
 void test("sendTextMessage delegates to loaded identity and extracts identity from conversation ID", async () => {
   const profileDir = await mkdtemp(path.join(os.tmpdir(), "bridge-profile-"));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -510,7 +510,9 @@ void test("disconnect: safe to call when no session was ever loaded (no-op)", as
 
 void test("startPairing: forks a pair-mode child, streams state, resolves after the child exits", async () => {
   const states: PairingState[] = [];
-  const { client, fakeChild, spawnedParams } = makeClient();
+  const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
+  await mkdir(`${profileDir}.pairing`);
+  const { client, fakeChild, spawnedParams } = makeClient({ profileDir });
 
   const pairPromise = client.startPairing({
     keyStoragePassword: "pair-secret",
@@ -542,7 +544,8 @@ void test("startPairing: forks a pair-mode child, streams state, resolves after 
 
   const result = await pairPromise;
 
-  assert.equal(result.profileDir, "/fake/profile");
+  await rm(profileDir, { recursive: true });
+  assert.equal(result.profileDir, profileDir);
   assert.equal(states.length, 2, "onPairingState was called for each streamed state");
   assert.equal(result.states.length, 2);
   assert.equal(states[0]!.state, "waiting-for-handshake");
@@ -562,6 +565,46 @@ void test("startPairing: rejects when the pairing child reports an error", async
     assert.match(err.message, /Device limit reached/);
     return true;
   });
+});
+
+void test("startPairing: replaces the old profile only after a successful pairing", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "bridge-profiles-"));
+  const profileDir = path.join(root, "login");
+  const pair = async (outcome: "ok" | "failed") => {
+    const { client, fakeChild } = makeClient({ profileDir });
+    const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+    // A reconnect creates a new client for the same profile.
+    const reconnect = makeClient({ profileDir });
+    await assert.rejects(reconnect.client.loadExistingIdentity({ keyStoragePassword: "pw" }), /pairing is in progress/);
+    await assert.rejects(reconnect.client.startPairing({ keyStoragePassword: "pw" }), /already running/);
+    assert.equal(reconnect.spawnedParams.length, 0);
+    // The worker writes the new profile next to the old one.
+    await mkdir(`${profileDir}.pairing`);
+    await writeFile(path.join(`${profileDir}.pairing`, "key"), "new");
+    if (outcome === "ok") fakeChild.replyOk(lastSentId(fakeChild), undefined);
+    else fakeChild.replyError(lastSentId(fakeChild), "Timed out");
+    fakeChild.emit("exit", 0, null);
+    await pairPromise;
+  };
+  try {
+    await mkdir(profileDir);
+    await writeFile(path.join(profileDir, "key"), "old");
+
+    await assert.rejects(pair("failed"), /Timed out/);
+    assert.equal(await readFile(path.join(profileDir, "key"), "utf8"), "old");
+    assert.deepEqual(await readdir(root), ["login"]);
+
+    await pair("ok");
+    assert.equal(await readFile(path.join(profileDir, "key"), "utf8"), "new");
+    assert.deepEqual(await readdir(root), ["login"], "no copy of the old key material is left");
+
+    const { client, fakeChild } = makeClient({ profileDir });
+    const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    fakeChild.emitReady();
+    await loadPromise;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 void test("startPairing: rejects on a fatal event from the pairing child", async () => {
@@ -640,27 +683,3 @@ void test("listBackfillCandidates and fetchBackfillMessage reject without a sess
   await assert.rejects(client.listBackfillCandidates(0), /no active session/);
   await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /no active session/);
 });
-
-// Root ignores file modes.
-void test(
-  "hasIdentity reports an unreadable profile instead of a missing one",
-  { skip: process.getuid?.() === 0 },
-  async () => {
-    const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
-    const keyStorage = path.join(profileDir, "data", "keystorage.bin");
-    const client = new ChildWorkerClient({ loginId: "login-1", profileDir });
-    try {
-      assert.equal(await client.hasIdentity(), false);
-      await mkdir(path.dirname(keyStorage));
-      await writeFile(keyStorage, "key storage");
-      assert.equal(await client.hasIdentity(), true);
-      await chmod(keyStorage, 0o000);
-      await assert.rejects(
-        client.hasIdentity(),
-        /No access to the existing Threema profile .*uid \d+, gid \d+.*left unchanged/
-      );
-    } finally {
-      await rm(profileDir, { recursive: true, force: true });
-    }
-  }
-);

@@ -220,7 +220,9 @@ it forks the compiled `dist/worker/worker.js`.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
-  is closed before `completePairing` forks a fresh **session child**. Pair and load never share a
+  is closed before `completePairing` forks a fresh **session child**. The pairing child writes to
+  `<profile>.pairing`; the parent puts it in place of the old profile after that exit and then deletes
+  the old one, so a failed pairing leaves the old profile intact. Pair and load never share a
   process → no endpoint-once trip and no `4112`.
 - **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
   graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database

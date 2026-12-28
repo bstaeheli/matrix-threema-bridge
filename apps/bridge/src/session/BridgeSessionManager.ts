@@ -1,7 +1,7 @@
-import { rm } from "node:fs/promises";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { assertProfileReplaceable, deleteProfile } from "../threema/profileDirectory.js";
 
 export type UserBridgeSessionStatus = "created" | "starting" | "running" | "stopped" | "error";
 
@@ -147,6 +147,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       return false;
     }
 
+    // Check first, so that a profile that cannot be deleted completely is not touched at all.
+    await assertProfileReplaceable(login.profileDir);
+
     // Stop session if running
     const session = this.#sessions.get(login.loginId);
     if (session !== undefined) {
@@ -154,11 +157,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       this.#sessions.delete(login.loginId);
     }
 
-    // Remove profile directory
-    await rm(login.profileDir, { recursive: true, force: true });
-
-    // Delete login from DB
+    // Delete the login first: if the database fails, the profile is still complete.
     await this.#logins.deleteUserLogin(login.loginId);
+    await deleteProfile(login.profileDir);
     return true;
   }
 

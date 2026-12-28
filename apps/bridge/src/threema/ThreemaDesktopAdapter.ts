@@ -27,7 +27,7 @@ import {
   type ThreemaDesktopAdapterOptions
 } from "./ThreemaBridgeClient.js";
 import { HeadlessThreemaBackendHost } from "./HeadlessThreemaBackendHost.js";
-import { assertProfileAccessible } from "./profileAccess.js";
+import { assertProfileReplaceable, pairingProfileDir } from "./profileDirectory.js";
 
 const keyStoragePaths = [
   ["data", "keystorage.bin"],
@@ -121,12 +121,14 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     return identity;
   }
 
+  /** Pairs into {@link pairingProfileDir}; the parent process activates that profile after this one exits. */
   public async startPairing(options: StartPairingOptions) {
     const { rm, mkdir } = await import("node:fs/promises");
-    await assertProfileAccessible(this.#profileDir);
-    await rm(this.#profileDir, { recursive: true, force: true });
-    await mkdir(this.#profileDir, { recursive: true });
-    return await this.#backendHost.startPairing({ ...options, profileDir: this.#profileDir });
+    await assertProfileReplaceable(this.#profileDir);
+    const profileDir = pairingProfileDir(this.#profileDir);
+    await rm(profileDir, { recursive: true, force: true });
+    await mkdir(profileDir);
+    return await this.#backendHost.startPairing({ ...options, profileDir });
   }
 
   public async sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {

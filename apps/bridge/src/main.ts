@@ -34,7 +34,7 @@ import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
 import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
-import { describeProcessUser } from "./threema/profileAccess.js";
+import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
 import {
   backfillPortalsIntoSpaces,
