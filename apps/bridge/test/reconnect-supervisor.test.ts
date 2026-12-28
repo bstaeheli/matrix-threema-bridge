@@ -197,6 +197,33 @@ void test("cancel removes a pending reconnect", () => {
   assert.equal(clock.pending.length, 0, "cancel clears the pending timer");
 });
 
+void test("startInstead drops a pending reconnect before the start and reconnects only if it fails", async () => {
+  const clock = new FakeClock();
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  const pendingDuringStart: number[] = [];
+
+  supervisor.notifyConnectionLost(TARGET);
+  const result = await supervisor.startInstead(TARGET, () => {
+    pendingDuringStart.push(clock.pending.length);
+    return Promise.resolve("started");
+  });
+  assert.equal(result, "started");
+  assert.equal(clock.pending.length, 0);
+
+  supervisor.notifyConnectionLost(TARGET);
+  const failing = supervisor.startInstead(TARGET, () => {
+    pendingDuringStart.push(clock.pending.length);
+    return Promise.reject(new Error("load failed"));
+  });
+  await assert.rejects(failing, /load failed/);
+  assert.equal(clock.pending.length, 1);
+  assert.deepEqual(pendingDuringStart, [0, 0]);
+});
+
 void test("cancelAll removes pending reconnects for all logins", () => {
   const clock = new FakeClock();
   const supervisor = new ReconnectSupervisor({

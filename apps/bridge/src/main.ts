@@ -243,9 +243,11 @@ async function main(): Promise<void> {
         };
       },
       onPairingComplete: async (matrixUserId) => {
-        const snapshot = await sessionManager.completePairing(matrixUserId);
-        reconnectSupervisor.cancel(snapshot.loginId); // one may still wait for the old profile
-        logger.info({ loginId: snapshot.loginId, matrixUserId }, "Pairing completed, session started");
+        const { loginId } = await sessionManager.getOrCreateDefaultLogin(matrixUserId);
+        await reconnectSupervisor.startInstead({ ownerMatrixUserId: matrixUserId, loginId }, () =>
+          sessionManager.completePairing(matrixUserId, loginId)
+        );
+        logger.info({ loginId, matrixUserId }, "Pairing completed, session started");
       },
       unpairUser: async (matrixUserId) => {
         return await sessionManager.unpairUser(matrixUserId);
