@@ -4,7 +4,12 @@ import { test } from "node:test";
 import pino from "pino";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
-import { endRefusedSession, parseSessionRefusal, type SessionRefusal } from "../src/session/sessionRefusal.js";
+import {
+  endRefusedSession,
+  parseSessionRefusal,
+  SessionRefusedError,
+  type SessionRefusal
+} from "../src/session/sessionRefusal.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import { patchDeviceInfo } from "../src/threema/HeadlessBackendRuntimeLoader.js";
 import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
@@ -72,6 +77,30 @@ void test("a removed device ends the session for good, tells the user once, and 
   assert.equal(paired?.sessionStatus, "running");
   assert.equal(paired?.loginStatus, "paired");
   assert.equal(paired?.lastError, undefined);
+});
+
+void test("a refusal before the session is up shows the same advice, not running or starting", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "/profiles" });
+  const { loginId } = await logins.createUserLogin({ ownerMatrixUserId: owner });
+  await logins.updateUserLoginStatus(loginId, "paired");
+  const manager: BridgeSessionManager = new BridgeSessionManager({
+    logins,
+    clientFactory: () =>
+      ({
+        hasIdentity: () => Promise.resolve(true),
+        // Like ChildWorkerClient: the refusal is reported first, then the load fails.
+        loadExistingIdentity: async () => {
+          await manager.endSession(loginId, "Send `!threema pair` to link it again.", true);
+          throw new SessionRefusedError("client-was-dropped");
+        },
+        disconnect: () => Promise.resolve()
+      }) as unknown as ThreemaBridgeClient
+  });
+  await manager.startStoredSessions();
+  const status = await manager.getStatus(owner);
+  assert.equal(status?.loginStatus, "error");
+  assert.equal(status?.sessionStatus, "error");
+  assert.equal(status?.lastError, "Send `!threema pair` to link it again.");
 });
 
 void test("an unsupported protocol version does not ask for a new pairing and starts again after an update", async () => {

@@ -312,7 +312,7 @@ export class UserBridgeSession {
       throw new Error(message);
     } catch (error) {
       this.#status = "error";
-      this.#lastError = error instanceof Error ? error.message : String(error);
+      this.#lastError ??= error instanceof Error ? error.message : String(error); // keep what fail() reported
       throw error;
     }
   }
