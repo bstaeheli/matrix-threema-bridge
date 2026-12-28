@@ -12,6 +12,5 @@ pnpm-debug.log*
 dev/config/bridge.dev.yaml
 docs
 *.md
-# Host-local prebuilt headless runtime bundle (rebuilt at bridge startup; a stale copy
-# would be root-owned in the image and block the runtime prebuild)
+# Host-local prebuilt headless runtime bundle (the image builds its own; never copy a stale one)
 **/.matrix-threema-bridge-runtime-prebuilt

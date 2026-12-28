@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import type {
   IncomingThreemaMessageEvent,
@@ -637,3 +640,27 @@ void test("listBackfillCandidates and fetchBackfillMessage reject without a sess
   await assert.rejects(client.listBackfillCandidates(0), /no active session/);
   await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /no active session/);
 });
+
+// Root ignores file modes.
+void test(
+  "hasIdentity reports an unreadable profile instead of a missing one",
+  { skip: process.getuid?.() === 0 },
+  async () => {
+    const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
+    const keyStorage = path.join(profileDir, "data", "keystorage.bin");
+    const client = new ChildWorkerClient({ loginId: "login-1", profileDir });
+    try {
+      assert.equal(await client.hasIdentity(), false);
+      await mkdir(path.dirname(keyStorage));
+      await writeFile(keyStorage, "key storage");
+      assert.equal(await client.hasIdentity(), true);
+      await chmod(keyStorage, 0o000);
+      await assert.rejects(
+        client.hasIdentity(),
+        /No access to the existing Threema profile .*uid \d+, gid \d+.*left unchanged/
+      );
+    } finally {
+      await rm(profileDir, { recursive: true, force: true });
+    }
+  }
+);

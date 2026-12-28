@@ -21,6 +21,9 @@ services:
     #   context: .
     #   dockerfile: Dockerfile
     container_name: matrix-threema-bridge
+    # Runs as uid 1000 unless set. The user must own the config directory and the profiles volume
+    # (docs/DEPLOYMENT.md, "Running as a different user"):
+    # user: "991:991"
     restart: unless-stopped
     # Docker's default of 10s can be too short: at shutdown the bridge finishes a running
     # catch-up send (up to 5s) and then stops the per-login workers one after another.

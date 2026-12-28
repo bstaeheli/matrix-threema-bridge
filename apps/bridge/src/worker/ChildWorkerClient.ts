@@ -29,6 +29,7 @@ import type {
   StartPairingOptions,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
+import { assertProfileAccessible } from "../threema/profileAccess.js";
 import type {
   ChildEvent,
   ChildToParentMessage,
@@ -258,6 +259,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
+    await assertProfileAccessible(this.#profileDir);
     for (const segments of KEY_STORAGE_PATHS) {
       if (await fileExists(path.join(this.#profileDir, ...segments))) {
         return true;

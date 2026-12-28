@@ -234,6 +234,13 @@ init) to a stable path and publishes it via `BRIDGE_RUNTIME_ARTIFACT`; each chil
 prebuilt `.mjs` (still a fresh process-local WASM init per child). Best-effort: if the prebuild fails
 or the artifact is missing, a child falls back to building its own. The artifact is removed on shutdown.
 
+The container image differs: its build runs `dist/prebuildRuntime.js`, which runs the backend preflight
+and writes one artifact per Threema environment into the vendor tree, and sets
+`BRIDGE_PREBUILT_RUNTIME=1`. The bridge then only reads that artifact, skips the preflight in the
+workers and refuses to start if the artifact is missing. It writes nothing outside `/data` and the
+temp directory, so the image runs under any uid and with a read-only root filesystem. Running from
+source never sets the variable and always bundles fresh.
+
 ## Mautrix-Inspired Data Model
 
 Mautrix bridges generally separate these concepts:

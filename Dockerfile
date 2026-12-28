@@ -21,7 +21,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 # Copy bridge app
 COPY apps/bridge/ apps/bridge/
 
-# Copy vendored Threema Desktop source (needed for esbuild at runtime)
+# Copy vendored Threema Desktop source
 COPY vendor/threema-desktop/ vendor/threema-desktop/
 
 # Install workspace dependencies (bridge + dev deps for build)
@@ -96,7 +96,7 @@ COPY --from=builder /build/package.json /build/pnpm-lock.yaml /build/pnpm-worksp
 COPY --from=builder /build/apps/bridge/package.json apps/bridge/package.json
 COPY --from=builder /build/apps/bridge/dist/ apps/bridge/dist/
 
-# Copy vendored Threema Desktop source tree (needed by esbuild at runtime for headless backend)
+# Copy vendored Threema Desktop source tree (bundled below into the headless backend)
 COPY --from=builder /build/vendor/threema-desktop/ vendor/threema-desktop/
 
 # Install production dependencies only
@@ -129,13 +129,12 @@ RUN chmod +x /entrypoint.sh
 # Create data directories
 RUN mkdir -p /data/profiles /data/config && chown -R node:node /data
 
-# The headless backend loaders bundle the upstream Desktop backend with esbuild at
-# runtime and write the bundle into a temp dir inside apps/desktop before importing it
-# (the bundle keeps better-sqlcipher/argon2/tweetnacl/libthreema-wasm external, so the
-# probe module must resolve them against the upstream node_modules). The container runs
-# as uid 1000 (node), so this directory must be writable by that user; otherwise device
-# pairing fails with "EACCES ... mkdtemp '.../apps/desktop/.matrix-threema-bridge-...'".
-RUN chown node:node /app/vendor/threema-desktop/apps/desktop
+# Bundle the upstream Desktop backend into apps/desktop, from where the bundle resolves its external
+# modules (better-sqlcipher, argon2, libthreema-wasm, ...). Doing this here instead of at startup
+# keeps /app read-only for the bridge, so the container can run under any uid. This step also fails
+# the image build if the backend is not loadable. Must come after everything it bundles.
+RUN node apps/bridge/dist/prebuildRuntime.js
+ENV BRIDGE_PREBUILT_RUNTIME=1
 
 # Version metadata (injected by the build pipeline; default "dev" for local builds)
 ARG BRIDGE_VERSION=dev
@@ -153,6 +152,7 @@ ENV BRIDGE_CONFIG=/data/config/config.yaml
 ENV NODE_ENV=production
 ENV BRIDGE_VERSION=${BRIDGE_VERSION}
 
+# Default user (uid 1000). Any other uid works too if it owns the files under /data.
 USER node
 EXPOSE 9000
 
