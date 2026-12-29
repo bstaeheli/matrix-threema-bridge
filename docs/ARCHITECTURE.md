@@ -270,10 +270,11 @@ it forks the compiled `dist/worker/worker.js`.
   not found at the next start.
 
   What refers to a message (reactions and their withdrawal, edits, deletions, read marks) waits until that message
-  is in Matrix or was given up (`afterMessage`), also if it is being sent right now or its file is still being
-  downloaded. What refers to the same message is handled one after the other, nothing else waits for it, and it
-  starts no pass. After 10 min without the message, there is a line in the log and it is lost. It is also lost if
-  the bridge stops while it waits. The owner's own reactions are in `OwnEventQueue` instead.
+  is in Matrix or was given up (`afterMessage`), also if it is being sent right now or a contact's file is still
+  being downloaded. What refers to the same message is handled one after the other, nothing else waits for it, and
+  it starts no pass. After 10 min without the message, there is a line in the log and it is lost. It is also lost
+  if the bridge stops while it waits, or if it refers to a file from the owner's phone that is still being
+  downloaded. The owner's own reactions are in `OwnEventQueue` instead.
 
   Not repeated: contacts' reactions, edits, deletions and read receipts whose own send fails, for example because
   the homeserver is away.

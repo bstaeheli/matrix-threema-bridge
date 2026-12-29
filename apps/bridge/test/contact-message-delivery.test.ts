@@ -853,7 +853,7 @@ void test("a file that is deleted in Threema during its download is no longer mi
   assert.deepEqual([h.texts(), h.notices], [[], []]);
 });
 
-void test("read receipts do not wait for ever for a backlog that is never reported as complete", async () => {
+void test("nothing waits for ever for a backlog that is never reported as complete", async () => {
   const h = new Harness();
   await h.addLogin("alice", ago(60 * MINUTE));
   await h.startBridge(5, 5);
@@ -861,7 +861,11 @@ void test("read receipts do not wait for ever for a backlog that is never report
   await delay(20);
   h.readInMatrix(alice);
   assert.deepEqual(alice.read, [], "the backlog may still be coming in");
+  logged.length = 0;
+  const handled = refer(h, "unknown", "react");
   await until(() => alice.read.length > 0, "receipt passed on");
+  await handled;
+  assert.ok(!logged.some((line) => line.includes("what refers to it is lost")), "ends before its own time limit");
   h.readInMatrix(alice, "OTHER001");
   assert.deepEqual(alice.read, ["contact-ECHOECHO", "contact-OTHER001"]);
 });
@@ -1167,6 +1171,8 @@ void test("during a long backlog, nothing waits longer than for its own message"
   alice.backlogProcessed();
   await refer(h, "m0", "react");
   assert.ok(h.texts().length < 6, "the backlog is not over yet");
+  const unknown = refer(h, "unknown", "react").then(() => "ended");
+  assert.equal(await Promise.race([unknown, delay(1_000, "still waiting")]), "ended", "it was not in the backlog");
   await h.stop();
 });
 
