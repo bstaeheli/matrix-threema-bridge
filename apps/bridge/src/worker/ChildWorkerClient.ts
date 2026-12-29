@@ -750,6 +750,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         }
         await activatePairedProfile(this.#profileDir);
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
+        // An unpair can arrive while the profile is put in place. It waits for this, then deletes everything.
+        if (discarded) throw new PairingStoppedError();
         return { profileDir: this.#profileDir, states };
       } finally {
         ChildWorkerClient.#pairings.delete(this.#profileDir);

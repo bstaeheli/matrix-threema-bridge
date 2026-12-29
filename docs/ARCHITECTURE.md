@@ -236,7 +236,8 @@ it forks the compiled `dist/worker/worker.js`.
   process → no endpoint-once trip and no `4112`. `!threema stop-pairing` and the 5-minute limit
   terminate the pairing child and delete `<profile>.pairing`. Once the child reports the `encrypting`
   phase, a stop is refused, because Threema has linked the device by then. `!threema unpair` ends a
-  running pairing in any phase and discards its result. A shutdown ends it like `stop-pairing`.
+  running pairing in any phase and discards its result. A shutdown ends it like `stop-pairing`,
+  so it does not wait for a pairing that Threema is just completing: the user then has to pair again.
 - **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
   graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
   (preserving the COR-07 ordering at the parent level).

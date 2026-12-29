@@ -834,12 +834,18 @@ for (const late of ["encrypting", "registered", "reply"] as const) {
   });
 }
 
-for (const late of [undefined, "encrypting", "reply"] as const) {
+for (const late of [undefined, "encrypting", "reply", "activating"] as const) {
   void test(`unpair ends a running pairing and discards its result (${late})`, async () => {
     const t = await setupPairing();
     const { running, child } = await t.pair();
     if (late === "encrypting") child.emitPairingState({ state: "syncing", phase: "encrypting" });
-    child.exitOnSigterm = late !== "reply";
+    child.exitOnSigterm = late === undefined || late === "encrypting";
+    if (late === "activating") {
+      child.replyOk(lastSentId(child), undefined);
+      child.emit("exit", 0, null);
+      // Only microtasks, so the new profile is being put in place, but no file operation has finished.
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+    }
     const unpaired = t.send("unpair");
     while (late === "reply" && child.killSignals.length === 0) await sleep(1);
     if (late === "reply") {
