@@ -18,6 +18,7 @@ const GROUP = "!group:localhost";
 const BOT_CHAT = "!bot-chat:localhost";
 const FORMER_PORTAL = "!former-portal:localhost";
 const LOGIN = "login-1";
+const UNLINKED_ROOM = { kind: "ignored", reason: "unlinked-room" };
 const COMMANDS = ["pair", "help", "status", "stop-pairing", "unpair", "repair-rooms", "reset-portal"];
 
 /** The first chat with the bot exists, but no management room is stored yet. */
@@ -109,7 +110,7 @@ async function setup() {
       type: "m.room.message",
       content: { msgtype: "m.text", body, ...content }
     });
-  return { send, portals, logins, members, notices, sentTexts, sentFiles, actions };
+  return { send, portals, logins, members, messenger, notices, sentTexts, sentFiles, actions };
 }
 
 for (const [kind, roomId] of [
@@ -191,17 +192,43 @@ void test("once a management room is stored, the short form works only there", a
   members.set(managementRoom, [BOT, OWNER, OTHER_USER]);
 
   await send(managementRoom, "stop-pairing");
-  await assert.rejects(send(BOT_CHAT, "unpair"), /No Threema portal/);
+  assert.deepEqual(await send(BOT_CHAT, "unpair"), UNLINKED_ROOM);
   assert.deepEqual(actions, ["stop-pairing"]);
+});
+
+void test("in another chat with the bot, a command word gets a hint how to send the command", async () => {
+  const { send, logins, notices, sentTexts, actions } = await setup();
+  await logins.setManagementRoomId(LOGIN, "!never-accepted:localhost");
+  for (const word of COMMANDS) assert.deepEqual(await send(BOT_CHAT, ` ${word.toUpperCase()} now`), UNLINKED_ROOM);
+
+  const hint = (command: string) => ({
+    roomId: BOT_CHAT,
+    body: `This room is not linked to a Threema chat. To use a command here, send \`!threema ${command}\`.`
+  });
+  assert.deepEqual(
+    notices,
+    // Not `unpair`: nobody should copy that by accident.
+    COMMANDS.map((word) => hint(word === "unpair" ? "help" : word))
+  );
+  assert.deepEqual([sentTexts, actions], [[], []]);
+
+  await assert.rejects(send(BOT_CHAT, "hello"), /No Threema portal/);
+});
+
+void test("a hint that cannot be sent does not fail the event", async () => {
+  const { send, logins, messenger } = await setup();
+  await logins.setManagementRoomId(LOGIN, "!never-accepted:localhost");
+  messenger.sendNotice = () => Promise.reject(new Error("homeserver is away"));
+  assert.deepEqual(await send(BOT_CHAT, "status"), UNLINKED_ROOM);
 });
 
 void test("a former portal runs no command without the prefix", async () => {
   const { send, logins, members, notices, actions } = await setup();
-  await assert.rejects(send(FORMER_PORTAL, "unpair the trailer"), /No Threema portal/);
+  assert.deepEqual(await send(FORMER_PORTAL, "unpair the trailer"), UNLINKED_ROOM);
 
   await logins.setManagementRoomId(LOGIN, BOT_CHAT);
   members.set(FORMER_PORTAL, [BOT, OWNER]); // the ghost left
-  await assert.rejects(send(FORMER_PORTAL, "unpair the trailer"), /No Threema portal/);
+  assert.deepEqual(await send(FORMER_PORTAL, "unpair the trailer"), UNLINKED_ROOM);
 
   assert.deepEqual(actions, []);
   assert.equal(notices.length, 2, "the user learns that the message was not sent");

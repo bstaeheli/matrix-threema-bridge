@@ -74,7 +74,13 @@ interface ReadReceiptInterval {
 export type MatrixAppServiceRuntimeResult =
   | {
       readonly kind: "ignored";
-      readonly reason: "unsupported-event" | "bridge-sender" | "ghost-sender" | "unauthorized-user" | "duplicate-event";
+      readonly reason:
+        | "unsupported-event"
+        | "bridge-sender"
+        | "ghost-sender"
+        | "unauthorized-user"
+        | "duplicate-event"
+        | "unlinked-room";
     }
   | { readonly kind: "management-command" }
   /** A read receipt that is passed on at the end of the current interval. */
@@ -242,7 +248,19 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
-    if (await this.#isCommand(event, body)) {
+    const purpose = await this.#purposeOf(event, body);
+    if (purpose === "unlinked-room") {
+      await this.#failureMessenger
+        ?.sendNotice(
+          event.roomId,
+          `This room is not linked to a Threema chat. To use a command here, send \`${this.#managementCommands.withPrefix(body)}\`.`
+        )
+        .catch((err: unknown) => {
+          this.#logger?.warn({ err, roomId: event.roomId }, "Could not send the hint about the command prefix");
+        });
+      return { kind: "ignored", reason: "unlinked-room" };
+    }
+    if (purpose === "command") {
       try {
         await this.#managementCommands.handle({
           body,
@@ -295,17 +313,22 @@ export class MatrixAppServiceRuntime {
   /**
    * Only text is a command, never a caption or a file name. Without the prefix, it counts only in the
    * management room: anywhere else it can be a message that just starts with such a word (#139).
+   * "unlinked-room" is a command word in a room that is neither the management room nor a portal.
    */
-  async #isCommand({ roomId, sender, content }: MatrixAppServiceMessageEvent, body: string): Promise<boolean> {
-    if (content.msgtype !== "m.text") return false;
-    if (this.#managementCommands.hasPrefix(body)) return true;
-    if (!this.#managementCommands.matches(body)) return false;
+  async #purposeOf(
+    { roomId, sender, content }: MatrixAppServiceMessageEvent,
+    body: string
+  ): Promise<"command" | "message" | "unlinked-room"> {
+    if (content.msgtype !== "m.text") return "message";
+    if (this.#managementCommands.hasPrefix(body)) return "command";
+    if (!this.#managementCommands.matches(body)) return "message";
     try {
-      if (await this.#outgoingText.isPortal(roomId)) return false;
-      return (await this.#managementRooms?.isManagementRoom(roomId, sender, this.#botUserId)) ?? false;
+      if (await this.#outgoingText.isPortal(roomId)) return "message";
+      const isManagementRoom = await this.#managementRooms?.isManagementRoom(roomId, sender, this.#botUserId);
+      return isManagementRoom === true ? "command" : "unlinked-room";
     } catch (err) {
       this.#logger?.warn({ err, roomId }, "Could not tell whether this is a management room; not running a command");
-      return false;
+      return "message";
     }
   }
 

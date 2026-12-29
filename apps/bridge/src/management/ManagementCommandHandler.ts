@@ -135,6 +135,13 @@ export class ManagementCommandHandler {
     return normalize(body).toLowerCase().startsWith(`${this.#commandPrefix.toLowerCase()} `);
   }
 
+  /** The command in `body` as the user has to type it outside the management room. */
+  public withPrefix(body: string): string {
+    const command = this.#parseCommand(body);
+    // Never suggest `unpair` for copying: the text may just start with that word.
+    return `${this.#commandPrefix} ${command === undefined || command === "unpair" ? "help" : command}`;
+  }
+
   /** Also true for ordinary text that starts with a command word, so the caller must check the room (#139). */
   public matches(body: string): boolean {
     return this.#parseCommand(body) !== undefined;
