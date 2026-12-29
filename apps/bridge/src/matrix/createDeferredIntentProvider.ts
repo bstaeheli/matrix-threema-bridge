@@ -188,6 +188,21 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           await intent.ensureRegistered();
           await intent.botSdkIntent.underlyingClient.redactEvent(roomId, eventId);
         },
+        async getEdits(roomId: string, eventId: string) {
+          await intent.ensureRegistered();
+          const path = `/_matrix/client/v1/rooms/${encodeURIComponent(roomId)}/relations/${encodeURIComponent(eventId)}/m.replace`;
+          const edits: { event_id: string; sender: string }[] = [];
+          let from: string | undefined;
+          do {
+            const page = (await intent.botSdkIntent.underlyingClient.doRequest("GET", path, {
+              limit: 100,
+              ...(from !== undefined && { from })
+            })) as { chunk: { event_id: string; sender: string }[]; next_batch?: string };
+            edits.push(...page.chunk);
+            from = page.next_batch;
+          } while (from !== undefined);
+          return edits;
+        },
         async sendReadReceipt(roomId: string, eventId: string) {
           await intent.ensureRegistered();
           await intent.sendReadReceipt(roomId, eventId);

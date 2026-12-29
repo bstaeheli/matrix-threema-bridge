@@ -132,6 +132,10 @@ class FakeMatrixRoomService implements MatrixRoomService {
     return Promise.resolve({ matrixEventId: `$edit-${this.sentEdits.length}` });
   }
 
+  public getEditsAsGhost(): Promise<readonly string[]> {
+    return Promise.resolve([]);
+  }
+
   public redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void> {
     this.redactedEvents.push(options);
     return Promise.resolve();

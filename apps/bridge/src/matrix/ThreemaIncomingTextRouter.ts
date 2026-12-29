@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import type { Logger } from "pino";
 import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBackendHost.js";
@@ -109,6 +110,8 @@ export interface MatrixRoomService {
   editTextAsGhost(options: EditTextAsGhostOptions): Promise<{ readonly matrixEventId: string }>;
   /** Redact an event previously sent by a ghost (used to withdraw a reaction or delete a message). */
   redactEventAsGhost(options: RedactEventAsGhostOptions): Promise<void>;
+  /** Event IDs of the edits that this ghost made of its event. */
+  getEditsAsGhost(options: RedactEventAsGhostOptions): Promise<readonly string[]>;
   /** Advance a ghost's read receipt to an event (Threema read → Matrix read marker). */
   sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void>;
 }
@@ -307,6 +310,7 @@ export interface ThreemaIncomingTextRouterOptions {
   /** Double-puppet owner attribution (#26). Omit/disabled → own-event routes are no-ops. */
   readonly doublePuppet?: OwnerPuppetService;
   readonly logger?: Pick<Logger, "warn">;
+  readonly redactionRetryDelayMs?: number;
 }
 
 /**
@@ -378,6 +382,7 @@ export class ThreemaIncomingTextRouter {
    * the same portal/room (COR-04). Per message: see {@link #routeOnce}.
    */
   readonly #locks = new Map<string, Promise<unknown>>();
+  readonly #redactionRetryDelayMs: number;
   /** Rooms created by this process that have not accepted a message yet: a 403 does not mean they are stale. */
   readonly #unusedRooms = new Set<string>();
   /** Messages that had a room replaced. If they are still refused, it is not because of the room. */
@@ -385,6 +390,7 @@ export class ThreemaIncomingTextRouter {
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
+    this.#redactionRetryDelayMs = options.redactionRetryDelayMs ?? 2_000;
     this.#remoteUsers = options.remoteUsers;
     this.#matrixRooms = options.matrixRooms;
     this.#events = options.events;
@@ -656,36 +662,63 @@ export class ThreemaIncomingTextRouter {
   }
 
   /**
-   * Mirror a Threema delete-for-everyone into Matrix by redacting the mirrored event, sent by the
-   * original sender's ghost. No-op when the original isn't mapped.
+   * Mirror a Threema delete-for-everyone into Matrix by redacting the mirrored event and its edits, sent by
+   * the original sender's ghost. No-op when the original isn't mapped. Redacting only the original would
+   * leave the text of the edits readable on the homeserver (#130).
    */
   public async routeIncomingDelete(event: ThreemaIncomingDeleteEvent): Promise<void> {
-    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.targetThreemaMessageId
-    );
-    if (targetEventId === undefined) return; // unknown original — drop
-    const portal = await this.#portals.getPortalByConversation(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.threemaConversationId
-    );
-    if (portal === undefined) return;
+    const { ownerMatrixUserId, loginId, targetThreemaMessageId } = event;
+    // Not while the message or an edit of it is still being sent.
+    await this.#withLock(`${ownerMatrixUserId}|${loginId}|message:${targetThreemaMessageId}`, async () => {
+      const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+        ownerMatrixUserId,
+        loginId,
+        targetThreemaMessageId
+      );
+      if (targetEventId === undefined) return; // unknown original — drop
+      const portal = await this.#portals.getPortalByConversation(
+        ownerMatrixUserId,
+        loginId,
+        event.threemaConversationId
+      );
+      if (portal === undefined) return;
 
-    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
-      ownerMatrixUserId: event.ownerMatrixUserId,
-      loginId: event.loginId,
-      threemaIdentity: event.senderThreemaIdentity,
-      displayName: event.senderName
+      const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+        ownerMatrixUserId,
+        loginId,
+        threemaIdentity: event.senderThreemaIdentity,
+        displayName: event.senderName
+      });
+      const target = { roomId: portal.matrixRoomId, ghostMatrixUserId: remoteUser.matrixUserId };
+      const logContext = { loginId, tag: event.threemaConversationId, threemaMessageId: targetThreemaMessageId };
+      const readEdits = () => this.#matrixRooms.getEditsAsGhost({ ...target, eventId: targetEventId });
+      const redact = async (eventIds: readonly string[], repeat = true): Promise<void> => {
+        const failed: string[] = [];
+        for (const eventId of eventIds) {
+          await this.#matrixRooms.redactEventAsGhost({ ...target, eventId }).catch((err: unknown) => {
+            failed.push(eventId);
+            if (repeat) return;
+            this.#logger?.warn({ err, ...logContext, eventId }, "Could not redact an event of a deleted message");
+          });
+        }
+        if (failed.length === 0 || !repeat) return;
+        await delay(this.#redactionRetryDelayMs);
+        await redact(failed, false);
+      };
+      // The original comes last: once it is redacted, the homeserver does not return its edits any more, so
+      // what failed until then stays readable for good. That is why everything is tried twice.
+      const editEventIds = await readEdits()
+        .catch(async () => {
+          await delay(this.#redactionRetryDelayMs);
+          return await readEdits();
+        })
+        .catch((err: unknown) => {
+          this.#logger?.warn({ err, ...logContext }, "Could not look for edits of a deleted message; they may remain");
+          return [];
+        });
+      await redact(editEventIds);
+      await redact([targetEventId]);
     });
-    await this.#matrixRooms
-      .redactEventAsGhost({
-        roomId: portal.matrixRoomId,
-        ghostMatrixUserId: remoteUser.matrixUserId,
-        eventId: targetEventId
-      })
-      .catch(() => {});
   }
 
   /**
