@@ -231,7 +231,14 @@ it forks the compiled `dist/worker/worker.js`.
      during an outage. The owner gets one notice for each pass that gives up messages. The attempts are kept in memory,
      the IDs of the last 100 messages given up in `bridge_state`, so that a restart does not try them again.
      A file the Threema server no longer has is replaced by a "Media unavailable" notice.
-  7. Stopping a session ends its passes first and waits up to 5 s for the messages being sent, so that
+  7. When the download of a file starts, the child announces the message without it (`mediaPending`), and the
+     message counts as missing: the anchor stays before it, and read receipts of the chat wait. It is delivered once
+     the download is over, which goes on for as long as data comes in. No other message waits for it, so it can appear
+     below newer ones. In case it is not delivered (failed download, restart), passes ask for it, at most 20 s
+     apart. They wait up to 10 s for a download they start. A failed one counts as an attempt if any other
+     message got through since the last one. The message-store observer handles all files; the notification hook
+     only passes on texts.
+  8. Stopping a session ends its passes first and waits up to 5 s for the messages being sent, so that
      their events, or their failure, are recorded before the database closes.
 
   Repeating leaves no duplicates. The transaction ID of a send comes from the Threema sender and message
@@ -504,6 +511,8 @@ exceed 100 MB for this owner or 200 MB altogether. A single larger file is accep
 A file is uploaded only once, however often its message is repeated. The owner gets one notice for all
 dropped events of an outage as soon as events can be sent again. The queue exists in memory only: unlike contacts'
 messages, own events that are waiting when the bridge stops are lost. Own read receipts are not repeated.
+Files from the owner's phone are added to the queue once they are downloaded, however long that takes; a download
+that fails is only logged.
 
 A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
 `ContactMessageDelivery.catchUp` tries the missing messages of that chat. If the homeserver does not take them
@@ -734,7 +743,8 @@ torn down (the pairing process exits) before the session connects. See
 1. Threema user sends a text or media message (1:1 or group).
 2. The headless Threema Desktop backend receives and decrypts it and fires a new-message notification.
 3. The runtime loader normalizes it into an IncomingThreemaMessageEvent. For media, it downloads the
-   blob from the Threema blob mirror and decrypts it (NaCl secretbox) inside the headless host.
+   blob from the Threema blob mirror and decrypts it (NaCl secretbox) inside the headless host. If that
+   takes long, the message follows later (see `ContactMessageDelivery` above).
    Outbound (self-sent) notifications are filtered out to prevent echo loops.
 4. main.ts routes by conversation type: routeIncomingText / routeIncomingMedia (1:1) or
    routeIncomingGroupText / routeIncomingGroupMedia (group).

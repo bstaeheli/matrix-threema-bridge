@@ -295,29 +295,42 @@
       return undefined;
     }
 
-    async function fetchMessageMedia(handle, conversationTag, messageIdStr) {
-      if (!conversationTag.startsWith("contact-")) {
-        return undefined;
+    // IDs of the messages whose files are being downloaded, and of those whose download failed after fetchMedia had
+    // answered "downloading".
+    const __runningDownloads = new Set();
+    const __failedDownloads = new Set();
+
+    // The file of a message, undefined if it cannot be read, or "downloading" if it is not there after maxWaitMs.
+    // Another call for a running download does not wait. blob() starts upstream's download or joins it. That may
+    // take any time, but ends if no data comes for 60 s (see createVendorBlobFetchHardeningPlugin).
+    async function fetchMedia(messageStore, maxWaitMs) {
+      const { controller, view } = messageStore.get();
+      const messageId = view.id.toString();
+      if (__runningDownloads.has(messageId)) return "downloading";
+      if (__failedDownloads.delete(messageId)) return undefined;
+      let answered = false;
+      const download = controller.blob().then(() => {}, (err) => {
+        hlog("warn", "[headless] blob download failed for message", messageId, err?.message ?? err);
+        if (answered) __failedDownloads.add(messageId);
+      }).finally(() => __runningDownloads.delete(messageId));
+      __runningDownloads.add(messageId);
+      await (maxWaitMs === undefined ? download : withTimeout(download, maxWaitMs).catch(() => {}));
+      if (__runningDownloads.has(messageId)) {
+        answered = true;
+        return "downloading";
       }
-      const identity = conversationTag.slice(8);
-      const contact = handle.model.contacts.getByIdentity(identity);
+      return await waitForBlobAndFetch(messageStore, 5000);
+    }
+
+    // The text message a notification is about. Undefined for outbound messages, which must not go back to
+    // Matrix, and for files, which only the message-store observer handles, as they may arrive late.
+    function findInboundText(handle, conversationTag, messageIdStr) {
+      const contact = handle.model.contacts.getByIdentity(conversationTag.slice(8));
       if (!contact) return undefined;
-      const receiverLookup = { type: contact.type, uid: contact.ctx };
-      const conversation = handle.model.conversations.getForReceiver(receiverLookup);
-      if (!conversation) return undefined;
-
-      const messageId = BigInt(messageIdStr);
-      const messageStore = conversation.get().controller.getMessage(messageId);
-      if (!messageStore) return undefined;
-
-      const message = messageStore.get();
-      // Return null (not undefined) for outbound messages — the caller uses null to skip the
-      // entire notification rather than dispatching an echo back to Matrix.
-      if (message.view?.direction === 1) return null;
-      const type = message.type;
-      if (!["file", "image", "video", "audio"].includes(type)) return undefined;
-
-      return await waitForBlobAndFetch(messageStore);
+      const conversation = handle.model.conversations.getForReceiver({ type: contact.type, uid: contact.ctx });
+      const message = conversation?.get().controller.getMessage(BigInt(messageIdStr))?.get();
+      if (!message || message.view?.direction === 1 || BACKFILL_MEDIA_TYPES.includes(message.type)) return undefined;
+      return message;
     }
 
     // Decode a 16-char little-endian hex string to a BigInt (GroupId).
@@ -360,18 +373,14 @@
       // Skip outbound messages (direction 1) — these are messages WE sent via sendGroupMediaMessage/sendGroupTextMessage.
       // Without this check, sent messages would be reflected back as "incoming" and create an echo loop.
       if (message.view?.direction === 1) return undefined;
+      // Files are left to the message-store observer, as they may arrive late.
+      if (BACKFILL_MEDIA_TYPES.includes(message.type)) return undefined;
 
       let senderIdentity;
       try {
         senderIdentity = message.controller.sender().get().view.identity;
       } catch {
         return undefined;
-      }
-
-      let media = undefined;
-      const type = message.type;
-      if (["file", "image", "video", "audio"].includes(type)) {
-        media = await waitForBlobAndFetch(messageStore);
       }
 
       // Collect all group members (creator + members set), excluding own identity.
@@ -396,7 +405,7 @@
       let groupAvatarBytes;
       try { groupAvatarBytes = group?.get()?.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
 
-      return { senderIdentity, groupName, media, members, groupAvatarBytes };
+      return { senderIdentity, groupName, members, groupAvatarBytes, receivedAt: message.view.receivedAt };
     }
 
     const BACKFILL_MEDIA_TYPES = ["file", "image", "video", "audio"];
@@ -482,14 +491,10 @@
         return { status: "ok", message: { ...message, body: msg.view.text, quotedMessageId: msg.view.quotedMessageId?.toString() } };
       }
       if (!BACKFILL_MEDIA_TYPES.includes(msg.type)) throw new Error(`message is now of type ${msg.type}`);
-      // Upstream downloads a blob only once, on arrival. Try again; if the server no longer has it
-      // (404), this also makes upstream mark the message as "failed" for good.
-      try {
-        await withTimeout(msg.controller.blob(), 30000);
-      } catch (err) {
-        hlog("warn", "[headless] backfill: blob download failed for message", messageId, err?.message ?? err);
-      }
-      const media = await waitForBlobAndFetch(msgStore, 5000);
+      // Upstream downloads a blob only once, on arrival. This tries again; if the server no longer has it
+      // (404), it also makes upstream mark the message as "failed" for good.
+      const media = await fetchMedia(msgStore, 10000);
+      if (media === "downloading") return { status: "downloading" };
       if (media) return { status: "ok", message: { ...message, media } };
       if (msgStore.get().view.state === "failed") {
         return { status: "media-gone", message: { ...message, body: msg.view.caption }, mediaType: msg.type };
@@ -767,10 +772,16 @@
           // (BigInt) is the target. Stringify to the decimal form the bridge stores as threema_message_id.
           quotedMessageId = msg.view.quotedMessageId?.toString();
         } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
-          // waitForBlobAndFetch works the same for outbound (own) messages: the blob is already on
-          // disk from our own send (or the phone's), no network fetch needed for state=synced.
-          media = await waitForBlobAndFetch(msgStore, 15000);
-          if (!media) { hlog("warn", "[headless] observer: media not available, skipping", messageId); return; }
+          // The download may take minutes. Until it is over, the parent knows that a contact's message is missing,
+          // and it asks for it again if it does not arrive.
+          if (!isOwn && msg.view.fileData === undefined) {
+            options.onIncomingMessage({ senderIdentity, senderName, groupName, conversationTag, messageId, receivedAt: messageTs, mediaPending: true });
+          }
+          media = await fetchMedia(msgStore);
+          if (!media || media === "downloading") {
+            hlog("warn", "[headless] observer: media not available", messageId, "own:", isOwn);
+            return;
+          }
         } else {
           return; // unsupported message type
         }
@@ -870,25 +881,18 @@
             let senderIdentity = undefined;
             let senderName = undefined;
             let groupName = undefined;
-            let media = undefined;
+            let receivedAt = undefined;
 
             if (tag.startsWith("contact-")) {
               senderIdentity = tag.slice(8);
               // For 1:1 chats, senderName is only set on group messages; use receiverConversation
               // (the contact's display name) as fallback for 1:1 contacts.
               senderName = notification.receiverConversation;
-              if (notification.identifier) {
-                // fetchMessageMedia returns null for outbound messages (skip the echo), undefined for
-                // inbound text messages (dispatch body only), or a media object for inbound media.
-                const handle = getHandle?.();
-                if (handle) {
-                  const mediaResult = await fetchMessageMedia(handle, tag, notification.identifier);
-                  if (mediaResult === null) return;  // outbound — do not echo back to Matrix
-                  media = mediaResult;
-                } else {
-                  hlog("warn", "[headless] no handle available for media fetch — message", notification.identifier);
-                }
-              }
+              const handle = getHandle?.();
+              if (!handle || !notification.identifier) return;
+              const message = findInboundText(handle, tag, notification.identifier);
+              if (!message) return;
+              receivedAt = message.view.receivedAt;
             } else if (tag.startsWith("group-") && notification.identifier) {
               // For group messages, senderName is the message sender's display name.
               senderName = notification.senderName;
@@ -899,11 +903,9 @@
                 if (groupInfo) {
                   senderIdentity = groupInfo.senderIdentity;
                   groupName = groupInfo.groupName;
-                  // Always use media from groupInfo; caption is embedded in media.caption.
-                  media = groupInfo.media;
                 } else {
-                  // outbound message or unresolvable group — do not dispatch
-                  hlog("warn", "[headless] group info fetch returned undefined for", tag, notification.identifier);
+                  // file, outbound message or unresolvable group — do not dispatch
+                  hlog("debug", "[headless] notification not dispatched:", tag, notification.identifier);
                   return;
                 }
                 __dispatchInbound(options, {
@@ -913,26 +915,26 @@
                   groupMembers: groupInfo.members,
                   groupAvatarBytes: groupInfo.groupAvatarBytes,
                   body,
-                  media,
                   conversationTag: tag,
                   messageId: notification.identifier,
+                  receivedAt: groupInfo.receivedAt,
                 });
                 return;
               } else {
-                hlog("warn", "[headless] no handle available for group media fetch — message", notification.identifier);
+                hlog("warn", "[headless] no handle available for group message — message", notification.identifier);
                 return;
               }
             }
 
-            hlog("debug", "[headless] dispatching onIncomingMessage:", tag, "media:", media !== undefined, "body:", body !== undefined);
+            hlog("debug", "[headless] dispatching onIncomingMessage:", tag, "body:", body !== undefined);
             __dispatchInbound(options, {
               senderIdentity,
               senderName,
               groupName,
               body,
-              media,
               conversationTag: tag,
               messageId: notification.identifier,
+              receivedAt,
             });
           }
           return undefined;

@@ -233,8 +233,10 @@ async function fetchImage(blob: (view: Record<string, unknown>) => Promise<unkno
     (handle: unknown, conversation: unknown, id: string) => Promise<BackfillFetchResult>
   >("fetchBackfillMessage", {
     ...mediaTypes,
-    withTimeout: (p: Promise<unknown>) => p,
-    waitForBlobAndFetch: async () => media
+    fetchMedia: async () => {
+      await blob(view).catch(() => {});
+      return media;
+    }
   });
   return await fetchMessage({}, fakeConversation("ECHOECHO", [image]), "7");
 }

@@ -73,6 +73,19 @@ class FakeWorker {
     }
   }
 
+  /** A message whose file is still being downloaded. */
+  public deliverSlow(m: BackfillMessage): void {
+    this.fetchResults.set(m.messageId, { status: "downloading" });
+    this.#stored.push(m);
+    this.#onIncomingMessage({ ...m, body: undefined, mediaPending: true });
+  }
+
+  /** Its download is over, and the observer delivers it. */
+  public finishDownload(m: BackfillMessage): void {
+    this.fetchResults.delete(m.messageId);
+    this.#onIncomingMessage(m);
+  }
+
   public backlogProcessed(): void {
     this.#backlog.resolve();
   }
@@ -115,6 +128,7 @@ class Harness {
   public readonly events = new InMemoryBridgeEventStore({ now: () => this.clock?.() ?? new Date() });
   public delivery!: ContactMessageDelivery;
   public stop!: () => Promise<void>;
+  public beforeStart?: (worker: FakeWorker) => void;
 
   public async addLogin(name: string, lastBridgedAt?: Date): Promise<void> {
     const ownerMatrixUserId = `@${name}:localhost`;
@@ -185,6 +199,7 @@ class Harness {
           void delivery.deliver({ ownerMatrixUserId, loginId }, m);
         });
         this.workers.set(loginId, worker);
+        this.beforeStart?.(worker);
         return worker.client;
       },
       onSessionStarting: (login) => delivery.onSessionStarting(login)
@@ -432,6 +447,111 @@ void test("media that is gone for good is replaced by one notice and does not pi
   assert.deepEqual(h.texts(), ["[Media unavailable: this image is no longer on the Threema server]\nmy caption"]);
   assert.ok(await h.events.hasEventForThreemaMessage("@alice:localhost", "alice", "photo"));
   assert.equal(await h.anchor("alice"), undefined);
+});
+
+void test("a file that takes long to download arrives late, and nothing else waits for it", async () => {
+  const { h, alice } = await Harness.running(200);
+  const video = message("video", new Date());
+  alice.deliverSlow(video);
+  h.readInMatrix(alice);
+  h.readInMatrix(alice, "OTHER001");
+  assert.deepEqual(alice.read, ["contact-OTHER001"], "the owner has not seen the video yet");
+  alice.deliver(message("text", new Date()));
+  await delay(20);
+  assert.deepEqual(h.texts(), ["text"]);
+  assert.equal(await h.anchor("alice"), String(video.receivedAt.getTime() - 1));
+  await catchUp(h);
+
+  alice.finishDownload(video);
+  await until(() => h.texts().length === 2, "video");
+  await delay(5);
+  assert.deepEqual(h.texts(), ["text", "video"]);
+  assert.deepEqual([h.notices, alice.read], [[], ["contact-OTHER001"]], "the receipt was not about the video");
+  h.readInMatrix(alice);
+  assert.equal(alice.read.length, 2, "nothing is missing any more");
+  assert.equal(await h.anchor("alice"), undefined);
+});
+
+void test("a file that comes during an outage of the homeserver is not overtaken after it", async () => {
+  const { h, alice } = await Harness.running(100);
+  const video = message("video", new Date(Date.now() - 1));
+  alice.deliverSlow(video);
+  h.down = true;
+  alice.finishDownload(video);
+  await until(() => h.tried.length > 0, "first attempt");
+  await delay(5);
+  h.down = false;
+  alice.deliver(message("text", new Date()));
+  await until(() => h.texts().length === 2, "both");
+  assert.deepEqual(h.texts(), ["video", "text"]);
+});
+
+void test("a file whose delivery was interrupted is fetched as soon as it is there", async () => {
+  const { h, alice } = await Harness.running(20);
+  alice.deliverSlow(message("video", new Date()));
+  await delay(700); // many passes
+  alice.fetchResults.delete("video");
+  const finishedAt = Date.now();
+  await until(() => h.texts().length === 1, "video");
+  assert.ok(Date.now() - finishedAt < 200, "without growing pauses");
+});
+
+void test("a file that can never be downloaded is given up while other messages get through", async () => {
+  const { h, alice } = await Harness.running(5);
+  alice.deliverSlow(message("video", new Date()));
+  alice.fetchResults.set("video", { status: "failed", reason: "media could not be downloaded" });
+  alice.deliver(message("only one", new Date()));
+  await delay(600);
+  assert.deepEqual(h.notices, [], "nothing else shows that Threema can be reached");
+  for (let i = 0; h.notices.length === 0 && i < 200; i++) {
+    alice.fetchResults.set("video", { status: "downloading" });
+    await catchUp(h);
+    alice.deliver(message(`text ${i}`, new Date()));
+    await delay(10);
+    alice.fetchResults.set("video", { status: "failed", reason: "media could not be downloaded" });
+    await catchUp(h);
+    await delay(10);
+  }
+  assert.equal(h.notices.length, 1);
+  assert.ok(h.texts().length >= 5);
+});
+
+void test("once the file is there, its message keeps its place like any other", async () => {
+  const { h, alice } = await Harness.running(100);
+  alice.deliverSlow(message("video", new Date(Date.now() - 1)));
+  await catchUp(h); // a pass that finds the download still running
+  h.down = true;
+  alice.fetchResults.delete("video");
+  await until(() => h.tried.length > 0, "first attempt");
+  await delay(10);
+  h.down = false;
+  alice.deliver(message("text", new Date()));
+  await until(() => h.texts().length === 2, "both");
+  assert.deepEqual(h.texts(), ["video", "text"]);
+});
+
+void test("a file that was being downloaded when the bridge stopped arrives after the restart", async () => {
+  const { h, alice } = await Harness.running(20);
+  alice.deliverSlow(message("video", new Date()));
+  await delay(30);
+  await h.stop();
+  // Newer messages do not hide it.
+  h.clock = () => new Date(Date.now() + 10 * MINUTE);
+  await h.events.recordEvent({
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice",
+    direction: "threema-to-matrix",
+    matrixEventId: "$newer",
+    threemaMessageId: "newer"
+  });
+  h.clock = undefined;
+  h.beforeStart = (worker) => void worker.fetchResults.set("video", { status: "downloading" });
+  const restarted = await h.restart(300);
+  restarted.deliver(message("text", new Date()));
+  await delay(30);
+  assert.deepEqual(h.texts(), ["text"], "does not wait for the video");
+  restarted.fetchResults.delete("video");
+  await until(() => h.texts().length === 2, "video");
 });
 
 void test("an incomplete list keeps the anchor", async () => {

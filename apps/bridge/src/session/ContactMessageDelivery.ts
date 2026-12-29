@@ -126,6 +126,10 @@ interface MissingMessage {
   countedAt: number;
   /** Sending it once got no answer although the homeserver was up; the next pass continues after it. */
   endedPass: boolean;
+  /** Its file is still being downloaded. No other message waits for it. */
+  downloading: boolean;
+  /** {@link LoginDelivery.#bridged} when an attempt was last counted. */
+  bridgedBefore: number;
 }
 
 interface RunningSession {
@@ -165,6 +169,8 @@ class LoginDelivery {
   /** False until the messages received while the session was down are listed. */
   #backlogListed = false;
   readonly #heldReadReceipts = new Set<string>();
+  /** Number of messages sent to Matrix. */
+  #bridged = 0;
 
   public constructor(options: ContactMessageDeliveryOptions, login: LoginKey) {
     this.#options = options;
@@ -248,18 +254,35 @@ class LoginDelivery {
   }
 
   public async deliver(message: IncomingThreemaMessageEvent): Promise<void> {
-    await this.#uninterrupted(this.#missing.size > 0 ? this.#deliverInOrder(message) : this.#deliverNow(message));
+    let step: Promise<void>;
+    if (message.mediaPending) step = this.#expectFile(message);
+    else if ([...this.#missing.values()].some(({ downloading }) => !downloading)) step = this.#deliverInOrder(message);
+    else step = this.#deliverNow(message);
+    await this.#uninterrupted(step);
+  }
+
+  /** The message counts as missing until its file is downloaded. Passes ask for it, in case it is not delivered. */
+  async #expectFile(message: IncomingThreemaMessageEvent): Promise<void> {
+    this.#addMissing(message, describeSender(message)).downloading = true;
+    const session = this.#session;
+    if (session?.dueAt === Infinity && !session.passing) this.#scheduleRepeat(session);
+    await this.#saveAnchor();
   }
 
   async #deliverNow(message: IncomingThreemaMessageEvent): Promise<void> {
     const { conversationTag, messageId } = message;
+    // The owner has not seen the file that comes now. What they read from here on may be this one.
+    if (this.#missing.has(messageId)) this.#heldReadReceipts.delete(conversationTag);
     this.#sending.set(conversationTag, (this.#sending.get(conversationTag) ?? 0) + 1);
     try {
       await this.#send(message);
+      this.#bridged++;
+      if (this.#missing.delete(messageId)) await this.#saveAnchor();
     } catch (err) {
       const { loginId } = this.#login;
       this.#logger.error({ err, loginId, messageId }, "Sending a Threema message to Matrix failed; it is repeated");
       const missing = this.#addMissing(message, describeSender(message));
+      missing.downloading = false;
       if (wasRefused(err)) this.#countAttempt(missing);
       const session = this.#session;
       // A running pass sees at its end that this message is missing.
@@ -273,7 +296,7 @@ class LoginDelivery {
     }
   }
 
-  /** Older messages are still missing: a pass sends them all in the order they were received. */
+  /** For later: a pass sends all missing messages in the order they were received. */
   async #deliverInOrder(message: IncomingThreemaMessageEvent): Promise<void> {
     this.#addMissing(message, describeSender(message));
     const session = this.#session;
@@ -296,7 +319,9 @@ class LoginDelivery {
         from: conversationTag.replace(/^contact-/, ""),
         attempts: 0,
         countedAt: -Infinity,
-        endedPass: false
+        endedPass: false,
+        downloading: false,
+        bridgedBefore: this.#bridged
       };
       this.#missing.set(messageId, missing);
     }
@@ -308,6 +333,7 @@ class LoginDelivery {
   #countAttempt(missing: MissingMessage): boolean {
     if (Date.now() - missing.countedAt >= this.#retryDelayMs * ATTEMPT_SPACING_FACTOR) {
       missing.attempts++;
+      missing.bridgedBefore = this.#bridged;
       missing.countedAt = Date.now();
     }
     return missing.attempts >= MAX_ATTEMPTS;
@@ -383,6 +409,7 @@ class LoginDelivery {
     const failures: { readonly messageId: string; readonly missing: MissingMessage; readonly err: unknown }[] = [];
     let bridged = 0;
     let homeserverGone = false;
+    let downloading = false;
     for (const candidate of candidates) {
       const { conversationTag, messageId } = candidate;
       if (this.#givenUp.has(messageId)) continue;
@@ -397,6 +424,10 @@ class LoginDelivery {
       assertRunning(session);
       const fetched = await session.client.fetchBackfillMessage(conversationTag, messageId);
       assertRunning(session);
+      if (fetched.status === "downloading") {
+        this.#addMissing(candidate).downloading = downloading = true;
+        continue;
+      }
       try {
         if (fetched.status === "failed") throw new MessageNotReadableError(fetched.reason);
         // The user has not seen this message yet. What they read from here on may be this one.
@@ -405,10 +436,12 @@ class LoginDelivery {
         await this.#uninterrupted(this.#send(message));
         this.#missing.delete(messageId);
         bridged++;
+        this.#bridged++;
       } catch (err) {
         assertRunning(session);
         const from = fetched.status === "failed" ? undefined : describeSender(fetched.message);
         const missing = this.#addMissing(candidate, from);
+        missing.downloading = false;
         failures.push({ messageId, missing, err });
         this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Sending a missing message failed");
         // Later messages must not overtake this one while the homeserver is away. But if only this
@@ -421,10 +454,15 @@ class LoginDelivery {
     }
 
     session.lastPassComplete = !homeserverGone;
+    // Nothing tells when the download is over, so do not wait too long.
+    if (downloading) this.#repeats = Math.min(this.#repeats, 2);
 
     const givenUp: MissingMessage[] = [];
     for (const { messageId, missing, err } of failures) {
-      if (!(wasRefused(err) || bridged > 0) || !this.#countAttempt(missing)) continue;
+      // A failed download can take several passes, and other messages do not wait for it.
+      const othersGotThrough =
+        err instanceof MessageNotReadableError ? this.#bridged > missing.bridgedBefore : bridged > 0;
+      if (!(wasRefused(err) || othersGotThrough) || !this.#countAttempt(missing)) continue;
       this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Giving up sending a message to Matrix");
       this.#missing.delete(messageId);
       this.#givenUp.add(messageId);
