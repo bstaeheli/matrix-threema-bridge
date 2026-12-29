@@ -203,3 +203,16 @@ void test("before a reaction or message of the owner is sent, the missing messag
     ]
   );
 });
+
+void test("a contact's file that is still being downloaded is passed on, an empty message is not", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  const message = { conversationTag: "contact-ECHOECHO", senderIdentity: "ECHOECHO", messageId: "1" };
+  await emit("incomingMessage", message);
+  assert.deepEqual(calls, []);
+  await emit("incomingMessage", { ...message, mediaPending: true });
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ["deliver"]
+  );
+});

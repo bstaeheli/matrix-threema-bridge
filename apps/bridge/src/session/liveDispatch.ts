@@ -113,7 +113,12 @@ export function createClientFactory(deps: {
         if (message.senderIdentity === undefined) {
           return;
         }
-        const kind = message.media !== undefined ? "media" : message.body !== undefined ? "text" : undefined;
+        const kind =
+          message.media !== undefined || message.mediaPending
+            ? "media"
+            : message.body !== undefined
+              ? "text"
+              : undefined;
         if (kind === undefined) {
           logger.warn(
             {
@@ -135,7 +140,8 @@ export function createClientFactory(deps: {
             loginId: login.loginId,
             from: message.senderIdentity,
             tag: message.conversationTag,
-            mimeType: message.media?.mimeType
+            mimeType: message.media?.mimeType,
+            pending: message.mediaPending
           },
           `Routing incoming Threema ${isGroup ? "group " : ""}${kind} to Matrix`
         );

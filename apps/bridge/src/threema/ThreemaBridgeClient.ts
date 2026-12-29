@@ -52,6 +52,8 @@ export type BackfillFetchResult =
   | { readonly status: "ok"; readonly message: BackfillMessage }
   /** The file no longer exists on the server; `message.body` is its caption, if any. */
   | { readonly status: "media-gone"; readonly message: BackfillMessage; readonly mediaType: string }
+  /** The file is still being downloaded. */
+  | { readonly status: "downloading" }
   /** Not readable now; worth another try later. */
   | { readonly status: "failed"; readonly reason: string };
 
@@ -98,6 +100,8 @@ export interface IncomingThreemaMessageEvent {
   readonly senderAvatarBytes?: Uint8Array;
   readonly body?: string;
   readonly media?: BackfillMessageMedia;
+  /** The message has a file that is not there yet, so `media` is missing. It can be fetched later. */
+  readonly mediaPending?: true;
   readonly groupName?: string;
   /** All current group members (excluding the bridge's own identity). Only set for group messages. */
   readonly groupMembers?: readonly IncomingThreemaGroupMember[];
