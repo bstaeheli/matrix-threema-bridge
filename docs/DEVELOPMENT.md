@@ -138,6 +138,8 @@ tokens or passwords.
 
 `LIVE_SMOKE_GROUP` must be a group that one of the two test identities created and that has no other
 members. The script refuses any other group, because its messages would reach real people.
+Both users need a portal for it. A portal is created by the first message from the other one, so after
+creating the group on a phone, send one message from each side.
 
 The exit code is `0` if no scenario fails, `1` if one fails and `2` if the setup fails.
 
