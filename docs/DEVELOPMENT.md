@@ -89,8 +89,9 @@ parent does not stop it) and waits until the workers and the port are gone. `sta
 sessions are connected, and prints the log file.
 
 With the path of a git worktree, the bridge runs the code of that worktree with the dev setup of the main
-checkout: `start` links `.env` and the two config files, and uses the vendor tree of the main checkout. It
-refuses if the worktree expects another `vendor/threema-desktop` commit.
+checkout: `start` links `.env` and the two config files, and uses the vendor tree of the worktree if it has one,
+else that of the main checkout. It refuses if the worktree uses or expects another `vendor/threema-desktop` commit
+than the main checkout has, because that version could migrate the shared Threema profiles for good.
 
 ```sh
 pnpm install --frozen-lockfile                         # once in the worktree
@@ -116,9 +117,9 @@ the other. A run takes about 10 seconds, with `--restart` about 30.
 | Text both ways, reply, reaction add and withdraw  | always                                                                                  |
 | Read receipt, edit, delete, image, file           | always                                                                                  |
 | Isolation                                         | always: no run event in another room of either user, none from a wrong sender, none twice |
-| Group message both ways                           | only with `LIVE_SMOKE_GROUP`, else `SKIP`                                               |
 | Restart persistence                               | only with `--restart`, else `SKIP`: restarts the bridge, then replies to older messages  |
 | Pairing, actions on the phone (double puppeting)  | manual, they need a phone                                                               |
+| Groups                                            | manual, see below                                                                       |
 
 | Variable                                                     | Meaning                                                             |
 | ------------------------------------------------------------ | ------------------------------------------------------------------- |
@@ -126,7 +127,6 @@ the other. A run takes about 10 seconds, with `--restart` about 30.
 | `LIVE_SMOKE_ALICE_PASSWORD`, `LIVE_SMOKE_BOB_PASSWORD`       | Matrix passwords, required for the first run                        |
 | `LIVE_SMOKE_ALICE_TOKEN`, `LIVE_SMOKE_BOB_TOKEN`             | Matrix access tokens, used instead of password and saved session    |
 | `LIVE_SMOKE_SESSION_FILE`                                    | Saved sessions (default `~/.local/state/matrix-threema-bridge/live-smoke.json`) |
-| `LIVE_SMOKE_GROUP`                                           | `threema_conversation_id` of a group for the group scenario         |
 | `LIVE_SMOKE_HS`                                              | Homeserver URL (default `http://localhost:8008`)                    |
 | `LIVE_SMOKE_DB`                                              | Bridge PostgreSQL URL (default: the dev database on `localhost`)    |
 | `LIVE_SMOKE_TIMEOUT_MS`                                      | Wait per expected event (default `30000`)                           |
@@ -137,10 +137,8 @@ rate-limited, the script waits as long as Synapse asks. To end the sessions, sig
 `live-smoke` of both users and delete the file. Keep the variables in the git-ignored `.envrc`; never commit
 tokens or passwords.
 
-`LIVE_SMOKE_GROUP` must be a group that one of the two test identities created and that has no other
-members. The script refuses any other group, because its messages would reach real people.
-Both users need a portal for it. A portal is created by the first message from the other one, so after
-creating the group on a phone, send one message from each side.
+The script sends only to the 1:1 chats of the two test identities. It cannot see Threema's own member list of a
+group, so a message to a group could reach real people. Test groups by hand, in a group whose members you know.
 
 The exit code is `0` if no scenario fails, `1` if one fails and `2` if the setup fails.
 

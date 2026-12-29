@@ -11,8 +11,8 @@
 # The bridge is found through its listening port, never by a name pattern: signalling the `pnpm dev:bridge`
 # parent does not stop it. Nothing is ever killed with SIGKILL, since that can damage a Threema profile.
 #
-# A git worktree has no config, .env or vendor tree of its own. `start` links the git-ignored files from the
-# main checkout and uses its vendor tree, if that is at the commit the worktree expects.
+# A new git worktree has no config, .env or vendor tree. `start` links the git-ignored files from the
+# main checkout and uses its vendor tree, unless the worktree has its own. Both must be at the same commit.
 #
 # Environment: BRIDGE_PORT (default 9000), BRIDGE_LOG (default: a new file in $TMPDIR).
 set -euo pipefail
@@ -83,10 +83,40 @@ stop() {
   die "still running after ${STOP_TIMEOUT}s:${alive:- (port $PORT busy)}. Look at the log before you kill anything."
 }
 
+main_checkout() { git -C "$1" worktree list --porcelain | sed -n '1s/^worktree //p'; }
+
+# Commit of the vendor tree in checkout $1. In an empty submodule directory, git would answer for the checkout.
+vendor_commit() {
+  local vendor="$1/vendor/threema-desktop"
+  [[ "$(git -C "$vendor" rev-parse --show-toplevel 2>/dev/null)" == "$(realpath "$vendor")" ]] ||
+    die "cannot read the version of $vendor"
+  git -C "$vendor" rev-parse HEAD
+}
+
+# Sets UPSTREAM_ROOT to the checkout whose vendor tree the bridge will use: its own, else that of the main checkout.
+# Refuses another upstream version than in the main checkout: it could migrate the shared Threema profiles, which
+# cannot be undone.
+check_vendor() {
+  local dir main expected actual
+  dir="$(cd "$1" && git rev-parse --show-toplevel)"
+  main="$(main_checkout "$dir")"
+  expected="$(vendor_commit "$main")"
+  if [[ -e "$dir/vendor/threema-desktop/package.json" ]]; then
+    export UPSTREAM_ROOT="$dir"
+    actual="$(vendor_commit "$dir")"
+  else
+    export UPSTREAM_ROOT="$main"
+    actual="$(git -C "$dir" rev-parse HEAD:vendor/threema-desktop)"
+  fi
+  [[ "$actual" == "$expected" ]] ||
+    die "$dir uses vendor/threema-desktop at $actual, but $main has $expected. The bridge was not started."
+}
+
 start() {
-  local dir="$1" main log expected actual running
+  local dir="$1" main log running
   dir="$(cd "$dir" && git rev-parse --show-toplevel)"
-  main="$(git -C "$dir" worktree list --porcelain | sed -n '1s/^worktree //p')"
+  main="$(main_checkout "$dir")"
+  check_vendor "$dir"
   running="$(bridge_pid)" # an own statement, so that its failure ends the script
   [[ -z "$running" ]] || die "a bridge is already running: $(status)"
   [[ -d "$dir/apps/bridge/node_modules" ]] || die "run 'pnpm install --frozen-lockfile' in $dir first"
@@ -97,13 +127,6 @@ start() {
     ln -s "$main/$f" "$dir/$f"
     echo "Linked $f from $main"
   done
-  if [[ ! -e "$dir/vendor/threema-desktop/package.json" ]]; then
-    expected="$(git -C "$dir" rev-parse HEAD:vendor/threema-desktop)"
-    actual="$(git -C "$main/vendor/threema-desktop" rev-parse HEAD)"
-    # A different upstream version could migrate the Threema profiles, which cannot be undone.
-    [[ "$expected" == "$actual" ]] || die "$dir needs vendor/threema-desktop at $expected, $main has $actual"
-    export UPSTREAM_ROOT="$main"
-  fi
 
   log="${BRIDGE_LOG:-$(mktemp "${TMPDIR:-/tmp}/dev-bridge-XXXXXX.log")}"
   (umask 077 && : >"$log")
@@ -141,6 +164,7 @@ case "${1:-}" in
   restart)
     running="$(bridge_pid)"
     target="${2:-$([[ -n "$running" ]] && checkout_of "$running" || echo "$here")}"
+    check_vendor "$target" # before the stop, so that a refusal leaves the running bridge alone
     stop
     start "$target"
     ;;
