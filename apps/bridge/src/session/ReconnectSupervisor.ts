@@ -95,16 +95,18 @@ export class ReconnectSupervisor {
     this.#schedule(target, entry);
   }
 
-  /** Cancel any pending reconnect for a login (e.g. on a deliberate stop). */
-  public cancel(loginId: string): void {
+  /** Cancel any pending reconnect for a login (e.g. on a deliberate stop). True if there was one. */
+  public cancel(loginId: string): boolean {
     const entry = this.#entries.get(loginId);
+    const wasPending = entry !== undefined && (entry.timer !== undefined || entry.inFlight);
     if (entry?.timer !== undefined) {
       this.#clearTimeout(entry.timer);
     }
     this.#entries.delete(loginId);
+    return wasPending;
   }
 
-  /** Start (or remove) a session without a pending reconnect interrupting it; reconnect only if that fails. */
+  /** Start a session without a pending reconnect interrupting it; reconnect only if the start fails. */
   public async startInstead<T>(target: ReconnectTarget, start: () => Promise<T>): Promise<T> {
     this.cancel(target.loginId);
     try {

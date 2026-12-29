@@ -10,6 +10,7 @@ import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
 import { sendSessionDownNotice } from "../src/session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "../src/session/sessionRefusal.js";
+import { unpairLogin } from "../src/session/unpairLogin.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
@@ -166,7 +167,7 @@ async function setup(
       await sleep(5);
     }
   };
-  return { manager, supervisor, workers, notices, events, logged, status, until, overlaps: () => overlaps };
+  return { logins, manager, supervisor, workers, notices, events, logged, status, until, overlaps: () => overlaps };
 }
 
 for (const failure of ["crash", "killed", "hang", "spawn error", { fatal: "no space left on device" }] as const) {
@@ -361,4 +362,50 @@ void test("a stop that takes long does not forget the session that replaced the 
   assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "running");
   await manager.stopAllSessions();
   assert.equal(running, 0);
+});
+
+for (const [name, start, unpairFails, forks, notices] of [
+  ["works", "crash", undefined, 1, 0],
+  ["fails, the login stays", "crash", "before the login is removed", 4, 1],
+  ["fails, the login is gone", "crash", "after the login is removed", 1, 0],
+  [
+    "fails for a login that needs a new pairing",
+    { fatal: "Threema refused the session: client-was-dropped" },
+    "before the login is removed",
+    1,
+    1
+  ]
+] as const) {
+  void test(`unpairing during the retries: it ${name}`, async (t) => {
+    const s = await setup(t, { alice: [start] });
+    await s.manager.startStoredSessions();
+    if (unpairFails !== undefined) {
+      t.mock.method(s.manager, "unpairUser", async () => {
+        if (unpairFails.startsWith("after")) await s.logins.deleteUserLogin("alice");
+        throw new Error("no permission");
+      });
+    }
+    const deps = { sessionManager: s.manager, reconnectSupervisor: s.supervisor };
+    const unpairing = unpairLogin("@alice:localhost", deps);
+    if (unpairFails === undefined) assert.equal(await unpairing, true);
+    else await assert.rejects(unpairing, /no permission/);
+    await sleep(200);
+    assert.equal(s.workers.alice!.length, forks);
+    assert.equal(s.notices.length, notices);
+    const scheduled = s.logged.filter((line) => line.includes("Scheduling Threema session reconnect")).length;
+    assert.equal(scheduled, forks === 4 ? 1 + 3 : start === "crash" ? 1 : 0);
+  });
+}
+
+void test("a session that was given up is not started again by an unpairing that fails", async (t) => {
+  const s = await setup(t, { alice: ["crash"] });
+  await s.manager.startStoredSessions();
+  await s.until(() => s.notices.length === 1);
+  t.mock.method(s.manager, "unpairUser", () => Promise.reject(new Error("no permission")));
+  await assert.rejects(
+    unpairLogin("@alice:localhost", { sessionManager: s.manager, reconnectSupervisor: s.supervisor })
+  );
+  await sleep(150);
+  assert.equal(s.workers.alice!.length, 4);
+  assert.equal(s.notices.length, 1);
 });

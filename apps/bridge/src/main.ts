@@ -35,6 +35,7 @@ import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor, type ReconnectTarget } from "./session/ReconnectSupervisor.js";
 import { sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "./session/sessionRefusal.js";
+import { unpairLogin } from "./session/unpairLogin.js";
 import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
 import { OwnEventQueue } from "./session/OwnEventQueue.js";
 import { createClientFactory } from "./session/liveDispatch.js";
@@ -308,12 +309,7 @@ async function main(): Promise<void> {
         logger.info({ loginId, matrixUserId }, "Pairing completed, session started");
       },
       unpairUser: async (matrixUserId) => {
-        const status = await sessionManager.getStatus(matrixUserId);
-        const unpair = () => sessionManager.unpairUser(matrixUserId);
-        // No reconnect may start a worker on a profile that is being deleted.
-        return status?.loginStatus !== "paired" || status.sessionStatus === "running"
-          ? await unpair()
-          : await reconnectSupervisor.startInstead(status, unpair);
+        return await unpairLogin(matrixUserId, { sessionManager, reconnectSupervisor });
       },
       repairRoomsForUser: async (matrixUserId) => {
         const logins = await userLoginStore.listUserLogins(matrixUserId);
