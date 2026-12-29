@@ -267,17 +267,12 @@ Pin a specific `:X.Y.Z` tag in production rather than `:latest` so updates are d
 
 ### Upgrading to v0.7.0 or later: new image location
 
-From v0.7.0 on, images are published to the GitHub container registry instead of Codeberg:
+From v0.7.0 on, images are published to the GitHub container registry, as
+`ghcr.io/bstaeheli/matrix-threema-bridge`. Images up to v0.6.0 were on Codeberg and are no longer
+available, so use v0.7.0 or later.
 
-| Versions           | Image                                          |
-| ------------------ | ---------------------------------------------- |
-| up to v0.6.0       | `codeberg.org/bstaeheli/matrix-threema-bridge` |
-| v0.7.0 and later   | `ghcr.io/bstaeheli/matrix-threema-bridge`      |
-
-Change the `image:` line of the `bridge` service in your compose file before you pull; the old
-location, including its `:latest` tag, gets no further updates. Older image tags are not carried
-over to `ghcr.io`: to run v0.6.0 or earlier, keep a local copy of the image or build it from the
-git tag (Step 1, Option B). Volumes, config and registration are unaffected by the move.
+Change the `image:` line of the `bridge` service in your compose file before you pull. Volumes,
+config and registration are unaffected by the move.
 
 ### Running as a different user
 
