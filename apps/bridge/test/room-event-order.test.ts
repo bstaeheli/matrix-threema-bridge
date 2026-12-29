@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
@@ -230,7 +231,7 @@ void test("a file that hangs or fails is not sent, with a notice, and the next m
     assert.equal(notices.length, 3);
     assert.match(notices[0]!.body, reason);
     assert.match(notices[1]!.body, /^Threema edit failed: .*never sent/);
-    assert.match(notices[2]!.body, /^Threema redaction failed: .*never sent/);
+    assert.match(notices[2]!.body, /^Threema redaction failed: .*never sent.*single edit/);
     assert.ok(notices.every(({ roomId }) => roomId === ROOM));
   }
 });
@@ -323,6 +324,40 @@ void test("an edit that Threema refuses is reported", async () => {
     notices.map(({ body }) => body),
     ["Threema edit failed: too old"]
   );
+});
+
+void test("an edit of a contact's message or of a deleted one is refused in plain words", async () => {
+  const source = readFileSync(
+    new URL("../src/threema/runtime/headless-backend-runtime.runtime.ts", import.meta.url),
+    "utf8"
+  );
+  const start = source.indexOf("async function editMessage(");
+  const end = source.indexOf("async function deleteMessage(");
+  assert.ok(start !== -1 && end > start, "editMessage not found in the runtime source");
+  const edited: string[] = [];
+  // As upstream: only own messages have `fromLocal`, and deleted ones cannot be edited at all.
+  const controllers = [
+    { editMessage: { fromLocal: async ({ newText }: { newText: string }) => void edited.push(newText) } },
+    { editMessage: { fromRemote: async () => {} } },
+    {}
+  ];
+  const conversation = {
+    get: () => ({
+      controller: { getMessage: (id: bigint) => ({ get: () => ({ controller: controllers[Number(id)] }) }) }
+    })
+  };
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const editMessage = new Function("getConversationByTag", `${source.slice(start, end)}; return editMessage;`)(
+    () => conversation
+  ) as (conversationTag: string, messageId: string, newText: string) => Promise<void>;
+
+  await editMessage("contact-ECHOECHO", "0", "own");
+  for (const id of ["1", "2"]) {
+    await assert.rejects(editMessage("contact-ECHOECHO", id, "x"), {
+      message: "In Threema, you can edit only your own messages, and only if they are not deleted."
+    });
+  }
+  assert.deepEqual(edited, ["own"]);
 });
 
 void test("commands do not wait: not for a file, and stop-pairing not for the pairing", async () => {

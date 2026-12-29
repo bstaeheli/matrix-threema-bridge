@@ -812,6 +812,8 @@ message. Rooms do not wait for each other.
 - A file that is not loaded from the homeserver after 2 min is not sent, as it would be out of order later. The user
   gets a notice in the room, and the next messages go on. Each file has its own limit, so several files that hang add
   up. A reply to such a file is sent without the quote, and a reaction to it is dropped.
+- Sending to a worker has no time limit. If a worker hangs, each room with a message for it waits until the worker
+  ends. The rooms of other users go on.
 - If a user edits or deletes their own message and the bridge does not know it in Threema, because it was never sent or
   is older than the bridge, they get a notice. There is none if it was already deleted when the homeserver delivered
   it, for example after a downtime.

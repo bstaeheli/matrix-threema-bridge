@@ -462,7 +462,10 @@ export class MatrixAppServiceRuntime {
     if (routed.handled) return { kind: "matrix-to-threema" };
     release();
     if (routed.unknownTarget === true && !deletedOnArrival && (await this.#isOwnMessage(event, event.redacts))) {
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema redaction failed: ${NOT_IN_THREEMA}`);
+      await this.#failureMessenger?.sendNotice(
+        event.roomId,
+        `Threema redaction failed: ${NOT_IN_THREEMA} A single edit cannot be deleted in Threema either.`
+      );
     }
     return { kind: "ignored", reason: "unsupported-event" };
   }
