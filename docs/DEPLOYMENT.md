@@ -59,6 +59,8 @@ docker compose -f docker-compose.production.yml build \
 This tags the locally built image with the same name the compose file runs, so
 `docker compose up` uses your build instead of pulling.
 
+Compose needs both values in `.env` for the build too, so create `.env` first (Step 2).
+
 ## Step 2: Configure
 
 Create a directory for the deployment and download the compose file and the two templates into it
