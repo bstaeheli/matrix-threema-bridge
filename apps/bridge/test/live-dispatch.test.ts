@@ -134,7 +134,7 @@ void test("dispatchIncomingThreemaMessage: group media without groupName → rou
 });
 
 /** The client of a session whose worker process is `child`. */
-async function startClient(calls: unknown[][]) {
+async function startClient(calls: unknown[][], catchUp?: () => Promise<void>) {
   const child = Object.assign(new EventEmitter(), { send: () => {}, kill: () => {} });
   const record =
     (name: string) =>
@@ -150,9 +150,11 @@ async function startClient(calls: unknown[][]) {
     logger,
     getIncomingText: () => ({
       routeOwnReaction: record("reaction"),
-      routeOwnMessage: record("message")
+      routeOwnMessage: record("message"),
+      routeIncomingReaction: record("contact reaction"),
+      routeOwnReadReceipt: record("read")
     }),
-    contactMessages: { deliver: record("deliver"), catchUp: record("catchUp") },
+    contactMessages: { deliver: record("deliver"), catchUp: catchUp ?? record("catchUp") },
     ownEvents: {
       add: (owner: string, task: () => Promise<void>, bytes?: number) => {
         calls.push(["add", owner, bytes]);
@@ -202,6 +204,31 @@ void test("before a reaction or message of the owner is sent, the missing messag
       ["message"]
     ]
   );
+});
+
+void test("a contact's reaction and the owner's read mark wait for their message, and are tried if it does not come", async () => {
+  for (const comes of [true, false]) {
+    const calls: unknown[][] = [];
+    let end!: () => void;
+    const waiting = new Promise<void>((resolve, reject) => (end = comes ? resolve : () => reject(new Error("away"))));
+    const emit = await startClient(calls, () => waiting);
+    const conversationTag = "contact-ECHOECHO";
+    const reaction = { conversationTag, targetMessageId: "1", senderIdentity: "ECHOECHO", emoji: "x" };
+    await emit("incomingReaction", { ...reaction, action: "apply" });
+    await emit("incomingReaction", { ...reaction, action: "withdraw" });
+    await emit("ownReadReceipt", { conversationTag, messageId: "1" });
+    assert.deepEqual(calls, []);
+    end();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+      calls.map(([name, event]) => [name, (event as { action?: string }).action]),
+      [
+        ["contact reaction", "apply"],
+        ["contact reaction", "withdraw"],
+        ["read", undefined]
+      ]
+    );
+  }
 });
 
 void test("a contact's file that is still being downloaded is passed on, an empty message is not", async () => {

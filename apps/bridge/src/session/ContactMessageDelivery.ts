@@ -26,14 +26,15 @@ const DEFAULT_WINDOW_MS = 7 * 24 * 3600 * 1000;
  * bridged are deduplicated.
  */
 const ANCHOR_OVERLAP_MS = 60_000;
-const DEFAULT_BACKLOG_TIMEOUT_MS = 60_000;
+const DEFAULT_BACKLOG_TIMEOUT_MS = 45_000;
 /** Read receipts wait for the backlog for at most this many times the backlog timeout (10 min). */
-const RECEIPT_TIMEOUT_FACTOR = 10;
+const RECEIPT_TIMEOUT_FACTOR = 40 / 3;
 /**
- * Events of the owner wait for the first pass for at most this many times the backlog timeout (70 s). Longer than
- * the timeout, so that they still come after the pass that it starts.
+ * Events of the owner wait for the first pass for at most this many times the backlog timeout (55 s). Longer than
+ * the timeout, so that they still come after the pass that it starts, but less than what counts as an outage in
+ * `OwnEventQueue`.
  */
-const FIRST_PASS_TIMEOUT_FACTOR = 7 / 6;
+const FIRST_PASS_TIMEOUT_FACTOR = 11 / 9;
 /** How long stopping a session waits for the messages being sent to Matrix right now. */
 const STOP_TIMEOUT_MS = 5_000;
 /** How long the events of the owner wait for the missing messages of a chat. */
@@ -321,8 +322,8 @@ class LoginDelivery {
     this.#addMissing(message, describeSender(message));
     const session = this.#session;
     if (session !== undefined) {
-      // After a start, usually nothing failed: the message is only late for the first pass.
-      const pause = this.#backlogListed ? this.#retryDelayMs : 0;
+      // A message that is only late for the pass over the backlog does not wait: usually nothing failed.
+      const pause = this.#backlogListed || !session.backlogProcessed ? this.#retryDelayMs : 0;
       this.#schedule(session, Math.max(Date.now(), session.lastPassAt + pause));
     }
     await this.#saveAnchor();

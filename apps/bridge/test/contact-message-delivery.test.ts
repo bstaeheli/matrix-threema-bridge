@@ -345,6 +345,30 @@ void test("without a signal the backfill runs after the timeout, and again once 
   assert.deepEqual(h.texts(), ["early", "late", "live"]);
 });
 
+void test("while the backlog is not reported, new messages share a pass", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  let passes = 0;
+  h.beforeStart = ({ client }) => {
+    const list = client.listBackfillCandidates!.bind(client);
+    client.listBackfillCandidates = async (since) => {
+      passes++;
+      return await list(since);
+    };
+  };
+  await h.startBridge(20, 300);
+  await until(() => passes === 1, "first pass");
+  const texts = Array.from({ length: 8 }, (_, i) => `live${i}`);
+  for (const text of texts) {
+    h.workers.get("alice")!.deliver(message(text, new Date()));
+    await delay(10);
+  }
+  await until(() => h.texts().length === texts.length, "all sent");
+  assert.deepEqual(h.texts(), texts);
+  assert.equal(passes, 2);
+  await h.stop();
+});
+
 void test("a slow login does not delay another login", async () => {
   const h = new Harness();
   await h.addLogin("alice", ago(60 * MINUTE));
