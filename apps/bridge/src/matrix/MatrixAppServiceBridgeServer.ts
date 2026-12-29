@@ -8,6 +8,7 @@ import {
 } from "matrix-appservice-bridge";
 
 export { MembershipCache };
+import { mirroredMarkerFrom } from "./DoublePuppet.js";
 import type {
   MatrixAppServiceReadReceipt,
   MatrixAppServiceRuntime,
@@ -177,6 +178,7 @@ export function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent |
     roomId: event.room_id,
     sender: event.sender,
     type: event.type,
+    sentAtMs: event.origin_server_ts,
     content: {
       msgtype: typeof event.content["msgtype"] === "string" ? event.content["msgtype"] : undefined,
       body: typeof event.content["body"] === "string" ? event.content["body"] : undefined,
@@ -184,7 +186,8 @@ export function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent |
       filename: typeof event.content["filename"] === "string" ? event.content["filename"] : undefined,
       info: isMatrixMediaInfo(event.content["info"]) ? event.content["info"] : undefined,
       relatesTo: toRelatesTo(event.content["m.relates_to"]),
-      newContentBody: newContentBodyFrom(event.content["m.new_content"])
+      newContentBody: newContentBodyFrom(event.content["m.new_content"]),
+      mirrored: mirroredMarkerFrom(event.content)
     },
     redacts: typeof event["redacts"] === "string" ? event["redacts"] : redactsFromContent(event.content["redacts"])
   };
@@ -225,24 +228,21 @@ function redactsFromContent(value: unknown): string | undefined {
 /**
  * Extract per-user read receipts from an ephemeral `m.receipt` event. Shape:
  * `{ content: { [eventId]: { "m.read": { [userId]: { ts } } } }, room_id }`. Threema can only
- * mark "read up to here" at the conversation level, so we collapse to the set of users who read
- * anything in the room (the specific event id is not needed).
+ * mark "read up to here" at the conversation level, so there is one receipt per user, with all
+ * events that the user read.
  */
-function toReadReceipts(event: ReadReceiptEvent): readonly MatrixAppServiceReadReceipt[] {
-  const seen = new Set<string>();
-  const receipts: MatrixAppServiceReadReceipt[] = [];
+export function toReadReceipts(event: ReadReceiptEvent): readonly MatrixAppServiceReadReceipt[] {
+  const eventIdsByUser = new Map<string, string[]>();
   const content = event.content as Record<string, unknown>;
-  for (const perEvent of Object.values(content)) {
+  for (const [eventId, perEvent] of Object.entries(content)) {
     if (typeof perEvent !== "object" || perEvent === null) continue;
     const read = (perEvent as Record<string, unknown>)["m.read"];
     if (typeof read !== "object" || read === null) continue;
     for (const userId of Object.keys(read)) {
-      if (seen.has(userId)) continue;
-      seen.add(userId);
-      receipts.push({ roomId: event.room_id, sender: userId });
+      eventIdsByUser.set(userId, [...(eventIdsByUser.get(userId) ?? []), eventId]);
     }
   }
-  return receipts;
+  return [...eventIdsByUser].map(([sender, eventIds]) => ({ roomId: event.room_id, sender, eventIds }));
 }
 
 function isMatrixMediaInfo(value: unknown): value is NonNullable<MatrixAppServiceMessageEvent["content"]["info"]> {

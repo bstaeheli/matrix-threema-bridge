@@ -36,10 +36,20 @@ export class SqlBridgeEventStore implements BridgeEventStore {
   public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
     const insertVerb = this.#dialect === "postgres" ? "INSERT INTO events" : "INSERT OR IGNORE INTO events";
     const onConflict = this.#dialect === "postgres" ? " ON CONFLICT DO NOTHING" : "";
+    // In the same statement, to leave no gap after a separate lookup. PostgreSQL still does not see a mapping
+    // that another connection stores at the same moment. That is harmless: events with the marker of this
+    // bridge are recognized before the claim (AppServiceTextMessageRouter.acceptMirrored).
+    const isOutbound = input.direction === "matrix-to-threema" && input.matrixEventId !== undefined;
+    const unlessMirrored = isOutbound
+      ? ` WHERE NOT EXISTS (
+           SELECT 1 FROM events
+           WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ? AND direction = 'threema-to-matrix'
+         )`
+      : "";
     const { changes } = await this.#executor.run(
       `${insertVerb}
        (event_id, owner_matrix_user_id, login_id, threema_message_id, matrix_event_id, direction, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?)${onConflict}`,
+       SELECT ?, ?, ?, ?, ?, ?, ?${unlessMirrored}${onConflict}`,
       [
         randomUUID(),
         input.ownerMatrixUserId,
@@ -47,7 +57,8 @@ export class SqlBridgeEventStore implements BridgeEventStore {
         input.threemaMessageId ?? null,
         input.matrixEventId ?? null,
         input.direction,
-        toIsoTimestamp(this.#now())
+        toIsoTimestamp(input.timestamp ?? this.#now()),
+        ...(isOutbound ? [input.ownerMatrixUserId, input.loginId, input.matrixEventId] : [])
       ]
     );
     return { inserted: changes === 1 };
@@ -158,7 +169,8 @@ export class SqlBridgeEventStore implements BridgeEventStore {
     if ("matrixEventId" in key) {
       await this.#executor.run(
         `DELETE FROM events
-         WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?`,
+         WHERE owner_matrix_user_id = ? AND login_id = ? AND matrix_event_id = ?
+           AND direction = 'matrix-to-threema'`,
         [ownerMatrixUserId, loginId, key.matrixEventId]
       );
     } else {

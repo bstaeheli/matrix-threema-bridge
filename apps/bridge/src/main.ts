@@ -128,8 +128,10 @@ async function main(): Promise<void> {
     // --- Double puppeting (#26) ---
     // Owner-attributed reactions/reads/auto-join via a per-owner token minted through the
     // double-puppet appservice. Opt-in; every failure degrades to single-puppet behavior.
+    const botUserId = `@${config.appservice.sender_localpart}:${config.homeserver.domain}`;
     const doublePuppet = new DoublePuppetService({
       enabled: config.double_puppet.enabled,
+      botUserId,
       asToken: config.double_puppet.as_token,
       homeserverUrl: config.homeserver.address,
       state: bridgeStateStore,
@@ -203,7 +205,6 @@ async function main(): Promise<void> {
     });
 
     // --- Matrix Bot identity ---
-    const botUserId = `@${config.appservice.sender_localpart}:${config.homeserver.domain}`;
     const isAllowedUser = createAllowedUserMatcher(config.bridge.allowed_users);
     const isGhostUser = (matrixUserId: string) => isBridgeGhostUser(config.homeserver.domain, matrixUserId);
 
@@ -251,7 +252,8 @@ async function main(): Promise<void> {
       reactions: reactionStore,
       displaynameTemplate: config.bridge.displayname_template,
       spaces: spaceManager,
-      doublePuppet
+      doublePuppet,
+      logger
     });
 
     // --- Management Commands ---
@@ -357,6 +359,7 @@ async function main(): Promise<void> {
       clients: sessionManager,
       events: eventStore,
       reactions: reactionStore,
+      ownThreemaIdentity: async (loginId) => (await userLoginStore.getUserLogin(loginId))?.ownThreemaIdentity,
       downloadMatrixContent: async (mxcUrl) => {
         if (bridgeInstance === undefined) {
           throw new Error("Matrix bridge is not running yet");
@@ -388,7 +391,9 @@ async function main(): Promise<void> {
         reactions: config.bridge.features.reactions,
         readReceipts: config.bridge.features.read_receipts
       },
-      managementRooms: managementRoomManager
+      managementRooms: managementRoomManager,
+      logger,
+      isMirroredReadReceipt: (matrixUserId, eventId) => doublePuppet.isMirroredReadReceipt(matrixUserId, eventId)
     });
 
     // --- Worker environment ---
@@ -494,6 +499,7 @@ async function main(): Promise<void> {
       logger,
       bootstrapLogger,
       getBridgeInstance: () => bridgeInstance,
+      runtime,
       database,
       sessionManager,
       reconnectSupervisor,

@@ -233,6 +233,10 @@ their own phone do not appear in Matrix. With it, the bridge sends them under th
 account and joins the user to new portal rooms. It is off by default and applies to all users of the
 bridge. [FEATURES.md](FEATURES.md#bridged-content) lists what is not covered.
 
+The bridge marks these messages. If a user forwards one to another Matrix room, some clients copy the
+marker too, so the members of that room can see the room ID of the original chat and that the message
+came from Threema.
+
 It needs a second AppService registration on your homeserver. If you already have one for other
 bridges (for example mautrix), use its `as_token` and continue with step 3.
 
