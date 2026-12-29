@@ -181,6 +181,11 @@ async function createMinimalUpstreamFixture(): Promise<string> {
   );
   await writeFixture(
     upstreamRoot,
+    path.join("apps", "desktop", "src", "common", "network", "protocol", "task", "csp", "outgoing-delete-message.ts"),
+    "export class OutgoingDeleteMessageTask {}"
+  );
+  await writeFixture(
+    upstreamRoot,
     path.join("apps", "desktop", "src", "common", "dom", "utils", "endpoint.ts"),
     [
       "export function createEndpointService({ logging }) {",

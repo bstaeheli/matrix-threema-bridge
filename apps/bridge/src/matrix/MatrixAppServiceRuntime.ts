@@ -713,11 +713,9 @@ export class MatrixAppServiceMessenger implements ManagementMessenger {
     this.#botUserId = options.botUserId;
   }
 
-  public async sendNotice(roomId: string, body: string): Promise<void> {
-    await this.#botIntent().sendEvent(roomId, "m.room.message", {
-      msgtype: "m.notice",
-      body
-    });
+  /** For `transactionId`, see {@link MatrixAppServiceIntent.sendEvent}. */
+  public async sendNotice(roomId: string, body: string, transactionId?: string): Promise<void> {
+    await this.#botIntent().sendEvent(roomId, "m.room.message", { msgtype: "m.notice", body }, transactionId);
   }
 
   public async sendImage(roomId: string, image: ManagementImageMessage): Promise<void> {

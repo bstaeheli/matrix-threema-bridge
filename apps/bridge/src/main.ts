@@ -37,6 +37,7 @@ import { ReconnectSupervisor, type ReconnectTarget } from "./session/ReconnectSu
 import { sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "./session/sessionRefusal.js";
 import { unpairLogin } from "./session/unpairLogin.js";
+import { UnsentMessageReporter } from "./session/unsentMessages.js";
 import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
 import { OwnEventQueue } from "./session/OwnEventQueue.js";
 import { createClientFactory } from "./session/liveDispatch.js";
@@ -195,6 +196,14 @@ async function main(): Promise<void> {
       }
     });
 
+    const unsentMessages = new UnsentMessageReporter({
+      events: eventStore,
+      portals: portalStore,
+      bridgeState: bridgeStateStore,
+      sendNotice: (roomId, body, transactionId) => messenger.sendNotice(roomId, body, transactionId),
+      logger
+    });
+
     const ownEvents = new OwnEventQueue({ logger, notifyOwner });
 
     const onSessionRefused = (target: ReconnectTarget, refusal: SessionRefusal): void => {
@@ -226,7 +235,17 @@ async function main(): Promise<void> {
       clientFactory,
       logger,
       keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword),
-      onSessionStarting: (login) => contactMessages.onSessionStarting(login),
+      onSessionStarting: async (login) => {
+        const startDelivery = await contactMessages.onSessionStarting(login);
+        return (client) => {
+          const stopReporting = unsentMessages.start(login, client);
+          const stopDelivery = startDelivery(client);
+          return async () => {
+            stopReporting();
+            await stopDelivery();
+          };
+        };
+      },
       onStartFailed: (target, error) => reportFailedStart(target, error, { reconnectSupervisor, onSessionRefused })
     });
 

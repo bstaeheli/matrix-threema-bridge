@@ -18,7 +18,8 @@ import type {
   SendMediaMessageOptions,
   SendReactionOptions,
   SendTextMessageOptions,
-  SentThreemaMessage
+  SentThreemaMessage,
+  UnsentMessage
 } from "../threema/ThreemaBridgeClient.js";
 
 // ---------------------------------------------------------------------------
@@ -101,6 +102,12 @@ export interface FetchBackfillCommand {
   readonly messageId: string;
 }
 
+export interface ListUnsentCommand {
+  readonly kind: "command";
+  readonly type: "listUnsent";
+  readonly id: string;
+}
+
 export interface FinishSendingCommand {
   readonly kind: "command";
   readonly type: "finishSending";
@@ -132,6 +139,7 @@ export type ParentToChildMessage =
   | WaitForBacklogCommand
   | ListBackfillCommand
   | FetchBackfillCommand
+  | ListUnsentCommand
   | FinishSendingCommand
   | DisconnectCommand
   | StartPairingCommand;
@@ -152,6 +160,7 @@ export type CommandResultMap = {
   waitForBacklog: void;
   listBackfill: BackfillCandidateList;
   fetchBackfill: BackfillFetchResult;
+  listUnsent: readonly UnsentMessage[];
   finishSending: void;
   disconnect: void;
   startPairing: void;

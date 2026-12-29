@@ -347,9 +347,11 @@ void test("an edit of a contact's message or of a deleted one is refused in plai
     })
   };
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
-  const editMessage = new Function("getConversationByTag", `${source.slice(start, end)}; return editMessage;`)(
-    () => conversation
-  ) as (conversationTag: string, messageId: string, newText: string) => Promise<void>;
+  const editMessage = new Function(
+    "getConversationByTag",
+    "unsent",
+    `${source.slice(start, end)}; return editMessage;`
+  )(() => conversation, undefined) as (conversationTag: string, messageId: string, newText: string) => Promise<void>;
 
   await editMessage("contact-ECHOECHO", "0", "own");
   for (const id of ["1", "2"]) {

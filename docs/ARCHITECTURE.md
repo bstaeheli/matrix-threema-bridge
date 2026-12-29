@@ -208,6 +208,27 @@ it forks the compiled `dist/worker/worker.js`.
   tries again. If the homeserver is away, sending the message is repeated for about an hour. The same
   applies if the profile cannot be used: the key storage password is wrong, or the key storage is damaged
   or missing. The status stays `paired`, because the bridge administrator may be able to correct that.
+- **Unsent messages** (`apps/bridge/src/session/unsentMessages.ts`, #164): Threema Desktop saves an outgoing message
+  in its database, but the queue that sends it is only in memory. So a message that is still queued when a worker ends
+  is never sent. After each session start, the bridge names such messages (`sentAt` is empty) in one notice per chat.
+  - It does not send them again. The notice does not claim that they are lost either, as the worker can also end
+    between the confirmation and saving it.
+  - Only messages from before this session start, which come from Matrix (they have a `matrix-to-threema` row in
+    `events`). Messages that the user wrote on the phone have no `sentAt` either until the phone reports it.
+  - A message that was delivered or read counts as sent. The confirmation can be in the backlog of the reflection queue,
+    so the bridge waits for that first, but not longer than 45 s.
+  - The notice has the time and a link to each message, but not its text, which the user may have deleted meanwhile.
+    Messages older than 7 days are only counted in the log.
+  - `reported_unsent_messages` in `bridge_state` has the IDs of the messages that are done. A notice is done once the
+    homeserver has it. If that fails, the bridge tries again after 30 s, later up to every 5 min, with the same
+    transaction ID. If the room refuses the notice, the next session tries again.
+  - Nothing waits for this, neither new messages nor a stop.
+  - Upstream's own edit or deletion of a message without `sentAt` would fail again after each connect and block the
+    queue. So the runtime refuses the edit, and sends the deletion in another way, as some members of a group may have
+    the message.
+  - Reactions, read marks, edits and deletions that were still queued are lost without a notice. So is a message that
+    the worker does not have yet when the bridge ends, for example because its file is still being loaded: the row in
+    `events` has neither the room nor the kind of the event, so it does not tell what is missing.
 - **Contacts' messages** (`apps/bridge/src/session/ContactMessageDelivery.ts`): one object per login brings
   them to Matrix, each one once. Live messages are sent directly. What was received while the worker was
   not running (#90), and what could not be sent (#124), is sent in a *pass* over Threema's message store.
@@ -310,7 +331,9 @@ it forks the compiled `dist/worker/worker.js`.
   disconnects, it waits up to 10 s until Threema has what is queued (`finishSending`), because that queue is only in
   memory: messages, reactions, edits and deletions. It does not wait if nothing is queued or if there is no
   connection. A child that hangs is ended with SIGTERM, then SIGKILL. All this takes less than 30 s in the worst case,
-  so `stop_grace_period` should be 30 s. Only this shutdown waits: `unpair`, a pairing and a reconnect do not.
+  so `stop_grace_period` should be 30 s. After an earlier kill, for example after Docker's default of 10 s, a notice
+  names the messages that were left (see "Unsent messages" above). Only this shutdown waits: `unpair`, a pairing and
+  a reconnect do not.
 - **Loss of the parent:** if the parent is killed, crashes or ends itself after an unexpected error, the IPC
   channel closes, and each child, also a loading or pairing one, logs that and exits. Otherwise the open
   connection to Threema would keep it running next to the new child after a restart. A child that is already
@@ -832,8 +855,9 @@ message. Rooms do not wait for each other.
   it, for example after a downtime.
 - The library's check of who sent the original of an edit is off, because later events overtook the edit meanwhile.
   `AppServiceTextMessageRouter` checks the owner of the portal instead, and Threema refuses edits of contacts' messages.
-- At a shutdown, the bridge takes no more transactions and waits up to 5 s for the events that are left. What takes
-  longer is lost, also after a crash.
+- At a shutdown, the bridge takes no more transactions and waits up to 5 s until the workers have the events that are
+  left. An event that takes longer is lost, also after a crash. For what a worker has, but Threema does not, see
+  "Unsent messages" above.
 
 ## Validation and Testing Strategy
 

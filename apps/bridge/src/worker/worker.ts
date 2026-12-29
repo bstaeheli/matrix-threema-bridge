@@ -9,6 +9,7 @@ import type {
   FinishSendingCommand,
   HasIdentityCommand,
   ListBackfillCommand,
+  ListUnsentCommand,
   LoadCommand,
   MarkReadCommand,
   ParentToChildMessage,
@@ -128,6 +129,11 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result });
   }
 
+  async function handleListUnsent(command: ListUnsentCommand): Promise<void> {
+    const result = await client.listUnsentMessages();
+    send({ kind: "response", id: command.id, ok: true, result });
+  }
+
   async function handleFinishSending(command: FinishSendingCommand): Promise<void> {
     await client.finishSending?.();
     send({ kind: "response", id: command.id, ok: true, result: undefined });
@@ -185,6 +191,9 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
             break;
           case "fetchBackfill":
             await handleFetchBackfill(command);
+            break;
+          case "listUnsent":
+            await handleListUnsent(command);
             break;
           case "finishSending":
             await handleFinishSending(command);

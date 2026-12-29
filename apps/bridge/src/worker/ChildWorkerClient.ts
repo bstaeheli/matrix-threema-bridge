@@ -27,7 +27,8 @@ import type {
   SendTextMessageOptions,
   SentThreemaMessage,
   StartPairingOptions,
-  ThreemaBridgeClient
+  ThreemaBridgeClient,
+  UnsentMessage
 } from "../threema/ThreemaBridgeClient.js";
 import {
   activatePairedProfile,
@@ -45,6 +46,7 @@ import type {
   FetchBackfillCommand,
   FinishSendingCommand,
   ListBackfillCommand,
+  ListUnsentCommand,
   MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
@@ -582,8 +584,16 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   // ---------------------------------------------------------------------------
-  // finishSending
+  // listUnsentMessages / finishSending
   // ---------------------------------------------------------------------------
+
+  public listUnsentMessages(): Promise<readonly UnsentMessage[]> {
+    const endpoint = this.#ready ? this.#endpoint : undefined;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<ListUnsentCommand>({ type: "listUnsent" });
+  }
 
   public async finishSending(): Promise<void> {
     if (!this.#ready || this.#endpoint === undefined) return;
