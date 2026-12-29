@@ -6,6 +6,12 @@ export interface ThreemaBridgeClient {
   hasIdentity(): Promise<boolean>;
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
   startPairing(options: StartPairingOptions): Promise<PairingResult>;
+  /**
+   * Stops the running pairing of this login, which then rejects with {@link PairingStoppedError}. Resolves
+   * once that is done; false if there is nothing to stop, or if the pairing is already being completed.
+   * With `discard`, a pairing that is being completed is stopped too, and its result is thrown away.
+   */
+  stopPairing?(discard?: boolean): Promise<boolean>;
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
   sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
   /** Apply or withdraw an emoji reaction on an existing Threema message. */
@@ -346,6 +352,22 @@ export class PairingInProgressError extends Error {
   public constructor(loginId: string) {
     super(`Threema pairing is in progress for loginId=${loginId}`);
     this.name = "PairingInProgressError";
+  }
+}
+
+/** Nobody completed the pairing within the time limit. */
+export class PairingTimeoutError extends Error {
+  public constructor() {
+    super("Threema pairing timed out");
+    this.name = "PairingTimeoutError";
+  }
+}
+
+/** The user stopped the pairing. */
+export class PairingStoppedError extends Error {
+  public constructor() {
+    super("Threema pairing was stopped");
+    this.name = "PairingStoppedError";
   }
 }
 

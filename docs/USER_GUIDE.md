@@ -40,7 +40,8 @@ Matrix only if **double puppeting** is enabled. Without it, they are missing in 
 you have to accept the invitation to each new portal room yourself. Everything your contacts send, and
 everything you send from Matrix, works either way.
 
-`!threema status` shows whether it is on ("Double puppeting: enabled" or "disabled"). Only the
+`!threema status` shows whether it is on and works for you. If the homeserver refuses the login that it
+needs, you also get a notice in the management room. Only the
 administrator of the bridge can enable it, for all users at once: see
 [Double puppeting](DEPLOYMENT.md#optional-double-puppeting) for Docker Compose. With the Ansible
 playbook, it is the [Appservice Double Puppet service](DEPLOYMENT-MDAD.md#double-puppeting).
@@ -57,7 +58,7 @@ Send these in the management room (your DM with `@threemabot`). The default pref
 | `!threema help`        | Show available commands.                                        |
 | `!threema pair`        | Start linking your Threema account (shows the QR code).         |
 | `!threema status`      | Show connection state and the running bridge version.           |
-| `!threema stop-pairing`| Cancel an in-progress pairing.                                  |
+| `!threema stop-pairing`| Stop your running pairing. An existing link stays intact.       |
 | `!threema unpair`      | Unlink your Threema account and stop bridging.                  |
 | `!threema repair-rooms`| Recreate/repair your portal rooms.                              |
 | `!threema reset-portal`| Send it in a portal room: ends the bridging of this room. The next message from Threema opens a new one; until then you cannot write to that chat from Matrix. |

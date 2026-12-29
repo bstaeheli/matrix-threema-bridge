@@ -147,7 +147,7 @@ void test("handles help, status, and stop-pairing management commands", async ()
         loginId: "alice-login",
         loginStatus: "paired",
         sessionStatus: "running",
-        doublePuppetEnabled: true
+        doublePuppet: "enabled"
       });
     },
     stopPairingForUser: (matrixUserId) => {
@@ -189,37 +189,34 @@ void test("handles help, status, and stop-pairing management commands", async ()
   assert.equal(stopPairingCalled, true);
 });
 
-void test("status shows double puppeting disabled and omits the line when unset", async () => {
-  const messenger = new RecordingMessenger();
-  const handler = new ManagementCommandHandler({
-    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
-    commandPrefix: "!threema",
-    messenger,
-    statusForUser: () =>
-      Promise.resolve({
-        loginId: "bob-login",
-        loginStatus: "paired",
-        sessionStatus: "running",
-        doublePuppetEnabled: false
-      })
+for (const [doublePuppet, line] of [
+  ["enabled", "Double puppeting: enabled"],
+  ["login-failed", "Double puppeting: enabled, but the login on the homeserver failed (see the bridge log)"],
+  [
+    "disabled",
+    "Double puppeting: disabled (messages, reactions and read receipts from your own phone do not appear in Matrix)"
+  ],
+  [undefined, undefined]
+] as const) {
+  void test(`status shows the state of double puppeting (${doublePuppet})`, async () => {
+    const messenger = new RecordingMessenger();
+    const handler = new ManagementCommandHandler({
+      clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+      commandPrefix: "!threema",
+      messenger,
+      statusForUser: () =>
+        Promise.resolve({ loginId: "bob-login", loginStatus: "paired", sessionStatus: "running", doublePuppet })
+    });
+    await handler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@bob:localhost" });
+    const lines = (messenger.notices[0]?.body ?? "").split("\n");
+    assert.equal(
+      lines.find((l) => l.startsWith("Double puppeting")),
+      line
+    );
   });
+}
 
-  await handler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@bob:localhost" });
-  assert.match(messenger.notices[0]?.body ?? "", /Double puppeting: disabled/);
-
-  // A caller that omits doublePuppetEnabled must not render the line at all (backward compatible).
-  const messenger2 = new RecordingMessenger();
-  const legacyHandler = new ManagementCommandHandler({
-    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
-    commandPrefix: "!threema",
-    messenger: messenger2,
-    statusForUser: () => Promise.resolve({ loginId: "carol-login", loginStatus: "paired", sessionStatus: "running" })
-  });
-  await legacyHandler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@carol:localhost" });
-  assert.doesNotMatch(messenger2.notices[0]?.body ?? "", /Double puppeting/);
-});
-
-void test("reports missing status and absent cancellable pairing attempts", async () => {
+void test("reports missing status and that no pairing is running", async () => {
   const messenger = new RecordingMessenger();
   const handler = new ManagementCommandHandler({
     clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
@@ -239,7 +236,7 @@ void test("reports missing status and absent cancellable pairing attempts", asyn
   });
 
   assert.equal(messenger.notices[0]?.body, "No Threema login exists for your Matrix user yet.");
-  assert.equal(messenger.notices[1]?.body, "No active cancellable Threema pairing attempt is running.");
+  assert.equal(messenger.notices[1]?.body, "No Threema pairing is running, or it is already being completed.");
 });
 
 void test("repairs portal rooms and reports the repaired count", async () => {

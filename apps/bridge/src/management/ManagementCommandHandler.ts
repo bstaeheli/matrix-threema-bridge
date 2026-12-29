@@ -1,4 +1,10 @@
-import type { PairingState, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import type { DoublePuppetState } from "../matrix/DoublePuppet.js";
+import {
+  PairingStoppedError,
+  PairingTimeoutError,
+  type PairingState,
+  type ThreemaBridgeClient
+} from "../threema/ThreemaBridgeClient.js";
 
 export interface ManagementCommandEvent {
   readonly roomId: string;
@@ -38,13 +44,19 @@ export interface ManagementCommandHandlerOptions {
   readonly resetPortalForRoom?: (matrixUserId: string, roomId: string) => Promise<boolean>;
 }
 
+const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
+  enabled: "enabled",
+  "login-failed": "enabled, but the login on the homeserver failed (see the bridge log)",
+  disabled: "disabled (messages, reactions and read receipts from your own phone do not appear in Matrix)"
+};
+
 export interface ManagementUserStatus {
   readonly loginId: string;
   readonly loginStatus: string;
   readonly sessionStatus: string;
   readonly lastError?: string;
-  /** Config-level double puppeting state (#66). Undefined = don't render the line. */
-  readonly doublePuppetEnabled?: boolean;
+  /** State of double puppeting for this user (#66, #81). Undefined = don't render the line. */
+  readonly doublePuppet?: DoublePuppetState;
 }
 
 export class ManagementCommandHandler {
@@ -132,7 +144,7 @@ export class ManagementCommandHandler {
         `${this.#commandPrefix} status - show your login/session status`,
         `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
         `${this.#commandPrefix} unpair - remove Threema session and login`,
-        `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`,
+        `${this.#commandPrefix} stop-pairing - stop your running pairing`,
         `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`,
         `${this.#commandPrefix} reset-portal - (run inside a portal room) drop it so the next message opens a fresh room`
       ].join("\n")
@@ -153,9 +165,9 @@ export class ManagementCommandHandler {
         `Threema login: ${status.loginId}`,
         `Login status: ${status.loginStatus}`,
         `Session status: ${status.sessionStatus}`,
-        ...(status.doublePuppetEnabled === undefined
+        ...(status.doublePuppet === undefined
           ? []
-          : [`Double puppeting: ${status.doublePuppetEnabled ? "enabled" : "disabled"}`]),
+          : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`]),
         ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`]),
         // After a restart, only the login status tells that the session ended for good.
         ...(status.loginStatus === "error" && status.lastError === undefined
@@ -171,7 +183,7 @@ export class ManagementCommandHandler {
       return;
     }
 
-    await this.#messenger.sendNotice(event.roomId, "No active cancellable Threema pairing attempt is running.");
+    await this.#messenger.sendNotice(event.roomId, "No Threema pairing is running, or it is already being completed.");
   }
 
   async #unpair(event: ManagementCommandEvent): Promise<void> {
@@ -224,8 +236,14 @@ export class ManagementCommandHandler {
       await this.#onPairingComplete(event.sender);
       await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
     } catch (error) {
+      if (error instanceof PairingStoppedError) return; // reported by stop-pairing or unpair
       const message = error instanceof Error ? error.message : String(error);
-      await this.#messenger.sendNotice(event.roomId, `❌ Threema pairing failed: ${message}`);
+      await this.#messenger.sendNotice(
+        event.roomId,
+        error instanceof PairingTimeoutError
+          ? `❌ The Threema pairing was not completed in time. Send \`${this.#commandPrefix} pair\` to start a new one.`
+          : `❌ Threema pairing failed: ${message}`
+      );
     }
   }
 

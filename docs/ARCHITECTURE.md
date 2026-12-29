@@ -233,7 +233,11 @@ it forks the compiled `dist/worker/worker.js`.
   the old one, so a failed pairing leaves the old profile intact. The old one waits in
   `<profile>.replaced` during that change; if the bridge stops in between, the next load or pairing
   finishes it. Pair and load never share a
-  process → no endpoint-once trip and no `4112`.
+  process → no endpoint-once trip and no `4112`. `!threema stop-pairing` and the 5-minute limit
+  terminate the pairing child and delete `<profile>.pairing`. Once the child reports the `encrypting`
+  phase, a stop is refused, because Threema has linked the device by then. `!threema unpair` ends a
+  running pairing in any phase and discards its result. A shutdown ends it like `stop-pairing`,
+  so it does not wait for a pairing that Threema is just completing: the user then has to pair again.
 - **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
   graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
   (preserving the COR-07 ordering at the parent level).
@@ -434,9 +438,12 @@ gaps that plain ghosting cannot:
 `DoublePuppetService` (`src/matrix/DoublePuppet.ts`) owns the whole token lifecycle: mint on demand
 at the first owner-attributed action, persist in the existing `bridge_state` table (keyed
 per-owner, no migration needed), re-mint once on `M_UNKNOWN_TOKEN`, and degrade to single-puppet
-silently (with one warning log) on any failure — a misconfigured or absent double-puppet
+on any failure. If the homeserver refuses the login (401/403 with `M_FORBIDDEN` or `M_UNKNOWN_TOKEN`),
+the owner gets one notice in the management room, and the login is tried again at the next start. Every
+other login failure counts as temporary: it is retried by the next action after a minute, without a
+notice. `!threema status` shows both. A misconfigured or absent double-puppet
 appservice never blocks bridging, it just falls back to today's ghost/invite-only behavior. Tokens
-are never logged; only HTTP status and Matrix `errcode` appear in error logs.
+are never logged; error logs of the login contain only the HTTP status, Matrix `errcode` and error name.
 
 **Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
 itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed
@@ -787,5 +794,3 @@ Accepted limitations (deliberate design decisions, not bugs; actionable follow-u
 - **Ghost IDs are not namespaced per owner**, so two Matrix owners sharing a Threema contact share
   one ghost (portals still isolate conversations). Per-owner ghost namespacing is tracked as future
   hardening.
-- **`stop-pairing` provides management UX only**; real cancellation depends on the underlying
-  Threema pairing operation exposing a cancellable handle.

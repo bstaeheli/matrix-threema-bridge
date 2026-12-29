@@ -57,6 +57,13 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return session.client;
   }
 
+  /** Stops a running pairing of this user. False if there is none that can still be stopped. */
+  public async stopPairing(ownerMatrixUserId: string): Promise<boolean> {
+    const login = await this.#logins.getDefaultLogin(ownerMatrixUserId);
+    const session = login === undefined ? undefined : this.#sessions.get(login.loginId);
+    return (await session?.client.stopPairing?.()) ?? false;
+  }
+
   public async startSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
     const login =
       loginId === undefined
@@ -140,7 +147,11 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
     const snapshots: UserBridgeSessionSnapshot[] = [];
     // All at once, so their waiting times do not add up; stop() below then has nothing left to await.
-    await Promise.all(Array.from(this.#sessions.values(), async (session) => await session.beforeStop?.()));
+    await Promise.all(
+      Array.from(this.#sessions.values(), async (session) => {
+        await Promise.all([session.beforeStop?.(), session.client.stopPairing?.()]);
+      })
+    );
     for (const session of this.#sessions.values()) {
       await session.stop();
       snapshots.push(session.snapshot());
@@ -166,11 +177,14 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       return false;
     }
 
+    // A running pairing would write the profile again.
+    const session = this.#sessions.get(login.loginId);
+    await session?.client.stopPairing?.(true);
+
     // Check first, so that a profile that cannot be deleted completely is not touched at all.
     await assertProfileReplaceable(login.profileDir);
 
     // Stop session if running
-    const session = this.#sessions.get(login.loginId);
     if (session !== undefined) {
       await session.stop();
       this.#sessions.delete(login.loginId);
