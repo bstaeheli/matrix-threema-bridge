@@ -45,6 +45,7 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
+import { whenHomeserverReachable } from "./startup/homeserverCheck.js";
 import {
   backfillPortalsIntoSpaces,
   createOfflineBackfill,
@@ -439,9 +440,6 @@ async function main(): Promise<void> {
       "AppService bridge HTTP listener started"
     );
 
-    // --- Pre-warm the appservice-bridge membership cache ---
-    await prewarmMembershipCache({ bridgeInstance, membershipCache, isGhostUser, botUserId, logger });
-
     // --- Health endpoint ---
     bridgeInstance.addAppServicePath({
       method: "GET",
@@ -453,8 +451,23 @@ async function main(): Promise<void> {
       }
     });
 
-    // --- Ensure management bot profile (display name + avatar) ---
-    await ensureBotProfile({ intentProvider: deferredIntentProvider, config, botUserId, logger });
+    // --- Pre-warm the membership cache, ensure the management bot profile (display name + avatar) ---
+    const startedBridge = bridgeInstance;
+    await whenHomeserverReachable({
+      address: config.homeserver.address,
+      inContainer: process.env.BRIDGE_PREBUILT_RUNTIME === "1",
+      logger,
+      run: async () => {
+        await prewarmMembershipCache({
+          bridgeInstance: startedBridge,
+          membershipCache,
+          isGhostUser,
+          botUserId,
+          logger
+        });
+        await ensureBotProfile({ intentProvider: deferredIntentProvider, config, botUserId, logger });
+      }
+    });
 
     // --- Restore stored sessions ---
     // Each session start also kicks off that login's offline-message backfill (onSessionStarting).
