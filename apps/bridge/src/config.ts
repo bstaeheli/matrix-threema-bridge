@@ -97,8 +97,7 @@ const configSchema = z.object({
     .default({ enabled: true, name_template: "Threema ({{identity}})" }),
   // Appservice double puppeting (#26): opt-in. as_token is the token of a dedicated
   // double-puppet homeserver appservice (e.g. matrix-appservice-double-puppet), which lets the
-  // bridge mint a real per-owner access token via m.login.application_service. On any failure
-  // the bridge silently falls back to single-puppet behavior.
+  // bridge act as its owners. On any failure the bridge falls back to single-puppet behavior.
   double_puppet: z
     .object({
       enabled: z.boolean().default(false),

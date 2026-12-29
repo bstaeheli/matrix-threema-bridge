@@ -46,7 +46,7 @@ export interface ManagementCommandHandlerOptions {
 
 const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
   enabled: "enabled",
-  "login-failed": "enabled, but the login on the homeserver failed (see the bridge log)",
+  failed: "enabled, but the homeserver does not let the bridge act as you (see the bridge log)",
   disabled: "disabled (messages, reactions and read receipts from your own phone do not appear in Matrix)"
 };
 

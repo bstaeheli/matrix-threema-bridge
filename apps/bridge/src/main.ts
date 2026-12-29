@@ -127,7 +127,7 @@ async function main(): Promise<void> {
     const bridgeStateStore = new SqlBridgeStateStore({ executor: database });
 
     // --- Double puppeting (#26) ---
-    // Owner-attributed reactions/reads/auto-join via a per-owner token minted through the
+    // Messages, reactions, reads and joins as the owner, with the as_token of the
     // double-puppet appservice. Opt-in; every failure degrades to single-puppet behavior.
     const botUserId = `@${config.appservice.sender_localpart}:${config.homeserver.domain}`;
     const doublePuppet = new DoublePuppetService({
@@ -141,7 +141,7 @@ async function main(): Promise<void> {
         await messenger.sendNotice(await managementRoomManager.ensureManagementRoom({ ownerMatrixUserId }), body);
       }
     });
-    void doublePuppet.checkLoginFlow().catch(() => {});
+    void doublePuppet.removeStoredTokens();
 
     // --- Session Manager ---
     // The Threema backend runs in a forked child process per login (one backend

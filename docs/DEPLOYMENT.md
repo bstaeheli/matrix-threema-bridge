@@ -238,7 +238,8 @@ marker too, so the members of that room can see the room ID of the original chat
 came from Threema.
 
 It needs a second AppService registration on your homeserver. If you already have one for other
-bridges (for example mautrix), use its `as_token` and continue with step 3.
+bridges (for example mautrix), check the two requirements below step 1, use its `as_token` and continue with
+step 3.
 
 1. Create `doublepuppet.yaml`. Generate the three random values with `openssl rand -hex 32`:
 
@@ -248,16 +249,19 @@ bridges (for example mautrix), use its `as_token` and continue with step 3.
    as_token: "<random value 1>"
    hs_token: "<random value 2>"
    sender_localpart: "<random value 3>"
-   rate_limited: false
+   rate_limited: false # required, see below
    namespaces:
      users:
        - regex: '@.*:example\.com' # your server_name
          exclusive: false
    ```
 
+   - `rate_limited: false` is required. Without it, the message limit of the homeserver applies, and some
+     messages and reactions are lost if a user sends many in a short time.
+   - The namespace must include every user of the bridge.
+
 2. Register it in the same way as in [Step 5](#step-5-register-the-appservice-with-your-homeserver),
-   in addition to the `registration.yaml` of the bridge, and restart the homeserver. The homeserver must
-   support the login type `m.login.application_service`.
+   in addition to the `registration.yaml` of the bridge, and restart the homeserver.
 3. Add this to `config/config.yaml` and restart the bridge:
 
    ```yaml
@@ -266,11 +270,19 @@ bridges (for example mautrix), use its `as_token` and continue with step 3.
      as_token: "<random value 1>" # the as_token from doublepuppet.yaml, not the one of the bridge
    ```
 
-`!threema status` then shows "Double puppeting: enabled". If the homeserver refuses the login, the status
-says so, the user gets a notice in the management room, and the bridge works as before, without double
-puppeting. Fix the registration and restart the bridge.
+`!threema status` then shows "Double puppeting: enabled". If the homeserver does not let the bridge act as
+the user, the status says so, the user gets a notice with the likely cause in the management room, and the
+bridge works as before, without double puppeting. After you fixed the registration and restarted the
+homeserver, it works with the next message. The bridge needs a restart only if you change its configuration.
 
-> With this `as_token`, one can log in as any user of your homeserver. Protect both files like
+Up to v0.7.2, the bridge logged in as each user instead, which added a session without a name to their
+account. Newer versions log out the last of these sessions of each user at startup. Older ones can remain in
+the session list; users can remove them there.
+
+Homeservers that use the Matrix Authentication Service (MAS) do not support that login. The current method is
+expected to work with them, but this is not tested.
+
+> With this `as_token`, one can act as any user of your homeserver. Protect both files like
 > `registration.yaml`.
 
 ## Updating the bridge

@@ -1,4 +1,4 @@
-import type { BridgeStateStore } from "./bridge-state.js";
+import type { BridgeStateStore, OwnedBridgeState } from "./bridge-state.js";
 import { requireString, toIsoTimestamp, type SqlExecutor, type SqlRow } from "./sql.js";
 
 interface BridgeStateRow extends SqlRow {
@@ -48,5 +48,18 @@ export class SqlBridgeStateStore implements BridgeStateStore {
        WHERE owner_matrix_user_id = ? AND login_id = ? AND key = ?`,
       [ownerMatrixUserId, loginId, key]
     );
+  }
+
+  public async list(loginId: string, key: string): Promise<readonly OwnedBridgeState[]> {
+    const rows = await this.#executor.all<BridgeStateRow>(
+      `SELECT owner_matrix_user_id, value FROM bridge_state
+       WHERE login_id = ? AND key = ?
+       ORDER BY owner_matrix_user_id`,
+      [loginId, key]
+    );
+    return rows.map((row) => ({
+      ownerMatrixUserId: requireString(row, "owner_matrix_user_id"),
+      value: requireString(row, "value")
+    }));
   }
 }

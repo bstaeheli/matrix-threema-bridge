@@ -59,7 +59,8 @@ bridge's normal operation. See [FEATURES.md](FEATURES.md) and
 
 On the fork, double puppeting auto-enables whenever MDAD's shared
 [`matrix-appservice-double-puppet`](https://github.com/bstaeheli/matrix-docker-ansible-deploy/blob/master/docs/configuring-playbook-appservice-double-puppet.md)
-service is enabled — no bridge-specific configuration needed. Disable the shared service in your
+service is enabled — no bridge-specific configuration needed. Its registration already contains
+`rate_limited: false`, which the bridge needs; do not override it. Disable the shared service in your
 MDAD `vars.yml` to turn it off for every bridge, including this one.
 
 ### Pair Your Threema Account

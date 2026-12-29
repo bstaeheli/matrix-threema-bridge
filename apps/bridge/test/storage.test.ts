@@ -92,6 +92,15 @@ void test("SqlBridgeStateStore round-trips values over the bridge_state table", 
     assert.equal(await store.get("@bob:localhost", "-", "double_puppet_access_token"), undefined);
     assert.equal(await store.get("@alice:localhost", "-", "other_key"), undefined);
 
+    // Listed for all owners, but only for the exact login ID and key.
+    await store.set("@bob:localhost", "-", "double_puppet_access_token", "token-3");
+    await store.set("@bob:localhost", "bob-login", "double_puppet_access_token", "other login");
+    await store.set("@bob:localhost", "-", "other_key", "other key");
+    assert.deepEqual(await store.list("-", "double_puppet_access_token"), [
+      { ownerMatrixUserId: "@alice:localhost", value: "token-2" },
+      { ownerMatrixUserId: "@bob:localhost", value: "token-3" }
+    ]);
+
     await store.delete("@alice:localhost", "-", "double_puppet_access_token");
     assert.equal(await store.get("@alice:localhost", "-", "double_puppet_access_token"), undefined);
 
