@@ -101,6 +101,7 @@ function createService(options: {
   readonly state?: InMemoryBridgeStateStore;
   readonly logger?: Logger;
   readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
+  readonly isFirstInvitation?: (ownerMatrixUserId: string, roomId: string) => Promise<boolean>;
 }) {
   const state = options.state ?? new InMemoryBridgeStateStore();
   const { fetchImpl, requests } = createFakeFetch((request) =>
@@ -114,6 +115,7 @@ function createService(options: {
     state,
     logger: options.logger,
     notifyOwner: options.notifyOwner,
+    ...(options.isFirstInvitation !== undefined && { isFirstInvitation: options.isFirstInvitation }),
     fetchImpl
   });
   return { service, requests, state };
@@ -460,6 +462,126 @@ void test("a send that is never answered ends, so that it does not block the nex
     timeout.mock.calls.map((call) => call.arguments[0]),
     [10_000, 60_000, 300_000]
   );
+});
+
+// --- The owner is not in the room yet (#125) ---
+
+/** A room the owner is only invited to: everything but the join is forbidden until they joined. */
+function invitedRoom(options: { readonly join?: Handler; readonly stayForbidden?: boolean } = {}) {
+  let joined = false;
+  const forbidden = () => jsonResponse(403, { errcode: "M_FORBIDDEN" });
+  const handler: Handler = async (request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname.includes("/join/")) {
+      const response = await (options.join ?? (() => jsonResponse(200, {})))(request);
+      joined ||= response.ok;
+      return response;
+    }
+    if (pathname.endsWith("/upload")) return jsonResponse(200, { content_uri: "mxc://localhost/a" });
+    return joined && options.stayForbidden !== true ? jsonResponse(200, { event_id: "$e" }) : forbidden();
+  };
+  return handler;
+}
+const actionsOf = (requests: readonly RecordedRequest[]) =>
+  requests.filter((request) => !isWhoami(request)).map(({ url }) => decodeURIComponent(new URL(url).pathname));
+
+const inRoom: readonly [string, (service: DoublePuppetService) => Promise<unknown>][] = [
+  ["message", (s) => s.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" })],
+  [
+    "file",
+    (s) =>
+      s.sendMediaAsOwner(
+        OWNER,
+        "!room:localhost",
+        { type: "image", mimeType: "image/png", bytes: Buffer.from("x") },
+        "1"
+      )
+  ],
+  ["reaction", (s) => s.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍")],
+  ["redaction", (s) => s.redactAsOwner(OWNER, "!room:localhost", "$target")],
+  ["read receipt", (s) => s.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$target")]
+];
+
+for (const [what, send] of inRoom) {
+  void test(`an owner who never joined the room joins it for a ${what}, which is then sent again`, async () => {
+    const asked: string[][] = [];
+    const { service, requests } = createService({
+      handler: invitedRoom(),
+      isFirstInvitation: (...args) => (asked.push(args), Promise.resolve(true))
+    });
+    await send(service);
+    assert.deepEqual(asked, [[OWNER, "!room:localhost"]]);
+    const [first, join, second] = requests.filter((r) => !isWhoami(r) && !r.url.includes("/upload"));
+    assert.equal(new URL(join!.url).pathname, "/_matrix/client/v3/join/!room%3Alocalhost");
+    assert.equal(new URL(join!.url).searchParams.get("user_id"), OWNER);
+    assert.equal(second!.url, first!.url, "the same transaction ID");
+    assert.deepEqual(second!.body, first!.body);
+    assert.equal(actionsOf(requests).filter((path) => path.endsWith("/upload")).length, what === "file" ? 1 : 0);
+  });
+
+  void test(`an owner who is not to join stays out, and the ${what} is not sent`, async () => {
+    const { service, requests } = createService({
+      handler: invitedRoom(),
+      isFirstInvitation: () => Promise.resolve(false)
+    });
+    await send(service);
+    const actions = actionsOf(requests).filter((path) => !path.endsWith("/upload"));
+    assert.equal(actions.length, 1);
+    assert.ok(!actions[0]!.includes("/join/"));
+  });
+}
+
+for (const [cause, join] of [
+  ["a 502", () => jsonResponse(502, {})],
+  ["a timeout", () => Promise.reject(new DOMException("", "TimeoutError"))]
+] as const) {
+  void test(`a join that ends with ${cause} is worth another try`, async () => {
+    let working = false;
+    const { service } = createService({
+      handler: invitedRoom({ join: () => (working ? jsonResponse(200, {}) : join()) }),
+      isFirstInvitation: () => Promise.resolve(true)
+    });
+    const send = () => service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" });
+    await assert.rejects(send(), HomeserverUnavailableError);
+    working = true;
+    assert.deepEqual(await send(), { matrixEventId: "$e" });
+  });
+}
+
+void test("a message is worth another try if the membership of the owner cannot be read", async () => {
+  const { service, requests } = createService({
+    handler: invitedRoom(),
+    isFirstInvitation: () => Promise.reject(new Error(`no answer for ${AS_TOKEN}`))
+  });
+  await assert.rejects(
+    service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" }),
+    (err) => err instanceof HomeserverUnavailableError && !err.message.includes(AS_TOKEN)
+  );
+  assert.equal(actionsOf(requests).length, 1);
+});
+
+void test("a refused join, or a second refusal after the join, ends the attempt", async () => {
+  for (const [room, expected] of [
+    [{ join: () => jsonResponse(403, { errcode: "M_FORBIDDEN" }) }, 2],
+    [{ stayForbidden: true }, 3]
+  ] as const) {
+    const { service, requests } = createService({
+      handler: invitedRoom(room),
+      isFirstInvitation: () => Promise.resolve(true)
+    });
+    const message = { threemaMessageId: "1", text: "hi" };
+    assert.equal(await service.sendMessageAsOwner(OWNER, "!room:localhost", message), undefined);
+    assert.equal(actionsOf(requests).length, expected);
+  }
+});
+
+void test("an owner who is in the room causes no request for their membership", async () => {
+  const { service, requests } = createService({
+    handler: () => jsonResponse(200, { event_id: "$e" }),
+    isFirstInvitation: () => assert.fail("not needed")
+  });
+  await service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" });
+  assert.equal(actionsOf(requests).length, 1);
 });
 
 // --- Own-message mirroring (double puppeting, WP8/#60) ---
