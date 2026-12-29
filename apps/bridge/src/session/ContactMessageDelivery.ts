@@ -164,8 +164,8 @@ class LoginDelivery {
   #saving: Promise<void> = Promise.resolve();
   /** Must not be cut off: sends with their event record, and anchor updates. */
   readonly #inFlight = new Set<Promise<unknown>>();
-  /** Live messages being sent, per conversation. */
-  readonly #sending = new Map<string, number>();
+  /** The newest live message being sent, or waiting for the ones before it, per conversation. */
+  readonly #sending = new Map<string, Promise<void>>();
   /** False until the messages received while the session was down are listed. */
   #backlogListed = false;
   readonly #heldReadReceipts = new Set<string>();
@@ -254,11 +254,27 @@ class LoginDelivery {
   }
 
   public async deliver(message: IncomingThreemaMessageEvent): Promise<void> {
-    let step: Promise<void>;
-    if (message.mediaPending) step = this.#expectFile(message);
-    else if ([...this.#missing.values()].some(({ downloading }) => !downloading)) step = this.#deliverInOrder(message);
-    else step = this.#deliverNow(message);
-    await this.#uninterrupted(step);
+    const { conversationTag, messageId, mediaPending } = message;
+    if (mediaPending) {
+      await this.#uninterrupted(this.#expectFile(message));
+      return;
+    }
+    // One after the other in each chat: if a message fails, the next one must not have overtaken it. An
+    // announced file is late anyway, so the others do not wait for its upload either.
+    const isLate = this.#missing.has(messageId);
+    const previous = this.#sending.get(conversationTag);
+    const step = (async () => {
+      await previous?.catch(() => {}); // reported by its own call
+      const inOrder = [...this.#missing.values()].some(({ downloading }) => !downloading);
+      await (inOrder ? this.#deliverInOrder(message) : this.#deliverNow(message));
+    })();
+    if (!isLate) this.#sending.set(conversationTag, step);
+    try {
+      await this.#uninterrupted(step);
+    } finally {
+      if (this.#sending.get(conversationTag) === step) this.#sending.delete(conversationTag);
+      this.#passOnReadReceipts();
+    }
   }
 
   /** The message counts as missing until its file is downloaded. Passes ask for it, in case it is not delivered. */
@@ -273,7 +289,6 @@ class LoginDelivery {
     const { conversationTag, messageId } = message;
     // The owner has not seen the file that comes now. What they read from here on may be this one.
     if (this.#missing.has(messageId)) this.#heldReadReceipts.delete(conversationTag);
-    this.#sending.set(conversationTag, (this.#sending.get(conversationTag) ?? 0) + 1);
     try {
       await this.#send(message);
       this.#bridged++;
@@ -288,11 +303,6 @@ class LoginDelivery {
       // A running pass sees at its end that this message is missing.
       if (session?.dueAt === Infinity && !session.passing) this.#scheduleRepeat(session);
       await this.#saveAnchor();
-    } finally {
-      const others = this.#sending.get(conversationTag)! - 1;
-      if (others > 0) this.#sending.set(conversationTag, others);
-      else this.#sending.delete(conversationTag);
-      this.#passOnReadReceipts();
     }
   }
 

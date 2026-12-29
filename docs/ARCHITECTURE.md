@@ -211,8 +211,8 @@ it forks the compiled `dist/worker/worker.js`.
      `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
      `bridge_state` (`offline_backfill_since`) until nothing is missing, so neither live messages nor an
      interrupted pass can move it past messages that are still missing.
-  2. After `ready`, live messages are bridged immediately. The parent sends `waitForBacklog`; the child
-     answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
+  2. After `ready`, live messages are bridged immediately, one after the other in each chat. The parent
+     sends `waitForBacklog`; the child answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
      only means *transmitted*, so the child also waits for the number of messages the server announced.
   3. The first pass then bridges everything newer than the anchor that has no event mapping: `listBackfill`
      returns the ids of all candidates across conversations, oldest first, and `fetchBackfill` one
@@ -260,8 +260,9 @@ it forks the compiled `dist/worker/worker.js`.
   the receipt is dropped, because the owner had not seen that message; reading it sends a new one. If the worker
   never reports the backlog as processed, receipts are passed on after 10 min.
 
-  Known gap: a live message is not in the anchor while it is being sent for the first time. If that takes more
-  than 60 s, others are bridged in the meantime and the bridge then stops, it is not found at the next start.
+  Known gap: a live message is not in the anchor while it, or one before it in the chat, is being sent for the
+  first time. If that takes more than 60 s, others are bridged in the meantime and the bridge then stops, it is
+  not found at the next start.
 
   Not repeated: contacts' reactions, edits, deletions and read receipts that arrive while the homeserver
   is away.

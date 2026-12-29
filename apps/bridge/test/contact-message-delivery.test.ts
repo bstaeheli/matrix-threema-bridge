@@ -486,6 +486,18 @@ void test("a file that comes during an outage of the homeserver is not overtaken
   assert.deepEqual(h.texts(), ["video", "text"]);
 });
 
+void test("later messages do not wait for the upload of a late file either", async () => {
+  const { h, alice } = await Harness.running(1_000);
+  const video = message("video", new Date());
+  alice.deliverSlow(video);
+  h.sendMs = 100;
+  alice.finishDownload(video);
+  alice.deliver(message("text", new Date()));
+  await until(() => h.texts().length > 0, "first of both");
+  await delay(50);
+  assert.equal(h.texts().length, 2);
+});
+
 void test("a file whose delivery was interrupted is fetched as soon as it is there", async () => {
   const { h, alice } = await Harness.running(20);
   alice.deliverSlow(message("video", new Date()));
@@ -845,6 +857,33 @@ void test("a message is not overtaken if the homeserver returns right after an a
   };
   await until(() => h.texts().length === 3, "all sent");
   assert.deepEqual(h.texts(), ["first", "second", "third"]);
+});
+
+void test("a single failure does not change the order in a chat, however close together the messages are", async () => {
+  for (const gap of [0, 1, 3, 10]) {
+    const { h, alice } = await Harness.running();
+    h.down = true;
+    h.onNoAnswer = () => void (h.down = false);
+    const names = ["first", "second", "third", "fourth"];
+    for (const [i, text] of names.entries()) {
+      alice.deliver(message(text, new Date(Date.now() + i)));
+      if (gap > 0) await delay(gap);
+    }
+    await until(() => h.texts().length === 4, "all sent");
+    assert.deepEqual(h.texts(), names, `${gap} ms apart`);
+  }
+});
+
+void test("messages of a chat are sent one after the other, those of another chat at the same time", async () => {
+  const { h, alice } = await Harness.running();
+  h.sendMs = 30;
+  alice.deliver(message("a1", new Date()), message("a2", new Date()), message("b1", new Date(), "OTHER001"));
+  h.readInMatrix(alice);
+  await until(() => h.texts().length === 2, "one of each chat");
+  assert.deepEqual(h.texts().sort(), ["a1", "b1"]);
+  assert.deepEqual(alice.read, [], "a2 is not in Matrix yet");
+  await until(() => alice.read.length === 1, "receipt");
+  assert.equal(h.texts().at(-1), "a2");
 });
 
 void test("a pass ends at the first message without an answer, so none overtakes it", async () => {
