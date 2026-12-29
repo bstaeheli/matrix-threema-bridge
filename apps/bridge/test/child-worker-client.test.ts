@@ -918,7 +918,10 @@ void test("startPairing: rejected while a session child is already running", asy
   await loadPromise;
 
   await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), (err: Error) => {
-    assert.match(err.message, /cannot pair while a session child is running/);
+    assert.equal(
+      err.message,
+      "Your Threema session is already running. To link it again, send `!threema unpair` and then `!threema pair`."
+    );
     return true;
   });
 });

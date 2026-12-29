@@ -643,7 +643,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   public startPairing(options: StartPairingOptions): Promise<PairingResult> {
     if (this.#child !== undefined) {
       return Promise.reject(
-        new Error(`ChildWorkerClient: cannot pair while a session child is running for loginId=${this.#loginId}.`)
+        new Error(
+          `Your Threema session is already running. To link it again, send \`${this.#commandPrefix} unpair\` ` +
+            `and then \`${this.#commandPrefix} pair\`.`
+        )
       );
     }
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
