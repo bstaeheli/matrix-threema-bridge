@@ -27,7 +27,7 @@ const DEFAULT_WINDOW_MS = 7 * 24 * 3600 * 1000;
  */
 const ANCHOR_OVERLAP_MS = 60_000;
 const DEFAULT_BACKLOG_TIMEOUT_MS = 45_000;
-/** Read receipts wait for the backlog for at most this many times the backlog timeout (10 min). */
+/** Read receipts for Threema wait for the backlog, and what refers to a message waits for it, for at most 10 min. */
 const RECEIPT_TIMEOUT_FACTOR = 40 / 3;
 /**
  * Events of the owner wait for the first pass for at most this many times the backlog timeout (55 s). Longer than
@@ -111,6 +111,19 @@ export class ContactMessageDelivery {
     await this.#logins.get(loginKey(login))?.catchUp(conversationId);
   }
 
+  /**
+   * Runs a task for something that refers to a message (reaction, edit, deletion, read mark) once that message is
+   * in Matrix, or will not come. Tasks for the same message run one after the other. Nothing else waits for them.
+   */
+  public async afterMessage(login: LoginKey, messageId: string, task: () => Promise<void>): Promise<void> {
+    await this.#forLogin(login).afterMessage(messageId, task);
+  }
+
+  /** A message of the owner is on its way to Matrix too, until the returned function is called. */
+  public expectOwnMessage(login: LoginKey, messageId: string): () => void {
+    return this.#forLogin(login).expect(messageId);
+  }
+
   #forLogin(login: LoginKey): LoginDelivery {
     const key = loginKey(login);
     let delivery = this.#logins.get(key);
@@ -174,6 +187,12 @@ class LoginDelivery {
   readonly #inFlight = new Set<Promise<unknown>>();
   /** The newest live message being sent, or waiting for the ones before it, per conversation. */
   readonly #sending = new Map<string, Promise<void>>();
+  /** The messages being sent, or waiting for the ones before them. */
+  readonly #underway = new Set<string>();
+  /** The last task for each message that something refers to. */
+  readonly #tasks = new Map<string, Promise<void>>();
+  /** Lets the task that waits for a message go on, by message ID. */
+  readonly #waiting = new Map<string, () => void>();
   /** False until the messages received while the session was down are listed. */
   #backlogListed = false;
   /** Set from the start of a session to the end of its first pass, or until an event of the owner waited too long. */
@@ -234,7 +253,7 @@ class LoginDelivery {
     // Without a complete backlog, a receipt may cover a message the owner has not seen. But not for ever.
     const receiptTimeout = setTimeout(() => {
       this.#backlogListed = true;
-      this.#passOnReadReceipts();
+      this.#releaseWaiting();
     }, backlogTimeoutMs * RECEIPT_TIMEOUT_FACTOR);
     receiptTimeout.unref();
     client.waitForBacklogProcessed().then(
@@ -280,11 +299,12 @@ class LoginDelivery {
       await (inOrder ? this.#deliverInOrder(message) : this.#deliverNow(message));
     })();
     if (!isLate) this.#sending.set(conversationTag, step);
+    const arrived = this.expect(messageId);
     try {
       await this.#uninterrupted(step);
     } finally {
       if (this.#sending.get(conversationTag) === step) this.#sending.delete(conversationTag);
-      this.#passOnReadReceipts();
+      arrived();
     }
   }
 
@@ -331,6 +351,7 @@ class LoginDelivery {
 
   async #send(message: IncomingThreemaMessageEvent): Promise<void> {
     await dispatchIncomingThreemaMessage({ incomingText: this.#options.getIncomingText(), ...this.#login, message });
+    this.#waiting.get(message.messageId)?.();
   }
 
   #addMissing({ messageId, conversationTag, receivedAt }: BackfillCandidate, from?: string): MissingMessage {
@@ -390,6 +411,8 @@ class LoginDelivery {
       await delay(timeoutMs, undefined, { signal, ref: false }).catch(() => {}); // the pass is over
       this.#endFirstPass(); // the next events do not wait as long again
     }
+    const sending = this.#sending.get(conversationId)?.catch(() => {}); // reported by its own call
+    if (sending) await Promise.race([sending, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
     const session = this.#session;
     if (session?.canPass !== true || !this.#isMissingIn(conversationId)) return;
     if (!session.passing) this.#startPass(session);
@@ -409,6 +432,7 @@ class LoginDelivery {
     session.passing = true;
     session.lastPassComplete = false;
     session.lastPassAt = Date.now();
+    const { dueAt } = session;
     session.dueAt = Infinity;
     const coversBacklog = session.backlogProcessed;
     let repeat = true;
@@ -425,9 +449,11 @@ class LoginDelivery {
     }
     session.passing = false;
     this.#endFirstPass();
-    if (repeat) this.#scheduleRepeat(session);
+    // If catchUp started this pass early, the pause goes on as before and does not get longer.
+    if (repeat && dueAt !== Infinity && dueAt > Date.now()) this.#schedule(session, dueAt);
+    else if (repeat) this.#scheduleRepeat(session);
     else if (session.dueAt !== Infinity) this.#schedule(session, session.dueAt);
-    this.#passOnReadReceipts();
+    this.#releaseWaiting();
   }
 
   async #sendMissing(session: RunningSession, coversBacklog: boolean): Promise<void> {
@@ -582,6 +608,64 @@ class LoginDelivery {
     } finally {
       this.#inFlight.delete(step);
     }
+  }
+
+  // --- What refers to a message ---
+
+  public expect(messageId: string): () => void {
+    this.#underway.add(messageId);
+    return () => {
+      this.#underway.delete(messageId);
+      this.#releaseWaiting();
+    };
+  }
+
+  public async afterMessage(messageId: string, task: () => Promise<void>): Promise<void> {
+    const { backlogTimeoutMs = DEFAULT_BACKLOG_TIMEOUT_MS } = this.#options;
+    const deadline = Date.now() + backlogTimeoutMs * RECEIPT_TIMEOUT_FACTOR;
+    const previous = this.#tasks.get(messageId);
+    const step = (async () => {
+      await previous?.catch(() => {}); // reported by its own call
+      await this.#untilSettled(messageId, deadline);
+      await task();
+    })();
+    this.#tasks.set(messageId, step);
+    try {
+      await step;
+    } finally {
+      if (this.#tasks.get(messageId) === step) this.#tasks.delete(messageId);
+    }
+  }
+
+  async #untilSettled(messageId: string, deadline: number): Promise<void> {
+    if (!this.#mayStillCome(messageId)) return;
+    const { ownerMatrixUserId, loginId } = this.#login;
+    let timer: NodeJS.Timeout | undefined;
+    const settled = new Promise<boolean>((resolve) => {
+      this.#waiting.set(messageId, () => resolve(true));
+      timer = setTimeout(() => resolve(false), Math.max(deadline - Date.now(), 0)).unref();
+    });
+    try {
+      const { eventStore } = this.#options;
+      if ((await eventStore.getMatrixEventIdForThreemaMessage(ownerMatrixUserId, loginId, messageId)) !== undefined) {
+        return;
+      }
+      if (await settled) return;
+      this.#logger.warn({ loginId, messageId }, "A Threema message is still not in Matrix; what refers to it is lost");
+    } finally {
+      clearTimeout(timer);
+      this.#waiting.delete(messageId);
+    }
+  }
+
+  /** Until the backlog is listed, any message can be in it. */
+  #mayStillCome(messageId: string): boolean {
+    return !this.#backlogListed || this.#underway.has(messageId) || this.#missing.has(messageId);
+  }
+
+  #releaseWaiting(): void {
+    for (const [messageId, release] of this.#waiting) if (!this.#mayStillCome(messageId)) release();
+    this.#passOnReadReceipts();
   }
 
   // --- Read receipts ---

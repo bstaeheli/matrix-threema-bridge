@@ -15,7 +15,8 @@ import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type { BackfillFetchResult, BackfillMessage, ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 
 const MINUTE = 60_000;
-const logger = pino({ level: "silent" });
+const logged: string[] = [];
+const logger = pino({ level: "warn" }, { write: (line: string) => void logged.push(line) });
 
 function ago(ms: number): Date {
   return new Date(Date.now() - ms);
@@ -105,6 +106,8 @@ class Harness {
   public readonly logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   public readonly state = new InMemoryBridgeStateStore();
   public readonly sent: SentText[] = [];
+  /** Everything that arrived in Matrix, in this order. */
+  public readonly inMatrix: string[] = [];
   /** Texts the homeserver refuses. */
   public readonly failing = new Set<string>();
   /** Texts whose send breaks off without an answer. */
@@ -127,6 +130,7 @@ class Harness {
   public clock: (() => Date) | undefined;
   public readonly events = new InMemoryBridgeEventStore({ now: () => this.clock?.() ?? new Date() });
   public delivery!: ContactMessageDelivery;
+  public incomingText!: ThreemaIncomingTextRouter;
   public stop!: () => Promise<void>;
   public beforeStart?: (worker: FakeWorker) => void;
 
@@ -167,8 +171,20 @@ class Harness {
             throw Object.assign(new Error("M_TOO_LARGE"), { errcode: "M_TOO_LARGE", statusCode: 413 });
           }
           this.sent.push({ roomId, text, inReplyToEventId });
+          this.inMatrix.push(text);
           return { matrixEventId: `$${this.sent.length}` };
-        }
+        },
+        sendReactionAsGhost: async ({ targetEventId, emoji }: { targetEventId: string; emoji: string }) => {
+          await delay(this.sendMs);
+          this.inMatrix.push(`${emoji} to ${targetEventId}`);
+          return { matrixEventId: "$reaction" };
+        },
+        editTextAsGhost: async ({ targetEventId, newText }: { targetEventId: string; newText: string }) => {
+          await delay(this.sendMs);
+          this.inMatrix.push(`${newText} for ${targetEventId}`);
+        },
+        getEditsAsGhost: async () => [],
+        redactEventAsGhost: async ({ eventId }: { eventId: string }) => void this.inMatrix.push(`redacted ${eventId}`)
       } as unknown as MatrixRoomService,
       { get: (target, key) => (target as unknown as Record<PropertyKey, unknown>)[key] ?? (async () => undefined) }
     );
@@ -178,6 +194,7 @@ class Harness {
       matrixRooms,
       events: this.events
     });
+    this.incomingText = incomingText;
     const delivery = new ContactMessageDelivery({
       getIncomingText: () => incomingText,
       eventStore: this.events,
@@ -1073,6 +1090,188 @@ void test("what the owner sends does not wait for a message that Matrix refuses,
   await h.stop();
   await catchUp(h);
   assert.equal(h.tried.length, 3);
+});
+
+/** The contact does something with a message; ends when that is handled. */
+const refer = async (h: Harness, messageId: string, what: "react" | "withdraw" | "edit" | "delete") => {
+  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+  const event = {
+    ...login,
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: messageId
+  };
+  await h.delivery.afterMessage(login, messageId, async () => {
+    if (what === "edit") await h.incomingText.routeIncomingEdit({ ...event, newText: "edited" });
+    else if (what === "delete") await h.incomingText.routeIncomingDelete(event);
+    else {
+      const action = what === "react" ? "apply" : "withdraw";
+      await h.incomingText.routeIncomingReaction({ ...event, emoji: "+1", action });
+    }
+  });
+};
+const EVERYTHING = ["react", "withdraw", "edit", "delete"] as const;
+const EVERYTHING_IN_MATRIX = ["+1 to $1", "redacted $reaction", "edited for $1", "redacted $1"];
+
+for (const when of [
+  "while it is sent",
+  "while it waits for the one before",
+  "during a retry",
+  "in the backlog"
+] as const) {
+  void test(`what refers to a message comes after it, in order: ${when}`, async () => {
+    let h: Harness;
+    const wanted = ["message", ...EVERYTHING_IN_MATRIX];
+    let release = () => {};
+    if (when === "in the backlog") {
+      h = new Harness();
+      await h.addLogin("alice", ago(60 * MINUTE));
+      await h.startBridge();
+      const alice = h.workers.get("alice")!;
+      alice.deliver(message("message", ago(30 * MINUTE)));
+      release = () => alice.backlogProcessed();
+    } else {
+      const running = await Harness.running(100);
+      h = running.h;
+      h.sendMs = 20;
+      if (when === "during a retry") {
+        h.down = true;
+        release = () => void (h.down = false);
+      }
+      if (when === "while it waits for the one before") running.alice.deliver(message("before", new Date()));
+      running.alice.deliver(message("message", new Date(Date.now() + 1)));
+      if (when === "during a retry") await until(() => h.tried.length === 1, "first attempt");
+    }
+    const handled = Promise.all(EVERYTHING.map((what) => refer(h, "message", what)));
+    await delay(10);
+    assert.deepEqual(h.inMatrix, []);
+    release();
+    await handled;
+    if (when === "while it waits for the one before") {
+      wanted.splice(0, 5, "before", "message", ...EVERYTHING_IN_MATRIX.map((x) => x.replace("$1", "$2")));
+    }
+    assert.deepEqual(h.inMatrix, wanted);
+    await h.stop();
+  });
+}
+
+void test("during a long backlog, nothing waits longer than for its own message", async () => {
+  const h = new Harness();
+  h.sendMs = 20;
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  for (let i = 0; i < 6; i++) alice.deliver(message(`m${i}`, ago((30 - i) * MINUTE)));
+  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+  await h.delivery.afterMessage(login, "previous-alice", async () => {}); // in Matrix since before the stop
+  alice.backlogProcessed();
+  await refer(h, "m0", "react");
+  assert.ok(h.texts().length < 6, "the backlog is not over yet");
+  await h.stop();
+});
+
+void test("without a phone, a reaction right after a message that waited is not lost", async () => {
+  const { h, alice } = await Harness.running(); // the backlog was empty, the chat server sends now
+  h.sendMs = 60;
+  const handled: Promise<void>[] = [];
+  for (let i = 0; i < 3; i++) {
+    alice.deliver(message(`m${i}`, ago(5_000 - i)));
+    await delay(5);
+    handled.push(refer(h, `m${i}`, "react"));
+  }
+  await Promise.all(handled);
+  assert.deepEqual(h.inMatrix.filter((x) => x.startsWith("+1")).sort(), ["+1 to $1", "+1 to $2", "+1 to $3"]);
+});
+
+void test("what refers to a message that does not come ends with it, and holds up nothing else", async () => {
+  const { h, alice } = await Harness.running(2);
+  alice.deliver(message("older", new Date()));
+  await until(() => h.texts().length === 1, "older message");
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  let ended = false;
+  const waiting = refer(h, "refused", "react").then(() => (ended = true));
+  await refer(h, "older", "react");
+  await refer(h, "unknown", "react");
+  assert.equal(ended, false);
+  await waiting;
+  assert.equal(h.notices.length, 1, "given up");
+  assert.deepEqual(h.inMatrix, ["older", "+1 to $1"]);
+});
+
+void test("what refers to a message waits for a limited time and does not change the repeats", async () => {
+  const { h, alice } = await Harness.running(2);
+  await h.stop();
+  await h.startBridge(15, 100); // at most 200 ms
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(20);
+  h.down = true;
+  h.workers.get("alice")!.deliver(message("missing", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  logged.length = 0;
+  const startedAt = Date.now();
+  await Promise.all([...EVERYTHING, ...EVERYTHING].map((what) => refer(h, "missing", what)));
+  const waited = Date.now() - startedAt;
+  assert.ok(waited >= 190 && waited < 600, `${waited} ms, not once for each`);
+  const lines = logged.filter((line) => line.includes("what refers to it is lost"));
+  assert.ok(lines.length > 0 && lines.every((line) => !line.includes("edited")));
+  assert.ok(h.tried.length <= 3, "no attempts of its own");
+  h.down = false;
+  await until(() => h.texts().length === 1, "message sent");
+  await h.stop();
+  assert.equal(alice.read.length, 0);
+});
+
+void test("a stop does not wait for what refers to a missing message, and a new session goes on with it", async () => {
+  const { h, alice } = await Harness.running(60_000);
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  const handled = refer(h, "missing", "react");
+  const startedAt = Date.now();
+  await h.stop();
+  assert.ok(Date.now() - startedAt < 1_000);
+  h.down = false;
+  await delay(30);
+  assert.deepEqual(h.inMatrix, []);
+  const client = alice.client;
+  const attach = await h.delivery.onSessionStarting({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" });
+  client.waitForBacklogProcessed = async () => {};
+  const detach = attach(client);
+  await handled;
+  assert.deepEqual(h.inMatrix, ["missing", "+1 to $1"]);
+  await detach();
+});
+
+void test("a reaction to a message that the owner wrote in Threema waits for it too", async () => {
+  const { h } = await Harness.running();
+  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+  const arrived = h.delivery.expectOwnMessage(login, "own");
+  let ended = false;
+  const waiting = h.delivery.afterMessage(login, "own", async () => void (ended = true));
+  await delay(20);
+  assert.equal(ended, false);
+  arrived();
+  await waiting;
+});
+
+void test("an answer of the owner waits for a question that is being sent", async () => {
+  const { h, alice } = await Harness.running();
+  h.sendMs = 20;
+  alice.deliver(message("question 1", new Date()), message("question 2", new Date(Date.now() + 1)));
+  assert.deepEqual(await textsBeforeOwn(h), ["question 1", "question 2"]);
+});
+
+void test("what the owner sends during an outage does not make the pauses longer", async () => {
+  const { h, alice } = await Harness.running(100);
+  h.down = true;
+  alice.deliver(message("question", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  for (let i = 0; i < 6; i++) await assert.rejects(catchUp(h), HomeserverUnavailableError);
+  h.down = false;
+  const startedAt = Date.now();
+  await until(() => h.texts().length === 1, "sent");
+  assert.ok(Date.now() - startedAt < 250, `${Date.now() - startedAt} ms`);
 });
 
 void test("stopping during a pause ends the repeats at once and keeps what is missing", async () => {

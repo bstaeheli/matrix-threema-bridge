@@ -134,7 +134,7 @@ void test("dispatchIncomingThreemaMessage: group media without groupName → rou
 });
 
 /** The client of a session whose worker process is `child`. */
-async function startClient(calls: unknown[][], catchUp?: () => Promise<void>) {
+async function startClient(calls: unknown[][]) {
   const child = Object.assign(new EventEmitter(), { send: () => {}, kill: () => {} });
   const record =
     (name: string) =>
@@ -152,9 +152,23 @@ async function startClient(calls: unknown[][], catchUp?: () => Promise<void>) {
       routeOwnReaction: record("reaction"),
       routeOwnMessage: record("message"),
       routeIncomingReaction: record("contact reaction"),
+      routeIncomingEdit: record("edit"),
+      routeIncomingDelete: record("delete"),
+      routeIncomingReadReceipt: record("contact read"),
       routeOwnReadReceipt: record("read")
     }),
-    contactMessages: { deliver: record("deliver"), catchUp: catchUp ?? record("catchUp") },
+    contactMessages: {
+      deliver: record("deliver"),
+      catchUp: record("catchUp"),
+      afterMessage: async (login: object, messageId: string, task: () => Promise<void>) => {
+        calls.push(["after", login, messageId]);
+        await task();
+      },
+      expectOwnMessage: () => {
+        calls.push(["expect"]);
+        return () => calls.push(["arrived"]);
+      }
+    },
     ownEvents: {
       add: (owner: string, task: () => Promise<void>, bytes?: number) => {
         calls.push(["add", owner, bytes]);
@@ -199,36 +213,42 @@ void test("before a reaction or message of the owner is sent, the missing messag
       ["add", "@alice:localhost", undefined],
       ["catchUp", conversationTag],
       ["reaction"],
+      ["expect"],
       ["add", "@alice:localhost", fakeMedia.bytes.length],
       ["catchUp", conversationTag],
-      ["message"]
+      ["message"],
+      ["arrived"]
     ]
   );
 });
 
-void test("a contact's reaction and the owner's read mark wait for their message, and are tried if it does not come", async () => {
-  for (const comes of [true, false]) {
-    const calls: unknown[][] = [];
-    let end!: () => void;
-    const waiting = new Promise<void>((resolve, reject) => (end = comes ? resolve : () => reject(new Error("away"))));
-    const emit = await startClient(calls, () => waiting);
-    const conversationTag = "contact-ECHOECHO";
-    const reaction = { conversationTag, targetMessageId: "1", senderIdentity: "ECHOECHO", emoji: "x" };
-    await emit("incomingReaction", { ...reaction, action: "apply" });
-    await emit("incomingReaction", { ...reaction, action: "withdraw" });
-    await emit("ownReadReceipt", { conversationTag, messageId: "1" });
-    assert.deepEqual(calls, []);
-    end();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(
-      calls.map(([name, event]) => [name, (event as { action?: string }).action]),
-      [
-        ["contact reaction", "apply"],
-        ["contact reaction", "withdraw"],
-        ["read", undefined]
-      ]
-    );
+void test("what refers to a message is handled after that message", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  const conversationTag = "contact-ECHOECHO";
+  const target = { conversationTag, targetMessageId: "1", senderIdentity: "ECHOECHO" };
+  for (const [type, event, route] of [
+    ["incomingReaction", { ...target, emoji: "x", action: "apply" }, "contact reaction"],
+    ["incomingEdit", { ...target, newText: "new" }, "edit"],
+    ["incomingDelete", target, "delete"],
+    ["incomingReadReceipt", { conversationTag, messageId: "1" }, "contact read"],
+    ["ownReadReceipt", { conversationTag, messageId: "1" }, "read"]
+  ] as const) {
+    calls.length = 0;
+    await emit(type, event);
+    const [after, routed] = calls as [[string, { loginId: string }, string], [string]];
+    assert.deepEqual([after[0], after[1].loginId, after[2], routed[0]], ["after", "alice", "1", route]);
   }
+});
+
+void test("a message of the owner is expected until it is in Matrix", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  await emit("ownMessage", { conversationTag: "contact-ECHOECHO", messageId: "2", body: "x" });
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ["expect", "add", "catchUp", "message", "arrived"]
+  );
 });
 
 void test("a contact's file that is still being downloaded is passed on, an empty message is not", async () => {

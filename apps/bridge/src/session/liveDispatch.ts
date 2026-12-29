@@ -90,7 +90,7 @@ export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
-  contactMessages: Pick<ContactMessageDelivery, "deliver" | "catchUp">;
+  contactMessages: Pick<ContactMessageDelivery, "deliver" | "catchUp" | "afterMessage" | "expectOwnMessage">;
   ownEvents: Pick<OwnEventQueue, "add">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
@@ -99,16 +99,6 @@ export function createClientFactory(deps: {
   spawnChild?: ChildWorkerClientOptions["spawnChild"];
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
   const { config, logger, getIncomingText, contactMessages, ownEvents, getReconnectSupervisor } = deps;
-
-  /** Runs a task about a message after that message is in Matrix, or anyway if that fails: it may be an older one. */
-  const afterMessages = async (
-    login: { ownerMatrixUserId: string; loginId: string },
-    conversationTag: string,
-    task: () => Promise<void>
-  ) => {
-    await contactMessages.catchUp(login, conversationTag).catch(() => {}); // logged there
-    await task();
-  };
 
   return (login) =>
     new ChildWorkerClient({
@@ -185,19 +175,21 @@ export function createClientFactory(deps: {
       onOwnReadReceipt:
         config.double_puppet.enabled && config.bridge.features.read_receipts
           ? (receipt) => {
-              void afterMessages(login, receipt.conversationTag, () =>
-                getIncomingText().routeOwnReadReceipt({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaConversationId: receipt.conversationTag,
-                  threemaMessageId: receipt.messageId
-                })
-              ).catch((error) => {
-                logger.error(
-                  { err: error, login: login.loginId },
-                  "Failed to mirror own Threema read receipt to Matrix"
-                );
-              });
+              void contactMessages
+                .afterMessage(login, receipt.messageId, () =>
+                  getIncomingText().routeOwnReadReceipt({
+                    ownerMatrixUserId: login.ownerMatrixUserId,
+                    loginId: login.loginId,
+                    threemaConversationId: receipt.conversationTag,
+                    threemaMessageId: receipt.messageId
+                  })
+                )
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId },
+                    "Failed to mirror own Threema read receipt to Matrix"
+                  );
+                });
             }
           : undefined,
       // Own-message mirroring (double puppeting, WP8/#60): gated only on double_puppet.enabled — no
@@ -208,6 +200,7 @@ export function createClientFactory(deps: {
               { loginId: login.loginId, tag: message.conversationTag, hasMedia: message.media !== undefined },
               "Mirroring own Threema message to Matrix as owner"
             );
+            const arrived = contactMessages.expectOwnMessage(login, message.messageId);
             const sendOwnMessage = async () => {
               await contactMessages.catchUp(login, message.conversationTag);
               await getIncomingText().routeOwnMessage({
@@ -219,6 +212,7 @@ export function createClientFactory(deps: {
                 media: message.media,
                 quotedThreemaMessageId: message.quotedMessageId
               });
+              arrived();
             };
             ownEvents.add(login.ownerMatrixUserId, sendOwnMessage, message.media?.bytes.length);
           }
@@ -234,19 +228,24 @@ export function createClientFactory(deps: {
               },
               "Routing incoming Threema reaction to Matrix"
             );
-            void afterMessages(login, reaction.conversationTag, () =>
-              getIncomingText().routeIncomingReaction({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaConversationId: reaction.conversationTag,
-                senderThreemaIdentity: reaction.senderIdentity,
-                targetThreemaMessageId: reaction.targetMessageId,
-                emoji: reaction.emoji,
-                action: reaction.action
-              })
-            ).catch((error) => {
-              logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema reaction to Matrix");
-            });
+            void contactMessages
+              .afterMessage(login, reaction.targetMessageId, () =>
+                getIncomingText().routeIncomingReaction({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: reaction.conversationTag,
+                  senderThreemaIdentity: reaction.senderIdentity,
+                  targetThreemaMessageId: reaction.targetMessageId,
+                  emoji: reaction.emoji,
+                  action: reaction.action
+                })
+              )
+              .catch((error) => {
+                logger.error(
+                  { err: error, login: login.loginId },
+                  "Failed to route incoming Threema reaction to Matrix"
+                );
+              });
           }
         : undefined,
       onIncomingEdit: (edit) => {
@@ -254,16 +253,18 @@ export function createClientFactory(deps: {
           { loginId: login.loginId, from: edit.senderIdentity, tag: edit.conversationTag },
           "Routing incoming Threema edit to Matrix"
         );
-        void getIncomingText()
-          .routeIncomingEdit({
-            ownerMatrixUserId: login.ownerMatrixUserId,
-            loginId: login.loginId,
-            threemaConversationId: edit.conversationTag,
-            senderThreemaIdentity: edit.senderIdentity,
-            targetThreemaMessageId: edit.targetMessageId,
-            newText: edit.newText,
-            media: edit.media
-          })
+        void contactMessages
+          .afterMessage(login, edit.targetMessageId, () =>
+            getIncomingText().routeIncomingEdit({
+              ownerMatrixUserId: login.ownerMatrixUserId,
+              loginId: login.loginId,
+              threemaConversationId: edit.conversationTag,
+              senderThreemaIdentity: edit.senderIdentity,
+              targetThreemaMessageId: edit.targetMessageId,
+              newText: edit.newText,
+              media: edit.media
+            })
+          )
           .catch((error) => {
             logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema edit to Matrix");
           });
@@ -278,27 +279,31 @@ export function createClientFactory(deps: {
           },
           "Routing incoming Threema delete to Matrix"
         );
-        void getIncomingText()
-          .routeIncomingDelete({
-            ownerMatrixUserId: login.ownerMatrixUserId,
-            loginId: login.loginId,
-            threemaConversationId: deletion.conversationTag,
-            senderThreemaIdentity: deletion.senderIdentity,
-            targetThreemaMessageId: deletion.targetMessageId
-          })
+        void contactMessages
+          .afterMessage(login, deletion.targetMessageId, () =>
+            getIncomingText().routeIncomingDelete({
+              ownerMatrixUserId: login.ownerMatrixUserId,
+              loginId: login.loginId,
+              threemaConversationId: deletion.conversationTag,
+              senderThreemaIdentity: deletion.senderIdentity,
+              targetThreemaMessageId: deletion.targetMessageId
+            })
+          )
           .catch((error) => {
             logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema delete to Matrix");
           });
       },
       onIncomingReadReceipt: config.bridge.features.read_receipts
         ? (receipt) => {
-            void getIncomingText()
-              .routeIncomingReadReceipt({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaConversationId: receipt.conversationTag,
-                threemaMessageId: receipt.messageId
-              })
+            void contactMessages
+              .afterMessage(login, receipt.messageId, () =>
+                getIncomingText().routeIncomingReadReceipt({
+                  ownerMatrixUserId: login.ownerMatrixUserId,
+                  loginId: login.loginId,
+                  threemaConversationId: receipt.conversationTag,
+                  threemaMessageId: receipt.messageId
+                })
+              )
               .catch((error) => {
                 logger.error(
                   { err: error, login: login.loginId },

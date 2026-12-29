@@ -269,11 +269,14 @@ it forks the compiled `dist/worker/worker.js`.
   first time. If that takes more than 60 s, others are bridged in the meantime and the bridge then stops, it is
   not found at the next start.
 
-  Contacts' reactions and the owner's read marks from the phone wait for their message like the owner's messages do
-  (`catchUp`). If it does not come in this time, they are lost.
+  What refers to a message (reactions and their withdrawal, edits, deletions, read marks) waits until that message
+  is in Matrix or was given up (`afterMessage`), also if it is being sent right now or its file is still being
+  downloaded. What refers to the same message is handled one after the other, nothing else waits for it, and it
+  starts no pass. After 10 min without the message, there is a line in the log and it is lost. It is also lost if
+  the bridge stops while it waits. The owner's own reactions are in `OwnEventQueue` instead.
 
-  Not repeated: contacts' reactions, edits, deletions and read receipts that arrive while the homeserver
-  is away.
+  Not repeated: contacts' reactions, edits, deletions and read receipts whose own send fails, for example because
+  the homeserver is away.
 
   If a contact deletes a message, the bridge redacts its edits too, then the original event (#130). The
   edits are not in the database, so it asks the homeserver for them first; Synapse does not return them
@@ -530,10 +533,11 @@ Files from the owner's phone are added to the queue once they are downloaded, ho
 that fails is only logged.
 
 A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
-`ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 55 s, also if the session
-does not start. Then it tries the missing messages of that chat. If the homeserver does not take them
-because it is unavailable, the own event waits in its queue, within the limits above. It does not wait for a message
-that Matrix refuses: the answer is then sent without the reply link, and the reaction is not sent.
+`ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 55 s, also if the session does
+not start, and for messages of that chat that are being sent. Then it tries the missing ones of that chat. If the
+homeserver does not take them because it is unavailable, the own event waits in its queue, within the limits above.
+It does not wait for a message that Matrix refuses: the answer is then sent without the reply link, and the reaction
+is not sent.
 
 Repeating normally leaves no duplicates: the transaction ID of a message comes from its Threema ID, the echo
 stores the mapping, and the homeserver refuses a second equal reaction. But Synapse remembers the transaction IDs
