@@ -218,6 +218,9 @@ function createLogger(loginId?: string): Logger {
   return loginId !== undefined ? base.child({ loginId }) : base;
 }
 
+/** How long a worker that is already shutting down keeps running once the bridge process is gone. */
+const ORPHANED_SHUTDOWN_MS = 3_000;
+
 async function bootstrap(): Promise<void> {
   const loginId = process.env.BRIDGE_LOGIN_ID;
   const profileDir = process.env.BRIDGE_PROFILE_DIR;
@@ -232,7 +235,26 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  const send = process.send.bind(process) as (msg: ChildToParentMessage) => void;
+  const send = (msg: ChildToParentMessage): void => {
+    // Can fail before the "disconnect" event arrives. Without the callback, that is an uncaught exception.
+    process.send?.(msg, undefined, undefined, (err) => {
+      if (err) onBridgeGone();
+    });
+  };
+
+  // Without this, the open connection to Threema keeps the worker running after the bridge was killed or has crashed.
+  let stopping = false;
+  const onBridgeGone = (): void => {
+    if (!stopping) {
+      logger.fatal("Lost the connection to the bridge process. Exiting.");
+      process.exit(1);
+    }
+    logger.info("The bridge process ended during the shutdown of this worker");
+    setTimeout(() => process.exit(0), ORPHANED_SHUTDOWN_MS);
+  };
+  process.once("disconnect", onBridgeGone);
+  // The event is not repeated if the bridge ended while this module was loading.
+  if (!process.connected) onBridgeGone();
 
   function fatalExit(message: string): void {
     send({ kind: "event", type: "fatal", error: { message } });
@@ -351,8 +373,10 @@ async function bootstrap(): Promise<void> {
 
   const dispatcher = createWorkerDispatcher({ client, send, keyStoragePassword, logger });
 
-  process.on("message", (msg) => {
-    void dispatcher.handleCommand(msg as ParentToChildMessage);
+  process.on("message", (raw) => {
+    const msg = raw as ParentToChildMessage;
+    if (msg.type === "disconnect") stopping = true;
+    void dispatcher.handleCommand(msg);
   });
 
   // Perform the single load for load-mode. One child = one login.
