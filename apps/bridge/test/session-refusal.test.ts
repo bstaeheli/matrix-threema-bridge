@@ -97,6 +97,7 @@ void test("a removed device ends the session for good, tells the user once, and 
   assert.equal(paired?.sessionStatus, "running");
   assert.equal(paired?.loginStatus, "paired");
   assert.equal(paired?.lastError, undefined);
+  assert.equal(paired?.endReason, undefined);
 });
 
 void test("a refusal before the session is up shows the same advice, not running or starting", async () => {
@@ -120,7 +121,7 @@ void test("a refusal before the session is up shows the same advice, not running
   const status = await manager.getStatus(owner);
   assert.equal(status?.loginStatus, "error");
   assert.equal(status?.sessionStatus, "error");
-  assert.equal(status?.lastError, "Send `!threema pair` to link it again.");
+  assert.equal(status?.endReason, "Send `!threema pair` to link it again.");
 });
 
 void test("an unsupported protocol version does not ask for a new pairing and starts again after an update", async () => {

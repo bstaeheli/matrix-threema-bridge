@@ -14,7 +14,11 @@ import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js"
 import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
 
 /** The real listener of the bridge library, in front of a runtime that records its events. */
-async function listen(t: TestContext, gate: TransactionGate) {
+async function listen(
+  t: TestContext,
+  gate: TransactionGate,
+  options: { readonly fail?: () => Error; readonly logger?: { error(...args: unknown[]): void } } = {}
+) {
   const homeserver = http.createServer((_req, res) => res.end(JSON.stringify({ user_id: "@bot:localhost" })));
   await once(homeserver.listen(0, "127.0.0.1"), "listening");
   const free = http.createServer().listen(0, "127.0.0.1");
@@ -29,7 +33,10 @@ async function listen(t: TestContext, gate: TransactionGate) {
   registration.setId("test");
   const handled: string[] = [];
   const runtime = {
-    handleMatrixEvent: async (event: MatrixAppServiceMessageEvent) => void handled.push(event.eventId)
+    handleMatrixEvent: async (event: MatrixAppServiceMessageEvent) => {
+      handled.push(event.eventId);
+      if (options.fail !== undefined) throw options.fail();
+    }
   } as unknown as MatrixAppServiceRuntime;
   const bridge = await runMatrixAppServiceBridge({
     registration,
@@ -38,7 +45,8 @@ async function listen(t: TestContext, gate: TransactionGate) {
     runtime,
     port,
     hostname: "127.0.0.1",
-    transactionGate: gate
+    transactionGate: gate,
+    ...(options.logger !== undefined && { logger: options.logger })
   });
   let closed: Promise<void> | undefined;
   const close = () => (closed ??= bridge.close());
@@ -214,3 +222,24 @@ for (const [when, stage] of [
     assert.deepEqual(disconnects, ["first"]);
   });
 }
+
+void test("an event that fails is logged, and is no unhandled rejection", async (t) => {
+  const gate = new TransactionGate();
+  gate.open();
+  const logged: unknown[][] = [];
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const error = new Error("worker is gone");
+  const { deliver } = await listen(t, gate, {
+    fail: () => error,
+    logger: { error: (...args) => void logged.push(args) }
+  });
+  assert.equal(await deliver("1"), 200);
+  await delay(50);
+  assert.deepEqual(logged, [
+    [{ err: error, type: "m.room.message", roomId: "!room:localhost" }, "Could not handle an event from Matrix"]
+  ]);
+  assert.deepEqual(unhandled, []);
+});

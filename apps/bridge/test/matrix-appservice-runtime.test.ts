@@ -301,7 +301,7 @@ void test("dispatches management commands, Matrix text, and incoming Threema tex
       {
         roomId: "!admin:localhost",
         msgtype: "m.notice",
-        body: "Starting Threema pairing. Scan the QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen",
+        body: "Starting Threema pairing. Scan the QR code in the Threema app on your phone: Settings → Threema 2.0 for Desktop (Beta) → Add device. On Android, open Settings from the main menu (⋮).",
         url: undefined
       },
       {
@@ -534,21 +534,18 @@ void test("rejects unauthorized users and reports outgoing delivery failures", a
     }),
     { kind: "ignored", reason: "unauthorized-user" }
   );
-  await assert.rejects(
-    runtime.handleMatrixEvent({
-      eventId: "$missing-portal",
-      roomId: "!missing:localhost",
-      sender: "@alice:localhost",
-      type: "m.room.message",
-      content: { msgtype: "m.text", body: "hello" }
-    }),
-    /No Threema portal/
-  );
+  await runtime.handleMatrixEvent({
+    eventId: "$missing-portal",
+    roomId: "!missing:localhost",
+    sender: "@alice:localhost",
+    type: "m.room.message",
+    content: { msgtype: "m.text", body: "hello" }
+  });
 
   const notices = intents.getIntent("@bridgebot:localhost").sentEvents.map((event) => event.content["body"]);
   assert.deepEqual(notices, [
     "You are not authorized to use this Threema bridge.",
-    "Threema delivery failed: No Threema portal is mapped to Matrix room: !missing:localhost"
+    "This room is not linked to a Threema chat. To use a command here, send `!threema help`."
   ]);
 });
 

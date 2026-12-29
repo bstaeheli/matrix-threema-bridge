@@ -107,11 +107,13 @@ void test("handles !threema pair by sending QR image and emoji comparison states
         body: "Threema pairing QR code.svg",
         contentType: "image/svg+xml",
         data: "<svg>qr</svg>",
-        textFallback: "Scan this QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
+        textFallback:
+          "Scan this QR code in the Threema app on your phone: Settings → Threema 2.0 for Desktop (Beta) → " +
+          "Add device. On Android, open Settings from the main menu (⋮)."
       }
     }
   ]);
-  assert.match(messenger.notices[0]?.body ?? "", /Scan the QR code with/);
+  assert.match(messenger.notices[0]?.body ?? "", /Scan the QR code in the Threema app on your phone: Settings → /);
   assert.match(messenger.notices[1]?.body ?? "", /🐵 🐶 👣/);
   assert.doesNotMatch(JSON.stringify([...messenger.notices, ...messenger.images]), /secret-join-uri/);
 });
@@ -146,7 +148,6 @@ void test("handles help, status, and stop-pairing management commands", async ()
     statusForUser: (matrixUserId) => {
       assert.equal(matrixUserId, "@alice:localhost");
       return Promise.resolve({
-        loginId: "alice-login",
         loginStatus: "paired",
         sessionStatus: "running",
         doublePuppet: "enabled"
@@ -185,7 +186,7 @@ void test("handles help, status, and stop-pairing management commands", async ()
   );
 
   assert.match(messenger.notices[0]?.body ?? "", /Threema bridge commands/);
-  assert.match(messenger.notices[1]?.body ?? "", /Session status: running/);
+  assert.match(messenger.notices[1]?.body ?? "", /^Threema: Connected\.$/m);
   assert.match(messenger.notices[1]?.body ?? "", /Double puppeting: enabled/);
   assert.equal(messenger.notices[2]?.body, "Threema pairing was stopped.");
   assert.equal(stopPairingCalled, true);
@@ -206,8 +207,7 @@ for (const [doublePuppet, line] of [
       clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
       commandPrefix: "!threema",
       messenger,
-      statusForUser: () =>
-        Promise.resolve({ loginId: "bob-login", loginStatus: "paired", sessionStatus: "running", doublePuppet })
+      statusForUser: () => Promise.resolve({ loginStatus: "paired", sessionStatus: "running", doublePuppet })
     });
     await handler.handle({ body: "!threema status", roomId: "!admin:localhost", sender: "@bob:localhost" });
     const lines = (messenger.notices[0]?.body ?? "").split("\n");
@@ -217,6 +217,68 @@ for (const [doublePuppet, line] of [
     );
   });
 }
+
+for (const [state, line] of [
+  [{ loginStatus: "paired", sessionStatus: "running" }, "Connected."],
+  [{ loginStatus: "paired", sessionStatus: "starting" }, "Connecting, please wait a moment."],
+  [
+    { loginStatus: "paired", sessionStatus: "error", reconnecting: true },
+    "Interrupted, the bridge is reconnecting. You do not have to do anything."
+  ],
+  [
+    { loginStatus: "paired", sessionStatus: "error", reconnecting: false },
+    "Stopped. Ask your bridge administrator: the bridge log has the reason."
+  ],
+  [
+    { loginStatus: "error", sessionStatus: "error", endReason: "The device was removed. Send `!bridge pair`." },
+    "Stopped. The device was removed. Send `!bridge pair`."
+  ],
+  [
+    { loginStatus: "error", sessionStatus: "stopped" },
+    "Stopped. Threema ended this session. Send `!bridge pair` to link it again."
+  ],
+  [
+    { loginStatus: "created", sessionStatus: "stopped" },
+    "Not linked yet. Send `!bridge pair` to link your Threema account."
+  ]
+] as const) {
+  void test(`status says in one sentence: ${line}`, async () => {
+    const messenger = new RecordingMessenger();
+    const handler = new ManagementCommandHandler({
+      clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+      commandPrefix: "!bridge",
+      messenger,
+      statusForUser: () => Promise.resolve(state)
+    });
+    await handler.handle({ body: "!bridge status", roomId: "!admin:localhost", sender: "@bob:localhost" });
+    assert.deepEqual(
+      messenger.notices.map(({ body }) => body),
+      [`Bridge version: dev\nThreema: ${line}`]
+    );
+  });
+}
+
+void test("a pairing reports the transfer once, and no internal states", async () => {
+  const messenger = new RecordingMessenger();
+  const client = new FakeThreemaBridgeClient();
+  client.startPairing = async ({ onPairingState }) => {
+    for (const phase of ["receiving", "loading", "encrypting"] as const) {
+      await onPairingState?.({ state: "syncing", phase });
+    }
+    await onPairingState?.({ state: "registered" });
+    return { profileDir: "", states: [] };
+  };
+  const handler = new ManagementCommandHandler({
+    clientForUser: () => Promise.resolve(client),
+    commandPrefix: "!threema",
+    messenger
+  });
+  await handler.handle({ body: "!threema pair", roomId: "!admin:localhost", sender: "@bob:localhost" });
+  assert.deepEqual(
+    messenger.notices.slice(1).map(({ body }) => body),
+    ["Phone connected, transferring data…", "✅ Threema pairing successful! Session is now active."]
+  );
+});
 
 void test("reports missing status and that no pairing is running", async () => {
   const messenger = new RecordingMessenger();
@@ -237,7 +299,7 @@ void test("reports missing status and that no pairing is running", async () => {
     sender: "@alice:localhost"
   });
 
-  assert.equal(messenger.notices[0]?.body, "No Threema login exists for your Matrix user yet.");
+  assert.equal(messenger.notices[0]?.body, "Not linked yet. Send `!threema pair` to link your Threema account.");
   assert.equal(messenger.notices[1]?.body, "No Threema pairing is running, or it is already being completed.");
 });
 

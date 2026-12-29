@@ -312,6 +312,14 @@ interface PendingRequest {
  * `handleMessage` whenever a message arrives from the remote side.
  * Use `request` to send a command and await its correlated response.
  */
+/** The worker ended before it answered, so the command may or may not have been carried out. */
+export class WorkerInterruptedError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "WorkerInterruptedError";
+  }
+}
+
 export class RpcEndpoint {
   private readonly _send: (msg: ChildToParentMessage | ParentToChildMessage) => void;
   private readonly _onEvent: ((event: ChildEvent) => void) | undefined;
@@ -333,7 +341,7 @@ export class RpcEndpoint {
     command: Omit<T, "kind" | "id"> & { type: T["type"] }
   ): Promise<CommandResultMap[T["type"]]> {
     if (this._disposed) {
-      return Promise.reject(new Error("RpcEndpoint has been disposed"));
+      return Promise.reject(new WorkerInterruptedError("RpcEndpoint has been disposed"));
     }
 
     const id = randomUUID();
@@ -392,7 +400,7 @@ export class RpcEndpoint {
 
     for (const [id, pending] of this._pending) {
       clearTimeout(pending.timeoutHandle);
-      pending.reject(new Error(`RpcEndpoint disposed with pending request (id=${id})`));
+      pending.reject(new WorkerInterruptedError(`RpcEndpoint disposed with pending request (id=${id})`));
     }
     this._pending.clear();
   }

@@ -10,19 +10,74 @@ export class UserFacingError extends Error {
 
 const ASK_ADMINISTRATOR = "ask your bridge administrator. The details are in the bridge log.";
 
+const GENERAL = `Something went wrong in the bridge. Please try again. If it keeps failing, ${ASK_ADMINISTRATOR}`;
+const FILE_NOT_LOADED = "The file could not be loaded from your homeserver. Please send it again.";
+
 /**
  * Texts for known errors, which are recognized by their name: the workers pass on only the name and the
  * message of an error.
  */
 const REASONS: Readonly<Record<string, string>> = {
-  ProfileAccessError:
-    "The bridge cannot access your Threema data on its server. Nothing was changed. " + `Please ${ASK_ADMINISTRATOR}`
+  MatrixEventOwnershipError:
+    "This chat belongs to another user of the bridge, and only that user can write to Threema here.",
+  UnsupportedMatrixMessageError: "The bridge cannot pass on this kind of message.",
+  MatrixMediaUrlMissingError: "The bridge cannot read the file of this message, for example because it is encrypted.",
+  MatrixMediaNotAnImageError:
+    "The image is damaged: the file is empty, a web page or an error message. Please send it again.",
+  MatrixMediaDownloadError: FILE_NOT_LOADED,
+  MatrixMediaDownloadUnavailableError: FILE_NOT_LOADED,
+  ProfileAccessError: `The bridge cannot access your Threema data on its server. Nothing was changed. Please ${ASK_ADMINISTRATOR}`
 };
+
+/** Known errors without a name of their own. These come from the runtime and from upstream. */
+const REASONS_BY_MESSAGE: readonly (readonly [RegExp, string | undefined])[] = [
+  [
+    /^(Contact|Group|Group conversation|Group conversation view model|Conversation) not found: /,
+    "Threema does not find this chat any more. Check in the Threema app whether it still exists."
+  ],
+  // Already written for the user.
+  [/^In Threema, you can edit only your own messages/, undefined],
+  [/^The file could not be loaded within [\d.]+ seconds\./, undefined]
+];
 
 function reasonOf(error: unknown): string | undefined {
   if (!(error instanceof Error)) return undefined;
   if (error.name === "UserFacingError") return error.message;
-  return Object.hasOwn(REASONS, error.name) ? REASONS[error.name] : undefined;
+  if (Object.hasOwn(REASONS, error.name)) return REASONS[error.name];
+  const known = REASONS_BY_MESSAGE.find(([pattern]) => pattern.test(error.message));
+  return known && (known[1] ?? error.message);
+}
+
+/** What the user did in Matrix, with the texts for the case that it does not work. */
+const ACTIONS = {
+  message: { failed: "Not sent to Threema.", check: "whether the message was sent" },
+  reaction: { failed: "Your reaction was not sent to Threema.", check: "whether the reaction was sent" },
+  edit: { failed: "Not changed in Threema.", check: "whether the message was changed" },
+  deletion: { failed: "Not deleted in Threema.", check: "whether the message was deleted" }
+};
+
+/** What the user reads if the bridge could not pass something on. Everything else about the error is for the log. */
+export function describeFailure(action: keyof typeof ACTIONS, error: unknown): string {
+  const { failed, check } = ACTIONS[action];
+  // It may have arrived, so do not ask the user to repeat it.
+  if (error instanceof Error && error.name === "WorkerInterruptedError") {
+    return `Threema was just interrupted. Check in the Threema app ${check}.`;
+  }
+  if (error instanceof Error && error.message.includes("outgoing delete message task for an inbound message")) {
+    return "Removed only in Matrix. In Threema you can delete only your own messages for everyone.";
+  }
+  return `${failed} ${reasonOf(error) ?? GENERAL}`;
+}
+
+export function describeCommandFailure(error: unknown): string {
+  return `The command did not work. ${reasonOf(error) ?? GENERAL}`;
+}
+
+/** The Matrix SDK also throws responses, whose text would be "[object Object]". Their headers and body stay out. */
+export function toError(error: unknown): Error {
+  if (error instanceof Error) return error;
+  const { statusCode } = (error ?? {}) as { readonly statusCode?: unknown };
+  return new Error(typeof statusCode === "number" ? `HTTP ${statusCode}` : `Unknown error (${typeof error})`);
 }
 
 export interface PairingFailure {

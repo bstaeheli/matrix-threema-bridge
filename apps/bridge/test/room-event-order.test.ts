@@ -212,8 +212,8 @@ void test("a file only delays its own room, not the owner's other rooms or other
 
 void test("a file that hangs or fails is not sent, with a notice, and the next messages go on", async () => {
   for (const [name, reason] of [
-    ["hanging", /^Threema delivery failed: The file could not be loaded within/],
-    ["broken", /^Threema delivery failed: M_NOT_FOUND/]
+    ["hanging", /^Not sent to Threema\. The file could not be loaded within/],
+    ["broken", /^Not sent to Threema\. The file could not be loaded from your homeserver/]
   ] as const) {
     const { sent, notices, file, text, edit, react, redact } = await setup({ mediaTimeoutMs: 50 });
     const failed = file(name, name === "hanging" ? 150 : 0);
@@ -230,8 +230,8 @@ void test("a file that hangs or fails is not sent, with a notice, and the next m
     assert.deepEqual(sent, ["next", "reply"]);
     assert.equal(notices.length, 3);
     assert.match(notices[0]!.body, reason);
-    assert.match(notices[1]!.body, /^Threema edit failed: .*never sent/);
-    assert.match(notices[2]!.body, /^Threema redaction failed: .*never sent.*single edit/);
+    assert.match(notices[1]!.body, /^Not changed in Threema\. .*never sent/);
+    assert.match(notices[2]!.body, /^Not deleted in Threema\. .*never sent.*single edit/);
     assert.ok(notices.every(({ roomId }) => roomId === ROOM));
   }
 });
@@ -318,11 +318,11 @@ void test("an edit that Threema refuses is reported", async () => {
   const { notices, threema, text, edit } = await setup();
   const original = text("original");
   await all(original);
-  threema.refusal = new Error("too old");
+  threema.refusal = new Error("In Threema, you can edit only your own messages.");
   await all(edit(original.eventId, "edited"));
   assert.deepEqual(
     notices.map(({ body }) => body),
-    ["Threema edit failed: too old"]
+    ["Not changed in Threema. In Threema, you can edit only your own messages."]
   );
 });
 

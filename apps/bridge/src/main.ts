@@ -294,10 +294,10 @@ async function main(): Promise<void> {
         const status = await sessionManager.getStatus(matrixUserId);
         if (status === undefined) return undefined;
         return {
-          loginId: status.loginId,
           loginStatus: status.loginStatus,
           sessionStatus: status.sessionStatus,
-          lastError: status.lastError,
+          endReason: status.endReason,
+          reconnecting: reconnectSupervisor.isReconnecting(status.loginId),
           doublePuppet: await doublePuppet.stateFor(matrixUserId)
         };
       },
@@ -479,7 +479,8 @@ async function main(): Promise<void> {
       isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId,
       botUserId,
       membershipCache,
-      transactionGate
+      transactionGate,
+      logger
     });
 
     logger.info(

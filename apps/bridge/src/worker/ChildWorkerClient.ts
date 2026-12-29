@@ -814,7 +814,9 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   #notLoadedError(): Error {
     // Shown to the user in the room of the message that could not be sent.
-    return new Error(`Your Threema session is not active. Send \`${this.#commandPrefix} status\` to see why.`);
+    return new UserFacingError(
+      `Your Threema session is not active. Send \`${this.#commandPrefix} status\` to see why.`
+    );
   }
 
   #clearChildState(): void {

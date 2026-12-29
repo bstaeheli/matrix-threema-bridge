@@ -8,6 +8,8 @@ import {
 } from "matrix-appservice-bridge";
 
 export { MembershipCache };
+import type { Logger } from "pino";
+import { toError } from "../userMessage.js";
 import { mirroredMarkerFrom } from "./DoublePuppet.js";
 import type { TransactionGate } from "./TransactionGate.js";
 import type {
@@ -71,8 +73,22 @@ export async function runMatrixAppServiceBridge(
     readonly membershipCache?: MembershipCache;
     /** Holds back the homeserver's events until it is opened. Without it they are accepted at once. */
     readonly transactionGate?: TransactionGate;
+    readonly logger?: Pick<Logger, "error">;
   }
 ): Promise<Bridge> {
+  // The request must not fail: nobody handles that, and it would look like an unexpected error (#150).
+  const settle = <T extends { readonly type: string }>(
+    request: MatrixBridgeRequest<T>,
+    work: Promise<unknown>
+  ): void => {
+    const { type, room_id: roomId }: { readonly type: string; readonly room_id?: string } = request.getData();
+    void request.outcomeFrom(
+      work.catch((error: unknown) => {
+        options.logger?.error({ err: toError(error), type, roomId }, "Could not handle an event from Matrix");
+      })
+    );
+  };
+
   // We need the bridge reference for auto-join, but the bridge needs the controller.
   // Solution: use a deferred reference in the controller closure.
   let bridgeRef: Bridge | undefined;
@@ -107,7 +123,8 @@ export async function runMatrixAppServiceBridge(
             target === options.botUserId &&
             !(options.isBridgeManagedUser?.(event.sender) ?? false)
           ) {
-            void request.outcomeFrom(
+            settle(
+              request,
               options.runtime.handleBotInvite({
                 roomId: event.room_id,
                 inviter: event.sender,
@@ -117,14 +134,14 @@ export async function runMatrixAppServiceBridge(
             return;
           }
           if (target !== undefined && (options.isBridgeManagedUser?.(target) ?? true)) {
-            void request.outcomeFrom(bridgeRef.getIntent(target).join(event.room_id));
+            settle(request, bridgeRef.getIntent(target).join(event.room_id));
             return;
           }
         }
 
         // A room the bot is in turned on encryption → it can no longer operate there (#43).
         if (event.type === "m.room.encryption") {
-          void request.outcomeFrom(options.runtime.handleRoomEncryption({ roomId: event.room_id }));
+          settle(request, options.runtime.handleRoomEncryption({ roomId: event.room_id }));
           return;
         }
 
@@ -134,7 +151,7 @@ export async function runMatrixAppServiceBridge(
           return;
         }
 
-        void request.outcomeFrom(options.runtime.handleMatrixEvent(runtimeEvent));
+        settle(request, options.runtime.handleMatrixEvent(runtimeEvent));
       },
       onEphemeralEvent: (request) => {
         const event = request.getData();
@@ -147,7 +164,7 @@ export async function runMatrixAppServiceBridge(
           request.resolve("no read receipts in event");
           return;
         }
-        void request.outcomeFrom(Promise.all(receipts.map((receipt) => options.runtime.handleReadReceipt(receipt))));
+        settle(request, Promise.all(receipts.map((receipt) => options.runtime.handleReadReceipt(receipt))));
       }
     }
   };

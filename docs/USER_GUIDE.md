@@ -74,11 +74,26 @@ message is a command only with the prefix. In a portal room, a message without i
 | ---------------------- | --------------------------------------------------------------- |
 | `!threema help`        | Show available commands.                                        |
 | `!threema pair`        | Start linking your Threema account (shows the QR code).         |
-| `!threema status`      | Show connection state and the running bridge version.           |
+| `!threema status`      | Show whether Threema is connected, what to do if not, and the bridge version. |
 | `!threema stop-pairing`| Stop your running pairing. An existing link stays intact.       |
 | `!threema unpair`      | Unlink your Threema account and stop bridging.                  |
 | `!threema repair-rooms`| Bring the bridge bot back into your existing portal rooms. It does not create rooms. |
 | `!threema reset-portal`| Send it in a portal room: ends the bridging of this room. The next message from Threema opens a new one; until then you cannot write to that chat from Matrix. |
+
+## If something does not work
+
+- **"Your Threema session is not active"**: the bridge is not connected to Threema for you at the moment, so
+  nothing was sent. Send `!threema status`. It says whether the bridge is reconnecting by itself (then wait a
+  moment and send your message again), or what you have to do.
+- **"Threema session stopped" or "Threema session ended"**: the bridge does not try again by itself. The message
+  says whether you have to link your account again with `!threema pair`, or whether your administrator has to act.
+  Your rooms and messages stay.
+- **"The file could not be loaded from your homeserver"**: the file was not sent to Threema. Send it again. If it
+  keeps failing, ask your administrator: the homeserver does not give the file to the bridge.
+- **"Threema was just interrupted"**: your message may have arrived all the same. Look in the Threema app before
+  you send it again.
+- **"Something went wrong in the bridge"**: try again. If that does not help, tell your administrator when it
+  happened. The details are in the log of the bridge.
 
 ## Important to know
 

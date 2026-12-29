@@ -28,6 +28,7 @@ async function withProfile(
   const root = await mkdtemp(path.join(tmpdir(), "bridge-profiles-"));
   const logins = new InMemoryUserLoginStore({ profileRoot: root });
   const { loginId, profileDir } = await logins.createUserLogin({ ownerMatrixUserId: owner });
+  await logins.updateUserLoginStatus(loginId, "paired");
   await mkdir(path.join(profileDir, "data", "files", "ab"), { recursive: true });
   await mkdir(path.join(profileDir, "temp"));
   for (const file of ["keystorage.bin", "threema.sqlite", "files/ab/blob"]) {
@@ -256,7 +257,13 @@ void test("unpair logs and reports files that it could not delete", options, asy
       return await deleteUserLogin(loginId);
     };
     try {
-      await assert.rejects(sessions.unpairUser(owner), new RegExp(`login was removed.*${path.basename(profileDir)}`));
+      await assert.rejects(
+        sessions.unpairUser(owner),
+        (error: Error) =>
+          error.name === "UserFacingError" &&
+          /some of its files could not be deleted\. Ask your bridge administrator/.test(error.message) &&
+          !error.message.includes(root)
+      );
     } finally {
       await chmod(root, 0o700);
     }
