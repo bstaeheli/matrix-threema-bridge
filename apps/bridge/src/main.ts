@@ -299,9 +299,11 @@ async function main(): Promise<void> {
               await botIntent.ensureRegistered();
               await ghostIntent.ensureRegistered();
 
+              // Only a missing bot needs the invite: a ghost that is not in the room would join it for that (#109).
+              const botJoined = (await roomService.getJoinedMembers(portal.matrixRoomId)).includes(botUserId);
               let inviteError: unknown;
               try {
-                await ghostIntent.invite(portal.matrixRoomId, botUserId);
+                if (!botJoined) await ghostIntent.invite(portal.matrixRoomId, botUserId);
               } catch (error) {
                 inviteError = error;
               }
@@ -313,7 +315,7 @@ async function main(): Promise<void> {
               }
 
               // Back-fill bot power so it can write m.space.parent in older portals (#44).
-              await roomService.ensureBotPowerInRoom(portal.matrixRoomId, inviterGhostUserId).catch(() => {});
+              await roomService.elevateBotInRoom(portal.matrixRoomId, isGhostUser).catch(() => {});
               repairedCount++;
             } catch (err) {
               logger.warn({ err, roomId: portal.matrixRoomId }, "repair-rooms: failed to join room");

@@ -3,12 +3,11 @@ import type { Logger } from "pino";
 import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
 import type { SpaceManager } from "../matrix/SpaceManager.js";
 import type { ManagementRoomManager } from "../matrix/ManagementRoomManager.js";
-import type { MatrixAppServiceRoomService } from "../matrix/MatrixAppServiceRuntime.js";
+import { isBridgeGhostUser, type MatrixAppServiceRoomService } from "../matrix/MatrixAppServiceRuntime.js";
 import type { UserBridgeSessionSnapshot } from "../session/BridgeSessionManager.js";
 import type { BridgeStateStore } from "../storage/bridge-state.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { PortalStore } from "../storage/portals.js";
-import { ghostUserIdForConversation } from "../storage/remote-users.js";
 import type { UserLogin } from "../storage/user-logins.js";
 import type { BackfillFetchResult, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { dispatchIncomingThreemaMessage } from "../session/liveDispatch.js";
@@ -164,14 +163,19 @@ export async function backfillPortalsIntoSpaces(args: {
   homeserverDomain: string;
   logger: Logger;
 }): Promise<void> {
-  const { session, portalStore, roomService, spaceManager, homeserverDomain } = args;
+  const { session, portalStore, roomService, spaceManager, homeserverDomain, logger } = args;
   const portals = await portalStore.listPortalsForLogin(session.ownerMatrixUserId, session.loginId);
   for (const portal of portals) {
     // Back-fill bot power so the m.space.parent write below can succeed in older portals
-    // where the bot is still PL 0 (#44). The portal's creator ghost re-keys the levels.
-    const ghostUserId = ghostUserIdForConversation(portal.threemaConversationId, homeserverDomain);
-    if (ghostUserId !== undefined) {
-      await roomService.ensureBotPowerInRoom(portal.matrixRoomId, ghostUserId).catch(() => {});
+    // where the bot is still PL 0 (#44).
+    const isAdmin = await roomService
+      .elevateBotInRoom(portal.matrixRoomId, (userId) => isBridgeGhostUser(homeserverDomain, userId))
+      .catch(() => false);
+    if (!isAdmin) {
+      logger.info(
+        { roomId: portal.matrixRoomId },
+        "Bridge bot stays without admin rights: it is not in the portal, or no joined ghost can grant them"
+      );
     }
     await spaceManager
       .ensurePortalInSpace({

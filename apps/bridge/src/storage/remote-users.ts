@@ -66,9 +66,9 @@ export function createGhostMatrixUserId(threemaIdentity: string, homeserverDomai
 
 /**
  * Derive the Matrix ghost user id of the portal "owner" ghost from a stored threema_conversation_id
- * (`contact-<ID>` → that contact; `group-<CREATOR>-<suffix>` → the group creator). This ghost is the
- * portal room's creator/admin (PL 100), so it is the intent that can re-key power levels. Returns
- * undefined for unrecognised ids.
+ * (`contact-<ID>` → that contact; `group-<CREATOR>-<suffix>` → the group creator). A group's creator
+ * ghost is not always in the portal room or its admin: the login itself may have created the group, and
+ * the room is created by the ghost of the first bridged sender. Returns undefined for unrecognised ids.
  */
 export function ghostUserIdForConversation(
   threemaConversationId: string,

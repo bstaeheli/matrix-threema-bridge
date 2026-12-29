@@ -439,6 +439,14 @@ export interface MatrixAppServiceIntent {
 
 export type MatrixEventContent = Readonly<Record<string, unknown>>;
 
+/** The parts of `m.room.power_levels` that decide who may change it. */
+interface PowerLevels {
+  readonly users?: Readonly<Record<string, number>>;
+  readonly users_default?: number;
+  readonly events?: Readonly<Record<string, number>>;
+  readonly state_default?: number;
+}
+
 export interface MatrixUploadContentOptions {
   readonly name: string;
   readonly type: string;
@@ -870,9 +878,8 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     const ghostIntent = this.#intents.getIntent(ghostMatrixUserId);
     if (ghostIntent.getRoomStateContent === undefined || ghostIntent.sendRoomState === undefined) return;
 
-    const createContent = await ghostIntent.getRoomStateContent(roomId, "m.room.create", "").catch(() => undefined);
-    const roomVersion = typeof createContent?.["room_version"] === "string" ? createContent["room_version"] : "1";
-    if (hasPrivilegedCreator(roomVersion)) return; // v12+: the bot is already a supreme additional_creator
+    // v12+: the bot is already a supreme additional_creator
+    if (await this.#hasPrivilegedCreator(ghostIntent, roomId)) return;
 
     const current = await ghostIntent.getRoomStateContent(roomId, "m.room.power_levels", "").catch(() => undefined);
     if (current === undefined) return;
@@ -882,6 +889,44 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
 
     users[this.#botMatrixUserId] = 100;
     await ghostIntent.sendRoomState(roomId, "m.room.power_levels", "", { ...current, users }).catch(() => {});
+  }
+
+  /**
+   * Make the bot admin of an older portal (#44), acting only as a ghost that is joined and has the power
+   * for it. The ghost named in the Threema conversation ID may be neither (#109): it is the group's
+   * creator, who can be the login itself or have left, while the room was created by the ghost of
+   * whoever sent the first bridged message. Returns false if the bot needs the rights but no ghost
+   * can grant them.
+   */
+  public async elevateBotInRoom(roomId: string, isGhostUser: (matrixUserId: string) => boolean): Promise<boolean> {
+    const botIntent = this.#intents.getIntent(this.#botMatrixUserId);
+    try {
+      // Accepts a pending invite: only a joined bot can read the room.
+      await botIntent.join?.(roomId);
+    } catch {
+      return false;
+    }
+    if (await this.#hasPrivilegedCreator(botIntent, roomId)) return true;
+
+    const levels = (await botIntent.getRoomStateContent?.(roomId, "m.room.power_levels", "").catch(() => undefined)) as
+      PowerLevels | undefined;
+    if (levels === undefined) return false;
+    const powerOf = (userId: string): number => levels.users?.[userId] ?? levels.users_default ?? 0;
+    if (powerOf(this.#botMatrixUserId) >= 100) return true;
+
+    // Nobody can grant more power than they have.
+    const required = Math.max(100, levels.events?.["m.room.power_levels"] ?? levels.state_default ?? 50);
+    const members = await this.getJoinedMembers(roomId);
+    const ghost = members.find((userId) => isGhostUser(userId) && powerOf(userId) >= required);
+    if (ghost === undefined) return false;
+    await this.ensureBotPowerInRoom(roomId, ghost);
+    return true;
+  }
+
+  async #hasPrivilegedCreator(intent: MatrixAppServiceIntent, roomId: string): Promise<boolean> {
+    const createContent = await intent.getRoomStateContent?.(roomId, "m.room.create", "").catch(() => undefined);
+    const roomVersion = createContent?.["room_version"];
+    return hasPrivilegedCreator(typeof roomVersion === "string" ? roomVersion : "1");
   }
 
   /**
