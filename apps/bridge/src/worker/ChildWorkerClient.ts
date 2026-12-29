@@ -248,6 +248,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
   #stopping = false;
+  /** Settles when a refused child has exited; it may use the profile until then. */
+  #refusedChildExit: Promise<void> | undefined;
 
   public constructor(options: ChildWorkerClientOptions) {
     this.#loginId = options.loginId;
@@ -277,6 +279,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
+    await this.#refusedChildExit;
     if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
@@ -565,6 +568,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   public async disconnect(): Promise<void> {
     if (this.#child === undefined || this.#endpoint === undefined) {
+      await this.#refusedChildExit;
       return;
     }
 
@@ -715,6 +719,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // Pairing succeeded; wait for the child to exit so its connection is
         // closed before the caller forks a session child (COR-08).
         await exited;
+        await this.#refusedChildExit;
         await activatePairedProfile(this.#profileDir);
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
         return { profileDir: this.#profileDir, states };
@@ -758,7 +763,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     if (this.#stopping) return refused;
     this.#stopping = true;
     this.#endpoint?.dispose();
-    if (this.#child !== undefined) void this.#terminateChild(this.#child);
+    if (this.#child !== undefined) this.#refusedChildExit = this.#terminateChild(this.#child);
     this.#clearChildState();
     this.#onConnectionError?.(refused);
     return refused;

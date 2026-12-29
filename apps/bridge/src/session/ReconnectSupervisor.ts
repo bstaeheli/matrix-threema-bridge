@@ -32,8 +32,8 @@ export interface ReconnectSupervisorOptions {
 interface ReconnectEntry {
   /** Number of attempts so far that failed or did not lead to a lasting session. */
   attempts: number;
-  /** When the last attempt brought the session up. */
-  startedAt?: number;
+  /** When the last attempt brought the session up. Undefined once the attempts are used up. */
+  startedAt?: number | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
   inFlight: boolean;
 }
@@ -79,8 +79,11 @@ export class ReconnectSupervisor {
   /** Report that a login's connection was lost; schedules a backed-off reconnect. */
   public notifyConnectionLost(target: ReconnectTarget): void {
     const existing = this.#entries.get(target.loginId);
-    if (existing !== undefined && (existing.timer !== undefined || existing.inFlight)) {
-      // Already scheduled or running — coalesce.
+    if (
+      existing !== undefined &&
+      (existing.timer !== undefined || existing.inFlight || existing.startedAt === undefined)
+    ) {
+      // Already scheduled, running or given up — coalesce.
       return;
     }
 
@@ -132,7 +135,7 @@ export class ReconnectSupervisor {
         { loginId: target.loginId, attempts: entry.attempts },
         "Giving up reconnecting Threema session after exhausting retries"
       );
-      this.#entries.delete(target.loginId);
+      entry.startedAt = undefined; // the entry stays until cancel(), so that a late report starts no new round
       this.#onGiveUp?.(target);
       return;
     }

@@ -111,6 +111,42 @@ void test("repeated failures back off exponentially (capped) then give up at max
   assert.deepEqual(givenUp, [TARGET], "reported exactly once");
 });
 
+void test("a loss that is reported twice does not start a new round once the limit is reached", async () => {
+  const clock = new FakeClock();
+  let now = 0;
+  let forks = 0;
+  let givenUp = 0;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(void forks++),
+    onGiveUp: () => givenUp++,
+    baseDelayMs: 10,
+    maxDelayMs: 1_000,
+    maxAttempts: 3,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    now: () => now
+  });
+  const loseTwice = () => {
+    supervisor.notifyConnectionLost(TARGET); // connection error
+    supervisor.notifyConnectionLost(TARGET); // exit of the same worker
+  };
+  loseTwice();
+  for (let i = 0; i < 3; i++) {
+    await clock.fireNext(); // the session starts, and dies at once
+    loseTwice();
+  }
+  now += 1_000_000;
+  supervisor.notifyConnectionLost(TARGET); // the exit can also come much later
+  assert.equal(forks, 3);
+  assert.equal(givenUp, 1);
+  assert.equal(clock.pending.length, 0);
+
+  // Pairing again starts from the beginning.
+  await supervisor.startInstead(TARGET, () => Promise.resolve());
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(clock.pending[0]!.delay, 10);
+});
+
 void test("attempts during a pairing do not count", async () => {
   const clock = new FakeClock();
   let pairing = true;
