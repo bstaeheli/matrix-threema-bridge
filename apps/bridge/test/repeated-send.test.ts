@@ -41,6 +41,8 @@ class FakeHomeserver {
   /** What reading the state of a room throws instead of an answer. */
   public stateError: unknown;
   public stateReads = 0;
+  /** A room whose state can never be read. */
+  public brokenRoom: string | undefined;
   public uploads = 0;
 
   public roomService(): MatrixAppServiceRoomService {
@@ -96,6 +98,9 @@ class FakeHomeserver {
             this.stateReads++;
             // eslint-disable-next-line @typescript-eslint/only-throw-error -- like the library
             if (this.stateError !== undefined) throw this.stateError;
+            if (roomId === this.brokenRoom) {
+              throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+            }
             const room = this.rooms.get(roomId)!;
             if (type === "m.room.create") return room.creation;
             if (type === "m.room.member" && room.members.has(key)) return { membership: "invite" };
@@ -221,6 +226,35 @@ void test("a room is not created again because a proxy answers while it is looke
   hs.stateError = undefined;
   assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-1:localhost");
   assert.equal(hs.rooms.size, 1);
+});
+
+void test("a room is found even if the state of another one cannot be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  hs.brokenRoom = "!broken:localhost";
+  hs.rooms.set(hs.brokenRoom, { creation: {}, members: new Set() });
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-2:localhost");
+  assert.equal(hs.rooms.size, 2);
+});
+
+void test("a room is not created again if the state of any room cannot be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const other = { creation: {}, members: new Set<string>() };
+  hs.rooms.set("!other-1:localhost", other);
+  hs.brokenRoom = "!broken:localhost";
+  hs.rooms.set(hs.brokenRoom, other);
+  hs.rooms.set("!other-2:localhost", other);
+  const { router } = hs.router();
+  hs.createOutcomes = ["down"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  await assert.rejects(router.routeIncomingText(text), /M_UNKNOWN/);
+  assert.equal(hs.rooms.size, 3);
 });
 
 void test("a chat whose room cannot be looked up waits, and the other chats go on", async (t) => {
