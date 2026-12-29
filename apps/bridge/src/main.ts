@@ -409,6 +409,10 @@ async function main(): Promise<void> {
       managementCommands,
       outgoingText,
       failureMessenger: messenger,
+      getEvent: async (roomId, eventId) => {
+        if (bridgeInstance === undefined) throw new Error("Matrix bridge is not running yet");
+        return await bridgeInstance.getIntent().botSdkIntent.underlyingClient.getRawEvent(roomId, eventId);
+      },
       features: {
         reactions: config.bridge.features.reactions,
         readReceipts: config.bridge.features.read_receipts

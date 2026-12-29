@@ -801,6 +801,25 @@ wait too. A login that hangs is given up after `threema.worker_startup_timeout_s
 worst case the gate therefore stays closed for this time per login. After a refused request or a downtime, Synapse
 tries again after 2 s, then 4, 8, ... up to 512 s, so messages can arrive that much later than the gate opens.
 
+**Order.** `RoomEventQueue` handles the events of a room one after the other (#147). Otherwise messages could
+overtake each other, and an edit, reaction or deletion could come before the bridge knows the Threema ID of its
+message. Rooms do not wait for each other.
+
+- Commands with the prefix do not wait. No command makes the next event wait, so `stop-pairing` works during a
+  pairing.
+- An edit or deletion lets the next event start as soon as the worker has it, because Threema applies it only once
+  it is connected.
+- A file that is not loaded from the homeserver after 2 min is not sent, as it would be out of order later. The user
+  gets a notice in the room, and the next messages go on. Each file has its own limit, so several files that hang add
+  up. A reply to such a file is sent without the quote, and a reaction to it is dropped.
+- If a user edits or deletes their own message and the bridge does not know it in Threema, because it was never sent or
+  is older than the bridge, they get a notice. There is none if it was already deleted when the homeserver delivered
+  it, for example after a downtime.
+- The library's check of who sent the original of an edit is off, because later events overtook the edit meanwhile.
+  `AppServiceTextMessageRouter` checks the owner of the portal instead, and Threema refuses edits of contacts' messages.
+- At a shutdown, the bridge takes no more transactions and waits up to 5 s for the events that are left. What takes
+  longer is lost, also after a crash.
+
 ## Validation and Testing Strategy
 
 The bridge is covered by an automated test suite (`pnpm test:bridge`) across these layers:

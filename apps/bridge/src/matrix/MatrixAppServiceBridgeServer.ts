@@ -83,6 +83,9 @@ export async function runMatrixAppServiceBridge(
     domain: options.domain,
     disableStores: true,
     suppressEcho: true,
+    // The library would look up the sender of the original first, and meanwhile let later events pass the edit. The
+    // router only accepts edits of the portal's owner, and Threema only edits of own messages.
+    eventValidation: {},
     ...(options.membershipCache !== undefined ? { membershipCache: options.membershipCache } : {}),
     queue: {
       type: "per_room",
