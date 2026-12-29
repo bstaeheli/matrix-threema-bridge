@@ -610,9 +610,8 @@
         // ASSUMPTION (not yet verified live, see plan WP2): the phone's read state reflects to
         // this device as view.readAt on inbound message models. If only conversation-level state
         // reflects, watch the conversation store's unread/read state instead.
-        // No read-echo tracking: the two residual loops (bridge markRead re-observed here; the
-        // owner's mirrored Matrix receipt EDU -> handleReadReceipt -> markRead) are both
-        // idempotent, and the Matrix receipt path is already debounced 1500 ms.
+        // No read-echo tracking here: a bridge markRead that is re-observed is mirrored once more,
+        // and handleReadReceipt ignores the echo of a mirrored Matrix receipt.
         if (wantsOwnReadReceipts && view.direction !== 1) {
           if (view.readAt !== undefined && !reportedOwnReadMessageIds.has(messageId)) {
             reportedOwnReadMessageIds.add(messageId);

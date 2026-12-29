@@ -64,6 +64,9 @@ const LOGIN_REFUSED_NOTICE =
   "differs from the one in the bridge configuration. Please tell the administrator of the bridge. The " +
   "login is tried again at the next start of the bridge.";
 
+/** An echo arrives within moments, so this only has to cover many messages that are read at once. */
+const MAX_REMEMBERED_READ_RECEIPTS = 1000;
+
 /**
  * Appservice double puppeting (#26): mints a real per-owner Matrix access token via
  * `POST /login` with `m.login.application_service` (authorized by a dedicated double-puppet
@@ -88,6 +91,8 @@ export class DoublePuppetService {
   /** Running logins per owner, shared by concurrent actions. */
   readonly #logins = new Map<string, Promise<string | undefined>>();
   readonly #notifyOwner: DoublePuppetServiceOptions["notifyOwner"];
+  /** The latest read receipts sent as an owner, as `<owner>|<event ID>`, oldest first. */
+  readonly #sentReadReceipts = new Set<string>();
 
   public constructor(options: DoublePuppetServiceOptions) {
     this.#enabled = options.enabled;
@@ -135,6 +140,12 @@ export class DoublePuppetService {
 
   /** Advance the owner's read receipt on an event. Best-effort no-op on failure/disabled. */
   public async sendReadReceiptAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void> {
+    // Before the request: the homeserver can deliver the echo before it answers.
+    this.#sentReadReceipts.add(`${ownerMatrixUserId}|${eventId}`);
+    if (this.#sentReadReceipts.size > MAX_REMEMBERED_READ_RECEIPTS) {
+      const [oldest] = this.#sentReadReceipts;
+      this.#sentReadReceipts.delete(oldest!);
+    }
     await this.#request(
       ownerMatrixUserId,
       "POST",
@@ -142,6 +153,11 @@ export class DoublePuppetService {
       `/rooms/${encodeURIComponent(roomId)}/receipt/m.read/${encodeURIComponent(eventId)}`,
       { kind: "json", value: {} }
     );
+  }
+
+  /** Tells the echo of {@link sendReadReceiptAsOwner} from a receipt that the owner's client sent (#114). */
+  public isMirroredReadReceipt(ownerMatrixUserId: string, eventId: string): boolean {
+    return this.#sentReadReceipts.has(`${ownerMatrixUserId}|${eventId}`);
   }
 
   /** Send an m.reaction annotation as the owner. Returns the event id, or undefined on failure/disabled. */

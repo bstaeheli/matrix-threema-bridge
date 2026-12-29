@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter, type ThreemaClientRegistry } from "../src/matrix/AppServiceTextMessageRouter.js";
-import { createMatrixAppServiceBridgeOptions } from "../src/matrix/MatrixAppServiceBridgeServer.js";
+import { createMatrixAppServiceBridgeOptions, toReadReceipts } from "../src/matrix/MatrixAppServiceBridgeServer.js";
 import {
   createMatrixAppServiceRegistration,
   createMatrixAppServiceRegistrationYaml
@@ -788,7 +788,7 @@ function registrationFromOptions() {
 
 async function makeReactionRuntime(
   features?: { reactions: boolean; readReceipts: boolean },
-  logger?: MatrixAppServiceRuntimeOptions["logger"]
+  options?: Pick<MatrixAppServiceRuntimeOptions, "logger" | "isMirroredReadReceipt">
 ): Promise<{
   runtime: MatrixAppServiceRuntime;
   client: FakeTextClient;
@@ -827,7 +827,7 @@ async function makeReactionRuntime(
     }),
     outgoingText: new AppServiceTextMessageRouter({ clients, events, portals, reactions }),
     ...(features !== undefined ? { features } : {}),
-    logger
+    ...options
   });
   return { runtime, client, clients, portals };
 }
@@ -868,7 +868,8 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   const enabled = await makeReactionRuntime();
   const ownerResult = await enabled.runtime.handleReadReceipt({
     roomId: "!alice-threema:localhost",
-    sender: "@alice:localhost"
+    sender: "@alice:localhost",
+    eventIds: ["$read"]
   });
   assert.deepEqual(ownerResult, { kind: "matrix-to-threema" });
   assert.deepEqual(enabled.client.markedRead, [{ conversationId: "contact-ECHOECHO" }]);
@@ -877,7 +878,8 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   const ghost = await makeReactionRuntime();
   const ghostResult = await ghost.runtime.handleReadReceipt({
     roomId: "!alice-threema:localhost",
-    sender: "@threema_echoecho:localhost"
+    sender: "@threema_echoecho:localhost",
+    eventIds: ["$read"]
   });
   assert.deepEqual(ghostResult, { kind: "ignored", reason: "ghost-sender" });
   assert.equal(ghost.client.markedRead.length, 0);
@@ -886,13 +888,15 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   const disabled = await makeReactionRuntime({ reactions: true, readReceipts: false });
   const disabledResult = await disabled.runtime.handleReadReceipt({
     roomId: "!alice-threema:localhost",
-    sender: "@alice:localhost"
+    sender: "@alice:localhost",
+    eventIds: ["$read"]
   });
   assert.deepEqual(disabledResult, { kind: "ignored", reason: "unsupported-event" });
   assert.equal(disabled.client.markedRead.length, 0);
 });
 
-const ALICE_RECEIPT = { roomId: "!alice-threema:localhost", sender: "@alice:localhost" };
+const ALICE_RECEIPT = { roomId: "!alice-threema:localhost", sender: "@alice:localhost", eventIds: ["$read"] };
+const ALICE_NEXT_RECEIPT = { ...ALICE_RECEIPT, eventIds: ["$read-next"] };
 
 /** Lets the delayed call, which nobody awaits, run to its end. */
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -915,9 +919,9 @@ void test("read receipts within the interval lead to exactly one more markRead a
 
   await runtime.handleReadReceipt(ALICE_RECEIPT);
   t.mock.timers.tick(500);
-  assert.deepEqual(await runtime.handleReadReceipt(ALICE_RECEIPT), { kind: "deferred" });
+  assert.deepEqual(await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT), { kind: "deferred" });
   t.mock.timers.tick(500);
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: ["$read-third"] });
   t.mock.timers.tick(499);
   await settle();
   assert.equal(client.markedRead.length, 1, "nothing before the end of the interval");
@@ -927,7 +931,7 @@ void test("read receipts within the interval lead to exactly one more markRead a
   assert.equal(client.markedRead.length, 2);
 
   // The delayed call starts an interval of its own, so there is never more than one call per interval.
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: ["$read-fourth"] });
   assert.equal(client.markedRead.length, 2);
   t.mock.timers.tick(1500);
   await settle();
@@ -936,6 +940,69 @@ void test("read receipts within the interval lead to exactly one more markRead a
   t.mock.timers.tick(10_000);
   await settle();
   assert.equal(client.markedRead.length, 3);
+});
+
+void test("a repeated receipt for an event that was already passed on causes no further markRead", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { runtime, client } = await makeReactionRuntime();
+  const duplicate = { kind: "ignored", reason: "duplicate-event" };
+
+  // Clients can send a threaded and an unthreaded receipt for the same event.
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  assert.deepEqual(await runtime.handleReadReceipt(ALICE_RECEIPT), duplicate);
+
+  await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT);
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(client.markedRead.length, 2);
+
+  // Also in the interval after the delayed call, for the delayed event and for the older one.
+  assert.deepEqual(await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT), duplicate);
+  assert.deepEqual(await runtime.handleReadReceipt(ALICE_RECEIPT), duplicate);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(client.markedRead.length, 2);
+});
+
+void test("the echo of the bridge's own read receipts never causes a markRead", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  // One markRead covers all unread messages, and each of them is mirrored with its own event ID.
+  const mirrored = new Set(["$older-1", "$older-2", "$read"]);
+  const { runtime, client } = await makeReactionRuntime(undefined, {
+    isMirroredReadReceipt: (sender, eventId) => sender === "@alice:localhost" && mirrored.has(eventId)
+  });
+
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: ["$genuine"] });
+  for (const eventId of mirrored) await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: [eventId] });
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(client.markedRead.length, 1);
+
+  // Read on the phone: the echo arrives without a genuine receipt before it.
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  assert.equal(client.markedRead.length, 1);
+
+  // The homeserver can put an echo and a genuine receipt into one event.
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: ["$older-1", "$genuine-2"] });
+  assert.equal(client.markedRead.length, 2);
+});
+
+void test("toReadReceipts groups the events of an m.receipt by user", () => {
+  const ts = { ts: 1 };
+  assert.deepEqual(
+    toReadReceipts({
+      type: "m.receipt",
+      room_id: "!room:localhost",
+      content: {
+        $a: { "m.read": { "@alice:localhost": ts, "@bob:localhost": ts } },
+        $b: { "m.read": { "@alice:localhost": ts }, "m.read.private": { "@bob:localhost": ts } }
+      }
+    } as unknown as Parameters<typeof toReadReceipts>[0]),
+    [
+      { roomId: "!room:localhost", sender: "@alice:localhost", eventIds: ["$a", "$b"] },
+      { roomId: "!room:localhost", sender: "@bob:localhost", eventIds: ["$a"] }
+    ]
+  );
 });
 
 void test("read receipts of other rooms and senders are independent, also when delayed", async (t) => {
@@ -961,11 +1028,15 @@ void test("read receipts of other rooms and senders are independent, also when d
 
   await runtime.handleReadReceipt(ALICE_RECEIPT);
   await runtime.handleReadReceipt({ ...ALICE_RECEIPT, roomId: "!alice-second:localhost" });
-  await runtime.handleReadReceipt({ roomId: "!bob-threema:localhost", sender: "@bob:localhost" });
-  await runtime.handleReadReceipt({ roomId: "!bob-threema:localhost", sender: "@bob:localhost" });
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, roomId: "!bob-threema:localhost", sender: "@bob:localhost" });
+  await runtime.handleReadReceipt({
+    ...ALICE_NEXT_RECEIPT,
+    roomId: "!bob-threema:localhost",
+    sender: "@bob:localhost"
+  });
   // Bob is in Alice's room, but does not own it.
   await runtime.handleReadReceipt({ ...ALICE_RECEIPT, sender: "@bob:localhost" });
-  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, sender: "@bob:localhost" });
+  await runtime.handleReadReceipt({ ...ALICE_NEXT_RECEIPT, sender: "@bob:localhost" });
   assert.deepEqual(alice.markedRead, [{ conversationId: "contact-ECHOECHO" }, { conversationId: "contact-SECOND01" }]);
   assert.equal(bob.markedRead.length, 1);
 
@@ -978,10 +1049,12 @@ void test("read receipts of other rooms and senders are independent, also when d
 void test("a failing delayed markRead is logged and does not stop later ones", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const warnings: unknown[] = [];
-  const { runtime, client } = await makeReactionRuntime(undefined, { warn: (...args) => void warnings.push(args) });
+  const { runtime, client } = await makeReactionRuntime(undefined, {
+    logger: { warn: (...args) => void warnings.push(args) }
+  });
 
   await runtime.handleReadReceipt(ALICE_RECEIPT);
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT);
   const failure = t.mock.method(client, "markRead", () => Promise.reject(new Error("worker gone")));
   t.mock.timers.tick(1500);
   await settle();
@@ -989,7 +1062,7 @@ void test("a failing delayed markRead is logged and does not stop later ones", a
   assert.equal(warnings.length, 1);
 
   failure.mock.restore();
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, eventIds: ["$read-third"] });
   t.mock.timers.tick(1500);
   await settle();
   assert.equal(client.markedRead.length, 2);
@@ -999,7 +1072,7 @@ void test("a delayed read receipt is cancelled on shutdown", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { runtime, client } = await makeReactionRuntime();
   await runtime.handleReadReceipt(ALICE_RECEIPT);
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT);
 
   runtime.cancelDelayedReadReceipts();
   t.mock.timers.tick(10_000);
@@ -1012,7 +1085,7 @@ void test("a delayed read receipt does not keep the process alive", async () => 
   const activeTimers = () => process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
   const before = activeTimers();
   await runtime.handleReadReceipt(ALICE_RECEIPT);
-  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_NEXT_RECEIPT);
   assert.equal(activeTimers(), before);
   runtime.cancelDelayedReadReceipts();
 });

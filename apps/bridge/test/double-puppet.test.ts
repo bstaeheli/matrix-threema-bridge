@@ -274,6 +274,25 @@ void test("the state is enabled when the login works", async () => {
   assert.equal(await service.stateFor(OWNER), "enabled");
 });
 
+void test("a read receipt sent as the owner is known as mirrored before its echo can arrive", async () => {
+  const { service } = createService({
+    handler: (request) => {
+      if (request.url !== loginUrl) assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), true);
+      return jsonResponse(200, request.url === loginUrl ? { access_token: "token" } : {});
+    }
+  });
+
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), false);
+  await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$event");
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), true);
+  assert.equal(service.isMirroredReadReceipt("@other:localhost", "$event"), false);
+
+  // The memory is limited: the oldest entries go first.
+  for (let i = 0; i < 1000; i++) await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", `$later-${i}`);
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), false);
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$later-0"), true);
+});
+
 void test("disabled service performs zero fetches", async () => {
   const { service, requests } = createService({
     enabled: false,

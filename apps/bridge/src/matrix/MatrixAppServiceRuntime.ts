@@ -54,6 +54,15 @@ export interface MatrixAppServiceMessageEvent {
 export interface MatrixAppServiceReadReceipt {
   readonly roomId: string;
   readonly sender: string;
+  /** The events that the sender read. */
+  readonly eventIds: readonly string[];
+}
+
+/** The time after a read receipt was passed on, in which others of the same room and sender wait. */
+interface ReadReceiptInterval {
+  readonly timer: NodeJS.Timeout;
+  readonly passedOnEventIds: ReadonlySet<string>;
+  readonly waitingEventIds: Set<string>;
 }
 
 export type MatrixAppServiceRuntimeResult =
@@ -85,6 +94,8 @@ export interface MatrixAppServiceRuntimeOptions {
   /** Provisions/tracks bridge-owned unencrypted management rooms (#43). Omit to disable handling. */
   readonly managementRooms?: ManagementRoomManager;
   readonly logger?: Pick<Logger, "warn">;
+  /** True if the bridge itself sent this read receipt for the user (double puppeting). */
+  readonly isMirroredReadReceipt?: (matrixUserId: string, eventId: string) => boolean;
 }
 
 export class MatrixAppServiceRuntime {
@@ -98,7 +109,8 @@ export class MatrixAppServiceRuntime {
   readonly #managementRooms: ManagementRoomManager | undefined;
   readonly #logger: Pick<Logger, "warn"> | undefined;
   /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
-  readonly #readReceiptIntervals = new Map<string, { readonly timer: NodeJS.Timeout; receivedMore: boolean }>();
+  readonly #readReceiptIntervals = new Map<string, ReadReceiptInterval>();
+  readonly #isMirroredReadReceipt: (matrixUserId: string, eventId: string) => boolean;
 
   public constructor(options: MatrixAppServiceRuntimeOptions) {
     this.#botUserId = options.botUserId;
@@ -110,6 +122,7 @@ export class MatrixAppServiceRuntime {
     this.#features = options.features ?? { reactions: true, readReceipts: true };
     this.#managementRooms = options.managementRooms;
     this.#logger = options.logger;
+    this.#isMirroredReadReceipt = options.isMirroredReadReceipt ?? (() => false);
   }
 
   /**
@@ -351,6 +364,10 @@ export class MatrixAppServiceRuntime {
    * Handle a Matrix read receipt (from an ephemeral `m.receipt`). Marks the Threema conversation read
    * when read receipts are enabled. m.receipt fires often, so per room and sender the first one is
    * passed on immediately and all others within the interval together at its end (#114).
+   *
+   * That delayed call also marks messages as read that arrived in the meantime, so only receipts that
+   * tell something new may cause it: not a second one for the same event, and not the echo of what the
+   * bridge mirrored from Threema, where these messages are read already.
    */
   public async handleReadReceipt(event: MatrixAppServiceReadReceipt): Promise<MatrixAppServiceRuntimeResult> {
     if (!this.#features.readReceipts) {
@@ -365,11 +382,18 @@ export class MatrixAppServiceRuntime {
     }
 
     const interval = this.#readReceiptIntervals.get(readReceiptKey(event));
+    const newEventIds = event.eventIds.filter(
+      (eventId) =>
+        !this.#isMirroredReadReceipt(event.sender, eventId) && interval?.passedOnEventIds.has(eventId) !== true
+    );
+    if (newEventIds.length === 0) {
+      return { kind: "ignored", reason: "duplicate-event" };
+    }
     if (interval !== undefined) {
-      interval.receivedMore = true;
+      for (const eventId of newEventIds) interval.waitingEventIds.add(eventId);
       return { kind: "deferred" };
     }
-    this.#startReadReceiptInterval(event);
+    this.#startReadReceiptInterval(event, new Set(newEventIds));
 
     let routed;
     try {
@@ -387,25 +411,28 @@ export class MatrixAppServiceRuntime {
     this.#readReceiptIntervals.clear();
   }
 
-  #startReadReceiptInterval({ roomId, sender }: MatrixAppServiceReadReceipt): void {
+  #startReadReceiptInterval(
+    { roomId, sender }: Pick<MatrixAppServiceReadReceipt, "roomId" | "sender">,
+    passedOnEventIds: ReadonlySet<string>
+  ): void {
     const key = readReceiptKey({ roomId, sender });
+    const waitingEventIds = new Set<string>();
     const timer = setTimeout(() => {
-      const receivedMore = this.#readReceiptIntervals.get(key)?.receivedMore === true;
       this.#readReceiptIntervals.delete(key);
-      if (!receivedMore) return;
-      this.#startReadReceiptInterval({ roomId, sender });
+      if (waitingEventIds.size === 0) return;
+      this.#startReadReceiptInterval({ roomId, sender }, new Set([...passedOnEventIds, ...waitingEventIds]));
       this.#outgoingText.routeMatrixReadReceipt({ roomId, sender }).catch((err: unknown) => {
         this.#logger?.warn({ err, roomId }, "Failed to pass on a delayed read receipt to Threema");
       });
     }, READ_RECEIPT_INTERVAL_MS);
     timer.unref();
-    this.#readReceiptIntervals.set(key, { timer, receivedMore: false });
+    this.#readReceiptIntervals.set(key, { timer, passedOnEventIds, waitingEventIds });
   }
 }
 
 const READ_RECEIPT_INTERVAL_MS = 1500;
 
-function readReceiptKey({ roomId, sender }: MatrixAppServiceReadReceipt): string {
+function readReceiptKey({ roomId, sender }: Pick<MatrixAppServiceReadReceipt, "roomId" | "sender">): string {
   return `${roomId}|${sender}`;
 }
 
