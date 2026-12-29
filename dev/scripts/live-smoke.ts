@@ -1,7 +1,7 @@
 // Live smoke test (#89): drives the two dev test logins (Alice, Bob) through the Matrix client API and
 // checks that each action round-trips via live Threema into the other owner's portal.
 // Run: pnpm live-smoke [--restart], with the environment variables from docs/DEVELOPMENT.md set. Test identities
-// only (live Threema servers). Never logs tokens or passwords.
+// only (live Threema servers), and only their 1:1 chats. Never logs tokens or passwords.
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -19,7 +19,6 @@ const RUN = `smoke-${Date.now().toString(36)}`;
 const RESTART = process.argv.includes("--restart");
 // Synapse retries its first events to a bridge that was down with a growing delay.
 const RESTART_TIMEOUT = Math.max(TIMEOUT, 120_000);
-const GROUP = env.LIVE_SMOKE_GROUP;
 const SESSION_FILE =
   env.LIVE_SMOKE_SESSION_FILE ??
   path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "matrix-threema-bridge", "live-smoke.json");
@@ -41,7 +40,6 @@ type User = {
   threemaId: string;
   token: string;
   room: string;
-  group?: string;
   start?: string;
   since?: string;
   seen: Ev[];
@@ -130,29 +128,38 @@ function threemaId(name: string) {
   return id;
 }
 
-async function portalRoom(owner: string, conversation: string) {
+async function query(sql: string, params: string[]): Promise<Record<string, string>[]> {
   const pg = createRequire(new URL("../../apps/bridge/package.json", import.meta.url))("pg");
   const client = new pg.Client({ connectionString: DB });
   await client.connect();
   try {
-    const { rows } = await client.query(
-      "SELECT matrix_room_id FROM portals WHERE owner_matrix_user_id = $1 AND threema_conversation_id = $2",
-      [owner, conversation]
-    );
-    if (rows.length !== 1) throw new Error(`no portal of ${owner} for ${conversation}`);
-    return rows[0].matrix_room_id as string;
+    return (await client.query(sql, params)).rows;
   } finally {
     await client.end();
   }
 }
 
-const rooms = (u: User) => (u.group ? [u.room, u.group] : [u.room]);
+async function portalRoom(owner: string, conversation: string) {
+  const rows = await query(
+    "SELECT matrix_room_id FROM portals WHERE owner_matrix_user_id = $1 AND threema_conversation_id = $2",
+    [owner, conversation]
+  );
+  if (rows.length !== 1) throw new Error(`no portal of ${owner} for ${conversation}`);
+  return rows[0].matrix_room_id;
+}
+
+// The other user sends to this ID, so a wrong one could be a real person.
+async function assertOwnId(name: string, mxid: string, threemaId: string) {
+  const rows = await query("SELECT own_threema_identity FROM user_logins WHERE owner_matrix_user_id = $1", [mxid]);
+  if (rows.length !== 1 || rows[0].own_threema_identity !== threemaId)
+    throw new Error(`LIVE_SMOKE_${name.toUpperCase()}_THREEMA_ID is not the Threema ID that ${mxid} is linked to`);
+}
 
 async function sync(u: User, timeout: number) {
   const filter = JSON.stringify({
     presence: { types: [] },
     account_data: { types: [] },
-    room: { rooms: rooms(u), timeline: { limit: 50 }, state: { types: [] }, ephemeral: { types: ["m.receipt"] } }
+    room: { rooms: [u.room], timeline: { limit: 50 }, state: { types: [] }, ephemeral: { types: ["m.receipt"] } }
   });
   const qs = new URLSearchParams({ filter, timeout: String(timeout), ...(u.since ? { since: u.since } : {}) });
   const res = await api(u, "GET", `/_matrix/client/v3/sync?${qs}`);
@@ -181,8 +188,8 @@ async function waitFor<T>(u: User, what: string, find: () => T | undefined, time
 }
 
 let txn = 0;
-const send = (u: User, type: string, content: unknown, room = u.room) =>
-  api(u, "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/${type}/${RUN}-${txn++}`, content).then(
+const send = (u: User, type: string, content: unknown) =>
+  api(u, "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(u.room)}/send/${type}/${RUN}-${txn++}`, content).then(
     (r) => r.event_id as string
   );
 const redact = (u: User, eventId: string) =>
@@ -236,19 +243,6 @@ async function download(u: User, url: unknown): Promise<Buffer> {
   return Buffer.from(await res.arrayBuffer());
 }
 
-// The group must consist of the two test identities only: a message to any other group reaches real people.
-async function assertTestGroup(u: User, ghosts: string[]) {
-  const { joined } = await api(u, "GET", `/_matrix/client/v3/rooms/${encodeURIComponent(u.group!)}/joined_members`);
-  const { chunk } = await api(
-    u,
-    "GET",
-    `/_matrix/client/v3/rooms/${encodeURIComponent(u.group!)}/members?membership=invite`
-  );
-  const members = [...Object.keys(joined), ...chunk.map((e: any) => e.state_key as string)];
-  if (members.some((m) => m.startsWith("@threema_") && !ghosts.includes(m)))
-    throw new Error(`LIVE_SMOKE_GROUP has members other than the two test identities (${u.name}'s portal)`);
-}
-
 async function main() {
   try {
     console.log(execFileSync(DEV_BRIDGE, ["status"], { encoding: "utf8", stdio: "pipe" }).trim());
@@ -262,35 +256,26 @@ async function main() {
     threemaId,
     token: await token(name, mxid),
     room: await portalRoom(mxid, `contact-${contact}`),
-    group: GROUP ? await portalRoom(mxid, GROUP) : undefined,
     seen: [],
     receipts: []
   });
   const [aliceId, bobId] = [threemaId("Alice"), threemaId("Bob")];
+  await assertOwnId("Alice", "@testuser:localhost", aliceId);
+  await assertOwnId("Bob", "@testuser2:localhost", bobId);
   const a = await mk("Alice", "@testuser:localhost", aliceId, bobId);
   const b = await mk("Bob", "@testuser2:localhost", bobId, aliceId);
-  if (GROUP) {
-    if (![aliceId, bobId].some((id) => GROUP.startsWith(`group-${id}-`)))
-      throw new Error("LIVE_SMOKE_GROUP was not created by one of the two test identities");
-    for (const u of [a, b]) await assertTestGroup(u, [ghost(aliceId), ghost(bobId)]);
-  }
   await Promise.all([sync(a, 0), sync(b, 0)]);
   console.log(`run ${RUN}: Alice ${a.room}, Bob ${b.room}, timeout ${TIMEOUT} ms`);
 
   // Text from `from` with body `body` as seen in `to`'s portal (sent by from's ghost).
-  const arrived = (
-    to: User,
-    from: User,
-    body: string,
-    { room = to.room, timeout = TIMEOUT, extra = (_: Ev): boolean => true } = {}
-  ) =>
+  const arrived = (to: User, from: User, body: string, { timeout = TIMEOUT, extra = (_: Ev): boolean => true } = {}) =>
     waitFor(
       to,
       `"${body}"`,
       () =>
         to.seen.find(
           (e) =>
-            e.room === room &&
+            e.room === to.room &&
             e.type === "m.room.message" &&
             e.sender === ghost(from.threemaId) &&
             e.content.body?.includes(body) &&
@@ -415,21 +400,7 @@ async function main() {
       }
     ],
     [
-      "9 group both ways",
-      async () => {
-        if (!GROUP) throw new Skip("LIVE_SMOKE_GROUP is not set");
-        for (const [from, to] of [
-          [a, b],
-          [b, a]
-        ] as const) {
-          const body = `${RUN} group from ${from.name}`;
-          await send(from, "m.room.message", { msgtype: "m.text", body }, from.group);
-          await arrived(to, from, body, { room: to.group });
-        }
-      }
-    ],
-    [
-      "10 restart persistence",
+      "9 restart persistence",
       async () => {
         if (!RESTART) throw new Skip("only with --restart");
         execFileSync(DEV_BRIDGE, ["restart"], { stdio: "inherit" });
@@ -449,14 +420,14 @@ async function main() {
       }
     ],
     [
-      "11 isolation, no duplicates",
+      "10 isolation, no duplicates",
       async () => {
         await sleep(2_000); // let late stray events arrive
         for (const [u, other] of [
           [a, b],
           [b, a]
         ] as const) {
-          // Everything since the start of the run, in all rooms of the user and not only in the portals.
+          // Everything since the start of the run, in all rooms of the user and not only in the portal.
           const filter = JSON.stringify({ room: { timeline: { limit: 100 } } });
           const qs = new URLSearchParams({ filter, since: u.start! });
           const res = await api(u, "GET", `/_matrix/client/v3/sync?${qs}`);
@@ -465,10 +436,10 @@ async function main() {
           const bodies = new Set<string>();
           for (const [roomId, room] of Object.entries<any>(res.rooms?.join ?? {})) {
             for (const e of (room.timeline?.events ?? []) as Ev[]) {
-              if (rooms(u).includes(roomId) && e.sender === ghost(u.threemaId))
+              if (roomId === u.room && e.sender === ghost(u.threemaId))
                 throw new Error(`${u.name}'s portal has an event from the own ghost`);
               if (!JSON.stringify(e.content).includes(RUN)) continue;
-              if (!rooms(u).includes(roomId)) throw new Error(`run event of ${u.name} in the foreign room ${roomId}`);
+              if (roomId !== u.room) throw new Error(`run event of ${u.name} in the foreign room ${roomId}`);
               if (e.sender === u.mxid) continue;
               if (e.sender !== ghost(other.threemaId))
                 throw new Error(`${u.name}'s portal has a run event from ${e.sender}`);
