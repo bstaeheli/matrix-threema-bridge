@@ -249,8 +249,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
   #stopping = false;
-  /** Settles when a child that failed or was refused has exited; it may use the profile until then. */
-  #failedChildExit: Promise<void> | undefined;
+  /** Settles when a child that is being ended has exited; it may use the profile until then. */
+  #childExit: Promise<void> | undefined;
 
   public constructor(options: ChildWorkerClientOptions) {
     this.#loginId = options.loginId;
@@ -280,7 +280,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
-    await this.#failedChildExit;
+    await this.#childExit;
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
@@ -573,7 +573,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   public async disconnect(): Promise<void> {
     if (this.#child === undefined || this.#endpoint === undefined) {
-      await this.#failedChildExit;
+      await this.#childExit;
       return;
     }
 
@@ -585,7 +585,11 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     // call is a no-op.
     this.#stopping = true;
     this.#clearChildState();
+    this.#childExit = this.#endChild(child, endpoint);
+    await this.#childExit;
+  }
 
+  async #endChild(child: ChildHandle, endpoint: RpcEndpoint): Promise<void> {
     // Best-effort graceful disconnect, bounded so a hung child can't stall
     // shutdown (the disconnect RPC would otherwise wait forever).
     try {
@@ -747,7 +751,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // Pairing succeeded; wait for the child to exit so its connection is
         // closed before the caller forks a session child (COR-08).
         await exited;
-        await this.#failedChildExit;
+        await this.#childExit;
         if (discarded) {
           await this.#discardFailedPairing();
           throw new PairingStoppedError();
@@ -819,7 +823,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   #teardownChild(): void {
     this.#endpoint?.dispose();
-    if (this.#child !== undefined) this.#failedChildExit = this.#terminateChild(this.#child);
+    if (this.#child !== undefined) this.#childExit = this.#terminateChild(this.#child);
     this.#clearChildState();
   }
 }

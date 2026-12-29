@@ -128,7 +128,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     const snapshot = session.snapshot();
     // Evict so the next startSession builds a fresh client (and a fresh backend connection)
     // via #getOrCreateSession, rather than reusing a session whose backend is now torn down.
-    this.#sessions.delete(login.loginId);
+    // Unless another call has done so while this one waited: that new session must stay known.
+    if (this.#sessions.get(login.loginId) === session) this.#sessions.delete(login.loginId);
     return snapshot;
   }
 
@@ -257,8 +258,14 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     );
   }
 
+  /** Calls at the same time (a pairing and a retry) share one start. */
   async #startSession(login: UserLogin): Promise<UserBridgeSessionSnapshot> {
     const session = this.#getOrCreateSession(login);
+    session.starting ??= this.#prepareAndStart(login, session).finally(() => (session.starting = undefined));
+    return await session.starting;
+  }
+
+  async #prepareAndStart(login: UserLogin, session: UserBridgeSession): Promise<UserBridgeSessionSnapshot> {
     try {
       await session.beforeStop?.(); // starting a running session again replaces its work
       const onStarted = await this.#onSessionStarting?.(login);
@@ -322,6 +329,8 @@ export class UserBridgeSession {
   #ownThreemaIdentity: string | undefined;
   /** Winds down work that uses this session; awaited by {@link stop}. Safe to call twice. */
   public beforeStop: (() => Promise<void>) | undefined;
+  /** The start that is running, if any. */
+  public starting: Promise<UserBridgeSessionSnapshot> | undefined;
   /** Set by {@link stop}: a start that fails from then on was ended on purpose. */
   public stopRequested = false;
 

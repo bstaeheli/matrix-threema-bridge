@@ -311,7 +311,7 @@ async function main(): Promise<void> {
         const status = await sessionManager.getStatus(matrixUserId);
         const unpair = () => sessionManager.unpairUser(matrixUserId);
         // No reconnect may start a worker on a profile that is being deleted.
-        return status === undefined || status.sessionStatus === "running"
+        return status?.loginStatus !== "paired" || status.sessionStatus === "running"
           ? await unpair()
           : await reconnectSupervisor.startInstead(status, unpair);
       },

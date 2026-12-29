@@ -11,6 +11,7 @@ import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/Reconn
 import { sendSessionDownNotice } from "../src/session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "../src/session/sessionRefusal.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
+import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
 
 type Start = "ready" | "hang" | "crash" | "killed" | "spawn error" | { readonly fatal: string };
@@ -305,4 +306,59 @@ void test("a worker that gets ready while it is being stopped is not used", asyn
   await stopping;
   assert.ok(!s.events.includes("attach"));
   assert.equal((await s.status("alice"))?.sessionStatus, "stopped");
+});
+
+for (const [name, plan] of [
+  ["runs", ["ready"]],
+  ["has failed", ["crash", "ready"]]
+] as const) {
+  void test(`two restarts at the same time leave one worker: the session ${name}`, async (t) => {
+    const s = await setup(t, { alice: [...plan] }, { exitMs: 20, prepareMs: () => 5 });
+    await s.manager.startStoredSessions();
+    s.supervisor.cancel("alice");
+    const before = s.events.filter((event) => event === "attach").length;
+    const restart = () => s.manager.reconnectSession("@alice:localhost", "alice");
+    const first = restart();
+    await sleep(3);
+    // The last one stops a start that is still running, so the others may fail.
+    await Promise.allSettled([first, restart(), s.manager.completePairing("@alice:localhost")]);
+    assert.equal((await s.status("alice"))?.sessionStatus, "running");
+    assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, 1);
+    assert.equal(s.overlaps(), 0);
+    assert.equal(s.events.filter((event) => event === "attach").length - before, 1);
+    await s.manager.stopAllSessions();
+    assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, 0, "the worker that is left is known");
+  });
+}
+
+void test("a stop that takes long does not forget the session that replaced the old one", async () => {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" });
+  const stopMs = [0, 30];
+  let running = 0;
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: () => {
+      let loaded = false;
+      return {
+        hasIdentity: () => Promise.resolve(true),
+        loadExistingIdentity: () => {
+          loaded = true;
+          running++;
+          return Promise.resolve({ profileDir: "" });
+        },
+        disconnect: async () => {
+          if (loaded) running--;
+          loaded = false;
+          await sleep(stopMs.shift() ?? 0);
+        }
+      } as unknown as ThreemaBridgeClient;
+    }
+  });
+  await manager.startSession("@alice:localhost");
+  const quick = manager.reconnectSession("@alice:localhost");
+  await Promise.all([quick, manager.stopSession("@alice:localhost")]);
+  assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "running");
+  await manager.stopAllSessions();
+  assert.equal(running, 0);
 });
