@@ -775,6 +775,17 @@ torn down (the pairing process exits) before the session connects. See
 6. Delivery failures are reported as a notice in the room/management room.
 ```
 
+**Start.** The library confirms a transaction before its events are handled, and the homeserver never sends a
+confirmed one again. So `TransactionGate` accepts transactions only once every stored session runs or could not
+be started. Until then a request waits for up to 30 s and is then refused with 503; the homeserver keeps the
+events, also if the bridge stops meanwhile. The port is bound before the sessions load: it keeps a second bridge
+away from the same Threema profiles, and `/health` answers. Messages from Threema do not wait for the gate.
+
+The sessions load one after the other, so the gate opens for all users at the same time, and management commands
+wait too. A login that hangs is given up after `threema.worker_startup_timeout_seconds` (default 300). In the
+worst case the gate therefore stays closed for this time per login. After a refused request or a downtime, Synapse
+tries again after 2 s, then 4, 8, ... up to 512 s, so messages can arrive that much later than the gate opens.
+
 ## Validation and Testing Strategy
 
 The bridge is covered by an automated test suite (`pnpm test:bridge`) across these layers:

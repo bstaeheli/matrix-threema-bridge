@@ -24,7 +24,8 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 
 ¹ Matrix → Threema needs no bridge-side backfill: the homeserver queues AppService
 transactions while the bridge is offline and redelivers them once it is back, so Matrix
-messages sent during downtime reach Threema through the normal send path.
+messages sent during downtime reach Threema through the normal send path. While the bridge
+starts, it accepts them only after all stored Threema sessions are loaded.
 
 ² Requires opt-in [double puppeting](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)
 (`double_puppet.enabled` in config, off by default) and a dedicated homeserver appservice

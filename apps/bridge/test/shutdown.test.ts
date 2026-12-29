@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerShutdownHandlers } from "../src/session/shutdown.js";
 
-void test("the shutdown ends the repeats of own events before the sessions and the database", async (t) => {
+void test("the shutdown releases waiting transactions first, and ends the repeats of own events before the sessions", async (t) => {
   const handlers = new Map<string, () => void>();
   t.mock.method(process, "on", (event: string, handler: () => void) => void handlers.set(event, handler));
   const exited = Promise.withResolvers<void>();
@@ -13,7 +13,8 @@ void test("the shutdown ends the repeats of own events before the sessions and t
   registerShutdownHandlers({
     logger,
     bootstrapLogger: logger,
-    getBridgeInstance: () => undefined,
+    getBridgeInstance: () => ({ close: step("listener") }),
+    transactionGate: { close: step("gate") },
     runtime: { cancelDelayedReadReceipts: step("receipts") },
     database: { close: step("database") },
     sessionManager: { stopAllSessions: step("sessions") },
@@ -23,5 +24,5 @@ void test("the shutdown ends the repeats of own events before the sessions and t
   } as unknown as Parameters<typeof registerShutdownHandlers>[0]);
   handlers.get("SIGTERM")!();
   await exited.promise;
-  assert.deepEqual(calls, ["reconnects", "receipts", "own events", "sessions", "database"]);
+  assert.deepEqual(calls, ["gate", "listener", "reconnects", "receipts", "own events", "sessions", "database"]);
 });

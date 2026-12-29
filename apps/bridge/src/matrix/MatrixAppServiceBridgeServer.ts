@@ -9,6 +9,7 @@ import {
 
 export { MembershipCache };
 import { mirroredMarkerFrom } from "./DoublePuppet.js";
+import type { TransactionGate } from "./TransactionGate.js";
 import type {
   MatrixAppServiceReadReceipt,
   MatrixAppServiceRuntime,
@@ -68,6 +69,8 @@ export async function runMatrixAppServiceBridge(
      * m.room.member without displayname/avatar, which clients render as profile-change noise.
      */
     readonly membershipCache?: MembershipCache;
+    /** Holds back the homeserver's events until it is opened. Without it they are accepted at once. */
+    readonly transactionGate?: TransactionGate;
   }
 ): Promise<Bridge> {
   // We need the bridge reference for auto-join, but the bridge needs the controller.
@@ -148,6 +151,7 @@ export async function runMatrixAppServiceBridge(
 
   const bridge = new Bridge(bridgeOpts);
   await bridge.run(options.port, undefined, options.hostname);
+  options.transactionGate?.guard(bridge.appService); // no request can come in before this line
   bridgeRef = bridge;
 
   // Ensure the bot user exists in Synapse

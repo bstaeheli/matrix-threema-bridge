@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { test, type TestContext } from "node:test";
+import { setImmediate as settle, setTimeout as delay } from "node:timers/promises";
+import { AppServiceRegistration } from "matrix-appservice-bridge";
+import { runMatrixAppServiceBridge } from "../src/matrix/MatrixAppServiceBridgeServer.js";
+import type { MatrixAppServiceMessageEvent, MatrixAppServiceRuntime } from "../src/matrix/MatrixAppServiceRuntime.js";
+import { TransactionGate } from "../src/matrix/TransactionGate.js";
+import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
+import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
+import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
+import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
+
+/** The real listener of the bridge library, in front of a runtime that records its events. */
+async function listen(t: TestContext, gate: TransactionGate) {
+  const homeserver = http.createServer((_req, res) => res.end(JSON.stringify({ user_id: "@bot:localhost" })));
+  await once(homeserver.listen(0, "127.0.0.1"), "listening");
+  const free = http.createServer().listen(0, "127.0.0.1");
+  await once(free, "listening");
+  const { port } = free.address() as AddressInfo;
+  await new Promise((resolve) => free.close(resolve));
+
+  const registration = new AppServiceRegistration(`http://127.0.0.1:${port}`);
+  registration.setAppServiceToken("as");
+  registration.setHomeserverToken("hs");
+  registration.setSenderLocalpart("bot");
+  registration.setId("test");
+  const handled: string[] = [];
+  const runtime = {
+    handleMatrixEvent: async (event: MatrixAppServiceMessageEvent) => void handled.push(event.eventId)
+  } as unknown as MatrixAppServiceRuntime;
+  const bridge = await runMatrixAppServiceBridge({
+    registration,
+    homeserverUrl: `http://127.0.0.1:${(homeserver.address() as AddressInfo).port}`,
+    domain: "localhost",
+    runtime,
+    port,
+    hostname: "127.0.0.1",
+    transactionGate: gate
+  });
+  let closed: Promise<void> | undefined;
+  const close = () => (closed ??= bridge.close());
+  t.after(async () => {
+    gate.close();
+    await close();
+    homeserver.close();
+  });
+  const request = async (path: string, init: RequestInit = {}) =>
+    (await fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization: "Bearer hs" }, ...init })).status;
+  const deliver = (transaction: string) =>
+    request(`/_matrix/app/v1/transactions/${transaction}`, {
+      method: "PUT",
+      headers: { authorization: "Bearer hs", "content-type": "application/json" },
+      body: JSON.stringify({
+        events: [
+          {
+            type: "m.room.message",
+            event_id: `$${transaction}`,
+            room_id: "!room:localhost",
+            sender: "@alice:localhost",
+            content: { msgtype: "m.text", body: "x" }
+          }
+        ]
+      })
+    });
+  return { handled, deliver, request, close };
+}
+
+void test("a transaction waits until the gate opens, while /health answers", async (t) => {
+  const gate = new TransactionGate();
+  const { handled, deliver, request } = await listen(t, gate);
+  const answer = deliver("1");
+  assert.equal(await request("/health"), 200);
+  await delay(50);
+  assert.deepEqual(handled, []);
+  assert.equal(gate.open(), true);
+  assert.equal(await answer, 200);
+  assert.equal(await deliver("2"), 200);
+  assert.deepEqual(handled, ["$1", "$2"]);
+});
+
+void test("a transaction that waited too long is refused, and handled when it comes again", async (t) => {
+  const gate = new TransactionGate({ holdMs: 20 });
+  const { handled, deliver } = await listen(t, gate);
+  assert.equal(await deliver("1"), 503);
+  assert.equal(await deliver("1"), 503);
+  gate.open();
+  assert.deepEqual(handled, []);
+  assert.equal(await deliver("1"), 200);
+  assert.equal(await deliver("1"), 200);
+  assert.deepEqual(handled, ["$1"]);
+});
+
+void test("closing the gate refuses what waits, so that the listener can close", async (t) => {
+  const gate = new TransactionGate();
+  const { handled, deliver, close } = await listen(t, gate);
+  const answer = deliver("1");
+  await delay(50);
+  gate.close();
+  const closing = performance.now();
+  await close();
+  assert.ok(performance.now() - closing < 1_500, "no wait for the end of a kept connection");
+  assert.equal(await answer, 503);
+  assert.equal(gate.open(), false, "a start that ends after the stop does not open it");
+  assert.deepEqual(handled, []);
+});
+
+async function pairedLogins(...names: string[]): Promise<InMemoryUserLoginStore> {
+  const logins = new InMemoryUserLoginStore({ profileRoot: "/tmp/profiles" });
+  for (const name of names) {
+    await logins.createUserLogin({ ownerMatrixUserId: `@${name}:localhost`, loginId: name });
+    await logins.updateUserLoginStatus(name, "paired");
+  }
+  return logins;
+}
+
+/** A worker process that becomes ready at once, or never. */
+class FakeWorker extends EventEmitter implements ChildHandle {
+  public readonly signals: string[] = [];
+  public constructor(ready: boolean) {
+    super();
+    if (ready) setImmediate(() => this.emit("message", { kind: "event", type: "ready" }));
+  }
+  public send(): void {}
+  public kill(signal = "SIGTERM"): void {
+    this.signals.push(signal);
+    setImmediate(() => this.emit("exit", null, signal));
+  }
+}
+
+void test("a login that hangs ends after its limit, and the next one starts", async () => {
+  const workers = new Map<string, FakeWorker>();
+  const manager = new BridgeSessionManager({
+    logins: await pairedLogins("hangs", "works"),
+    clientFactory: ({ loginId, profileDir }) => {
+      const client = new ChildWorkerClient({
+        loginId,
+        profileDir,
+        startupTimeoutMs: 50,
+        spawnChild: () => {
+          const worker = new FakeWorker(loginId === "works");
+          workers.set(loginId, worker);
+          return worker;
+        }
+      });
+      client.hasIdentity = async () => true;
+      return client;
+    }
+  });
+  const started = await manager.startStoredSessions();
+  assert.deepEqual(
+    started.map(({ loginId, sessionStatus }) => [loginId, sessionStatus]),
+    [
+      ["hangs", "error"],
+      ["works", "running"]
+    ]
+  );
+  assert.match(started[0]!.lastError!, /did not become ready within 50ms/);
+  assert.deepEqual(workers.get("hangs")!.signals, ["SIGTERM"]);
+});
+
+for (const [when, stage] of [
+  ["while a login loads", "load"],
+  ["just before a login loads", "prepare"]
+] as const) {
+  void test(`after a stop ${when}, no further login starts`, async () => {
+    const loads: string[] = [];
+    const disconnects: string[] = [];
+    const reached = Promise.withResolvers<void>();
+    const goOn = Promise.withResolvers<void>();
+    const pause = async (at: string) => {
+      if (at !== stage) return;
+      reached.resolve();
+      await goOn.promise;
+    };
+    const manager = new BridgeSessionManager({
+      logins: await pairedLogins("first", "second"),
+      onSessionStarting: async () => {
+        await pause("prepare");
+        return () => async () => {};
+      },
+      clientFactory: ({ loginId }) =>
+        ({
+          hasIdentity: async () => true,
+          loadExistingIdentity: async () => {
+            loads.push(loginId);
+            await pause("load");
+            throw new Error("stopped");
+          },
+          disconnect: async () => void disconnects.push(loginId)
+        }) as unknown as ThreemaBridgeClient
+    });
+    const starting = manager.startStoredSessions();
+    await reached.promise;
+    await manager.stopAllSessions();
+    goOn.resolve();
+    await starting;
+    await settle();
+    assert.deepEqual(loads, stage === "load" ? ["first"] : []);
+    assert.deepEqual(disconnects, ["first"]);
+  });
+}
