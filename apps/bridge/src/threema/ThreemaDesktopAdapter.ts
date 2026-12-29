@@ -27,6 +27,7 @@ import {
   type ThreemaDesktopAdapterOptions
 } from "./ThreemaBridgeClient.js";
 import { HeadlessThreemaBackendHost } from "./HeadlessThreemaBackendHost.js";
+import { preparePairing } from "./profileDirectory.js";
 
 const keyStoragePaths = [
   ["data", "keystorage.bin"],
@@ -49,6 +50,7 @@ const MESSAGE_ECHO_TTL_MS = 120_000;
 
 export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #profileDir: string;
+  readonly #logger: ThreemaDesktopAdapterOptions["logger"];
   readonly #backendHost: NonNullable<ThreemaDesktopAdapterOptions["backendHost"]>;
   readonly #onIncomingMessage: ((message: IncomingThreemaMessageEvent) => void | Promise<void>) | undefined;
   readonly #onIncomingReaction: ((reaction: IncomingThreemaReactionEvent) => void | Promise<void>) | undefined;
@@ -76,6 +78,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
 
   public constructor(options: ThreemaDesktopAdapterOptions) {
     this.#profileDir = options.profileDir;
+    this.#logger = options.logger;
     this.#backendHost = options.backendHost ?? new HeadlessThreemaBackendHost();
     this.#onIncomingMessage = options.onIncomingMessage;
     this.#onIncomingReaction = options.onIncomingReaction;
@@ -120,11 +123,10 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     return identity;
   }
 
+  /** Pairs into a directory next to the profile; the parent process activates it after this one exits. */
   public async startPairing(options: StartPairingOptions) {
-    const { rm, mkdir } = await import("node:fs/promises");
-    await rm(this.#profileDir, { recursive: true, force: true });
-    await mkdir(this.#profileDir, { recursive: true });
-    return await this.#backendHost.startPairing({ ...options, profileDir: this.#profileDir });
+    const profileDir = await preparePairing(this.#profileDir, this.#logger);
+    return await this.#backendHost.startPairing({ ...options, profileDir });
   }
 
   public async sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {

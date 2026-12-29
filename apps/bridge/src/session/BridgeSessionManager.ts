@@ -1,7 +1,9 @@
 import { rm } from "node:fs/promises";
+import type { Logger } from "pino";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { assertProfileReplaceable, profileDirs } from "../threema/profileDirectory.js";
 
 export type UserBridgeSessionStatus = "created" | "starting" | "running" | "stopped" | "error";
 
@@ -17,6 +19,7 @@ export interface UserBridgeSessionSnapshot {
 export interface BridgeSessionManagerOptions {
   readonly logins: UserLoginStore;
   readonly clientFactory: (login: UserLogin) => ThreemaBridgeClient;
+  readonly logger?: Pick<Logger, "error">;
   readonly keyStoragePasswordForLogin?: (login: UserLogin) => Promise<string>;
   /**
    * Awaited before every session start (boot, reconnect, after pairing), i.e. before the session can
@@ -31,6 +34,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   readonly #clientFactory: (login: UserLogin) => ThreemaBridgeClient;
   readonly #keyStoragePasswordForLogin: (login: UserLogin) => Promise<string>;
   readonly #onSessionStarting: BridgeSessionManagerOptions["onSessionStarting"];
+  readonly #logger: BridgeSessionManagerOptions["logger"];
   readonly #sessions = new Map<string, UserBridgeSession>();
 
   public constructor(options: BridgeSessionManagerOptions) {
@@ -38,6 +42,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     this.#clientFactory = options.clientFactory;
     this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (() => Promise.resolve(""));
     this.#onSessionStarting = options.onSessionStarting;
+    this.#logger = options.logger;
   }
 
   public async getOrCreateDefaultLogin(ownerMatrixUserId: string): Promise<UserLogin> {
@@ -147,6 +152,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       return false;
     }
 
+    // Check first, so that a profile that cannot be deleted completely is not touched at all.
+    await assertProfileReplaceable(login.profileDir);
+
     // Stop session if running
     const session = this.#sessions.get(login.loginId);
     if (session !== undefined) {
@@ -154,11 +162,18 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       this.#sessions.delete(login.loginId);
     }
 
-    // Remove profile directory
-    await rm(login.profileDir, { recursive: true, force: true });
-
-    // Delete login from DB
+    // Delete the login first: if the database fails, the profile is still complete.
     await this.#logins.deleteUserLogin(login.loginId);
+    const remaining: string[] = [];
+    for (const dir of profileDirs(login.profileDir)) {
+      await rm(dir, { recursive: true, force: true }).catch((err: unknown) => {
+        this.#logger?.error({ err, dir }, "Could not delete a Threema profile directory");
+        remaining.push(dir);
+      });
+    }
+    if (remaining.length > 0) {
+      throw new Error(`The login was removed, but its files could not be deleted: ${remaining.join(", ")}`);
+    }
     return true;
   }
 

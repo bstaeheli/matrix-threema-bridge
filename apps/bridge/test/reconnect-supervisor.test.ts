@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
+import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 
 // ---------------------------------------------------------------------------
 // FakeClock — a controllable timer source. setTimeout records the callback and
@@ -106,6 +107,30 @@ void test("repeated failures back off exponentially (capped) then give up at max
   assert.equal(clock.pending.length, 0, "after giving up nothing remains scheduled");
 });
 
+void test("attempts during a pairing do not count", async () => {
+  const clock = new FakeClock();
+  let pairing = true;
+  let reconnected = false;
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => {
+      if (pairing) return Promise.reject(new PairingInProgressError("login-1"));
+      reconnected = true;
+      return Promise.resolve();
+    },
+    baseDelayMs: 10,
+    maxDelayMs: 1_000,
+    maxAttempts: 2,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  supervisor.notifyConnectionLost(TARGET);
+  for (let i = 0; i < 5; i++) await clock.fireNext();
+  assert.equal(clock.pending[0]!.delay, 1_000);
+  pairing = false;
+  await clock.fireNext();
+  assert.equal(reconnected, true);
+});
+
 void test("coalesces multiple loss notifications while a reconnect is pending", async () => {
   const clock = new FakeClock();
   let attempts = 0;
@@ -170,6 +195,33 @@ void test("cancel removes a pending reconnect", () => {
 
   supervisor.cancel(TARGET.loginId);
   assert.equal(clock.pending.length, 0, "cancel clears the pending timer");
+});
+
+void test("startInstead drops a pending reconnect before the start and reconnects only if it fails", async () => {
+  const clock = new FakeClock();
+  const supervisor = new ReconnectSupervisor({
+    reconnect: () => Promise.resolve(),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  const pendingDuringStart: number[] = [];
+
+  supervisor.notifyConnectionLost(TARGET);
+  const result = await supervisor.startInstead(TARGET, () => {
+    pendingDuringStart.push(clock.pending.length);
+    return Promise.resolve("started");
+  });
+  assert.equal(result, "started");
+  assert.equal(clock.pending.length, 0);
+
+  supervisor.notifyConnectionLost(TARGET);
+  const failing = supervisor.startInstead(TARGET, () => {
+    pendingDuringStart.push(clock.pending.length);
+    return Promise.reject(new Error("load failed"));
+  });
+  await assert.rejects(failing, /load failed/);
+  assert.equal(clock.pending.length, 1);
+  assert.deepEqual(pendingDuringStart, [0, 0]);
 });
 
 void test("cancelAll removes pending reconnects for all logins", () => {

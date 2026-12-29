@@ -133,15 +133,16 @@ void test("starts pairing through the headless backend host", async () => {
     assert.deepEqual(
       await adapter.startPairing({ keyStoragePassword: "", onPairingState: (state) => observedStates.push(state) }),
       {
-        profileDir,
+        profileDir: `${profileDir}.pairing`,
         states: [{ state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }]
       }
     );
-    assert.equal(pairingAttemptProfileDir, profileDir);
+    assert.equal(pairingAttemptProfileDir, `${profileDir}.pairing`);
     assert.deepEqual(observedStates, [
       { state: "waiting-for-handshake", joinUri: "threema://join-fixture", qrCode: fixtureQrCode }
     ]);
   } finally {
+    await rm(`${profileDir}.pairing`, { recursive: true, force: true });
     await rm(profileDir, { recursive: true, force: true });
   }
 });

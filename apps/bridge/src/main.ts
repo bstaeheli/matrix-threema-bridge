@@ -33,7 +33,8 @@ import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "./storage/SqlUserLoginStore.js";
 import { ghostUserIdForConversation } from "./storage/remote-users.js";
-import { prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
+import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
+import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
 import {
   backfillPortalsIntoSpaces,
@@ -93,6 +94,8 @@ async function main(): Promise<void> {
       return;
     }
 
+    const imageRuntimeArtifact = await findImageRuntimeArtifact(config.threema.environment);
+
     // --- Database ---
     const database = await openDatabase(config, logger);
     await database.migrate();
@@ -149,6 +152,7 @@ async function main(): Promise<void> {
     const sessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
+      logger,
       keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword),
       onSessionStarting: createOfflineBackfill({
         getIncomingText: () => incomingText,
@@ -239,8 +243,11 @@ async function main(): Promise<void> {
         };
       },
       onPairingComplete: async (matrixUserId) => {
-        const snapshot = await sessionManager.completePairing(matrixUserId);
-        logger.info({ loginId: snapshot.loginId, matrixUserId }, "Pairing completed, session started");
+        const { loginId } = await sessionManager.getOrCreateDefaultLogin(matrixUserId);
+        await reconnectSupervisor.startInstead({ ownerMatrixUserId: matrixUserId, loginId }, () =>
+          sessionManager.completePairing(matrixUserId, loginId)
+        );
+        logger.info({ loginId, matrixUserId }, "Pairing completed, session started");
       },
       unpairUser: async (matrixUserId) => {
         return await sessionManager.unpairUser(matrixUserId);
@@ -390,14 +397,14 @@ async function main(): Promise<void> {
     // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
     // source. Best-effort: on failure, workers fall back to building per-process. Children
     // inherit BRIDGE_RUNTIME_ARTIFACT via the forked env (ChildWorkerClient spreads process.env).
+    // The container image brings its own artifact, so nothing is written (or removed) there.
     let runtimeArtifactDir: string | undefined;
     try {
-      const artifactPath = await prebuildHeadlessRuntimeArtifact({
-        environment: config.threema.environment,
-        logger
-      });
+      const artifactPath =
+        imageRuntimeArtifact ??
+        (await prebuildHeadlessRuntimeArtifact({ environment: config.threema.environment, logger }));
       process.env.BRIDGE_RUNTIME_ARTIFACT = artifactPath;
-      runtimeArtifactDir = path.dirname(artifactPath);
+      runtimeArtifactDir = imageRuntimeArtifact === undefined ? path.dirname(artifactPath) : undefined;
       logger.info({ artifactPath }, "Prebuilt headless runtime artifact for workers");
     } catch (error) {
       logger.warn({ err: error }, "Failed to prebuild runtime artifact; workers will build per-process");
@@ -469,7 +476,11 @@ async function main(): Promise<void> {
       return;
     }
 
-    bootstrapLogger.error({ err: error }, "Bridge startup failed");
+    const hint =
+      (error as NodeJS.ErrnoException).code === "EACCES"
+        ? `: no permission${describeProcessUser()}, check the owner of the path in the error`
+        : "";
+    bootstrapLogger.error({ err: error }, `Bridge startup failed${hint}`);
     process.exitCode = 1;
   }
 }

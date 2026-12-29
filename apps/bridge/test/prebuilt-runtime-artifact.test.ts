@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { HeadlessBackendRuntimeLoader } from "../src/threema/HeadlessBackendRuntimeLoader.js";
+import { findImageRuntimeArtifact, HeadlessThreemaBackendHost } from "../src/threema/HeadlessThreemaBackendHost.js";
 
 // Verifies the WI-9 fast path: when a prebuilt artifact is provided and exists, the loader
 // imports it directly and does NOT re-bundle the vendor source. We point upstreamRoot at a
@@ -56,4 +57,32 @@ void test("falls back to building when the prebuilt artifact path does not exist
   });
 
   await assert.rejects(loader.loadExistingIdentity({ keyStoragePassword: "pw", profileDir: "/tmp/profile" }));
+});
+
+void test("the image artifact is used only on request, and a missing one is an error", async () => {
+  const upstreamRoot = await mkdtemp(path.join(tmpdir(), "image-runtime-"));
+  const artifact = path.join(
+    upstreamRoot,
+    "apps/desktop/.matrix-threema-bridge-runtime-prebuilt/headless-backend-runtime-live.mjs"
+  );
+  try {
+    await mkdir(path.dirname(artifact), { recursive: true });
+    await writeFile(
+      artifact,
+      'export async function loadExistingIdentityWithHeadlessBackend() { return { ownThreemaIdentity: "IMAGE001" }; }'
+    );
+    assert.equal(await findImageRuntimeArtifact("live", upstreamRoot), undefined);
+
+    process.env.BRIDGE_PREBUILT_RUNTIME = "1";
+    assert.equal(await findImageRuntimeArtifact("live", upstreamRoot), artifact);
+    await assert.rejects(findImageRuntimeArtifact("sandbox", upstreamRoot), /Rebuild the image/);
+
+    // Without the vendor sources a preflight or a build would fail, so this load used neither.
+    const host = new HeadlessThreemaBackendHost({ upstreamRoot, prebuiltArtifactPath: artifact, skipPreflight: true });
+    const identity = await host.loadExistingIdentity({ keyStoragePassword: "pw", profileDir: "/tmp/profile" });
+    assert.equal(identity.ownThreemaIdentity, "IMAGE001");
+  } finally {
+    delete process.env.BRIDGE_PREBUILT_RUNTIME;
+    await rm(upstreamRoot, { recursive: true, force: true });
+  }
 });

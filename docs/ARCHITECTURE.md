@@ -220,7 +220,11 @@ it forks the compiled `dist/worker/worker.js`.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
-  is closed before `completePairing` forks a fresh **session child**. Pair and load never share a
+  is closed before `completePairing` forks a fresh **session child**. The pairing child writes to
+  `<profile>.pairing`; the parent puts it in place of the old profile after that exit and then deletes
+  the old one, so a failed pairing leaves the old profile intact. The old one waits in
+  `<profile>.replaced` during that change; if the bridge stops in between, the next load or pairing
+  finishes it. Pair and load never share a
   process → no endpoint-once trip and no `4112`.
 - **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
   graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
@@ -233,6 +237,13 @@ parent builds the runtime once at startup (`prebuildHeadlessRuntimeArtifact`, es
 init) to a stable path and publishes it via `BRIDGE_RUNTIME_ARTIFACT`; each child `import()`s the
 prebuilt `.mjs` (still a fresh process-local WASM init per child). Best-effort: if the prebuild fails
 or the artifact is missing, a child falls back to building its own. The artifact is removed on shutdown.
+
+The container image differs: its build runs `dist/prebuildRuntime.js`, which runs the backend preflight
+and writes one artifact per Threema environment into the vendor tree, and sets
+`BRIDGE_PREBUILT_RUNTIME=1`. The bridge then only reads that artifact, skips the preflight in the
+workers and refuses to start if the artifact is missing. It writes nothing outside `/data` and the
+temp directory, so the image runs under any uid and with a read-only root filesystem. Running from
+source never sets the variable and always bundles fresh.
 
 ## Mautrix-Inspired Data Model
 

@@ -287,12 +287,14 @@ async function bootstrap(): Promise<void> {
   const backendHost = new HeadlessThreemaBackendHost({
     environment,
     logger,
-    ...(prebuiltArtifactPath !== undefined && prebuiltArtifactPath !== "" ? { prebuiltArtifactPath } : {})
+    ...(prebuiltArtifactPath !== undefined && prebuiltArtifactPath !== "" ? { prebuiltArtifactPath } : {}),
+    skipPreflight: process.env.BRIDGE_PREBUILT_RUNTIME === "1"
   });
 
   const client = new ThreemaDesktopAdapter({
     profileDir,
     loginId,
+    logger,
     backendHost,
     onIncomingMessage: (msg) => {
       send({ kind: "event", type: "incomingMessage", event: msg });

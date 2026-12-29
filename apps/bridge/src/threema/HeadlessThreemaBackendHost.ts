@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, constants, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Logger } from "pino";
@@ -45,7 +45,7 @@ import {
   assessHeadlessBackendServiceReadiness,
   type HeadlessBackendServiceReadinessReport
 } from "./HeadlessBackendServiceReadiness.js";
-import { HeadlessBackendRuntimeLoader } from "./HeadlessBackendRuntimeLoader.js";
+import { defaultPrebuiltArtifactPath, HeadlessBackendRuntimeLoader } from "./HeadlessBackendRuntimeLoader.js";
 import {
   inspectUpstreamDesktopDependencySetup,
   type UpstreamDesktopDependencySetupReport
@@ -99,6 +99,8 @@ export interface HeadlessThreemaBackendHostOptions {
   readonly logger?: Logger;
   /** Optional prebuilt runtime artifact to import instead of re-bundling per load (see WI-9). */
   readonly prebuiltArtifactPath?: string;
+  /** The image build already ran the preflight, which writes a probe module into the vendor tree. */
+  readonly skipPreflight?: boolean;
 }
 
 export interface IncomingThreemaMediaContent {
@@ -287,12 +289,14 @@ export class HeadlessThreemaBackendHost {
   readonly #environment: "sandbox" | "live";
   readonly #logger: Logger | undefined;
   readonly #prebuiltArtifactPath: string | undefined;
+  readonly #skipPreflight: boolean;
 
   public constructor(options: HeadlessThreemaBackendHostOptions = {}) {
     this.#upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
     this.#environment = options.environment ?? "sandbox";
     this.#logger = options.logger;
     this.#prebuiltArtifactPath = options.prebuiltArtifactPath;
+    this.#skipPreflight = options.skipPreflight ?? false;
   }
 
   public async preflight(options: HeadlessBackendPreflightOptions = {}): Promise<HeadlessBackendPreflightReport> {
@@ -413,8 +417,8 @@ export class HeadlessThreemaBackendHost {
   }
 
   public async loadExistingIdentity(input: BackendLoadInput): Promise<LoadedThreemaIdentity> {
-    const report = await this.preflight({ profileDir: input.profileDir });
-    if (report.ready) {
+    const report = this.#skipPreflight ? undefined : await this.preflight({ profileDir: input.profileDir });
+    if (report === undefined || report.ready) {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot,
@@ -427,8 +431,8 @@ export class HeadlessThreemaBackendHost {
   }
 
   public async startPairing(input: BackendPairInput): Promise<PairingResult> {
-    const report = await this.preflight({ profileDir: input.profileDir });
-    if (report.ready) {
+    const report = this.#skipPreflight ? undefined : await this.preflight({ profileDir: input.profileDir });
+    if (report === undefined || report.ready) {
       return await new HeadlessBackendRuntimeLoader({
         buildWiring: createDesktopBackendBuildWiring(this.#upstreamRoot, { environment: this.#environment }),
         upstreamRoot: this.#upstreamRoot,
@@ -452,6 +456,7 @@ export async function prebuildHeadlessRuntimeArtifact(
     readonly upstreamRoot?: string;
     readonly environment?: "sandbox" | "live";
     readonly logger?: Logger;
+    readonly targetPath?: string;
   } = {}
 ): Promise<string> {
   const upstreamRoot = options.upstreamRoot ?? defaultUpstreamRoot;
@@ -460,7 +465,48 @@ export async function prebuildHeadlessRuntimeArtifact(
     upstreamRoot,
     logger: options.logger
   });
-  return await loader.buildRuntimeArtifact();
+  return await loader.buildRuntimeArtifact(options.targetPath);
+}
+
+function imageRuntimeArtifactPath(upstreamRoot: string, environment: "sandbox" | "live"): string {
+  return path.join(
+    path.dirname(defaultPrebuiltArtifactPath(upstreamRoot)),
+    `headless-backend-runtime-${environment}.mjs`
+  );
+}
+
+/** Image build step: write the artifact that {@link findImageRuntimeArtifact} returns at runtime. */
+export async function prebuildImageRuntimeArtifact(
+  environment: "sandbox" | "live",
+  upstreamRoot = defaultUpstreamRoot
+): Promise<string> {
+  const targetPath = imageRuntimeArtifactPath(upstreamRoot, environment);
+  return await prebuildHeadlessRuntimeArtifact({ upstreamRoot, environment, targetPath });
+}
+
+/**
+ * The artifact built into the container image (`BRIDGE_PREBUILT_RUNTIME=1`), or undefined when running
+ * from source, where the runtime is always bundled fresh. The code in an image never changes, so the
+ * artifact cannot be stale. It lives inside the vendor tree: replacing that tree (bind mount,
+ * UPSTREAM_ROOT) also hides it, which is an error instead of a silent fallback.
+ */
+export async function findImageRuntimeArtifact(
+  environment: "sandbox" | "live",
+  upstreamRoot = defaultUpstreamRoot
+): Promise<string | undefined> {
+  if (process.env.BRIDGE_PREBUILT_RUNTIME !== "1") {
+    return undefined;
+  }
+  const artifactPath = imageRuntimeArtifactPath(upstreamRoot, environment);
+  try {
+    await access(artifactPath, constants.R_OK);
+  } catch (error) {
+    throw new Error(
+      `BRIDGE_PREBUILT_RUNTIME is set, but the prebuilt runtime ${artifactPath} is not readable. Rebuild the image.`,
+      { cause: error }
+    );
+  }
+  return artifactPath;
 }
 
 function formatBlockedLoadMessage(report: HeadlessBackendPreflightReport): string {

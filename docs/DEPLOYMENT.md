@@ -188,6 +188,37 @@ location, including its `:latest` tag, gets no further updates. Older image tags
 over to `ghcr.io`: to run v0.6.0 or earlier, keep a local copy of the image or build it from the
 git tag (Step 1, Option B). Volumes, config and registration are unaffected by the move.
 
+### Running as a different user
+
+The container runs as uid and gid 1000 by default. From v0.7.1 on it can run as any other uid, for
+example one that no login user has: set `user: "991:991"` on the `bridge` service (or
+`docker run --user=991:991`). That user must own everything under `/data`:
+
+| Path             | Contents                                                       | Access needed                                      |
+| ---------------- | -------------------------------------------------------------- | -------------------------------------------------- |
+| `/data/profiles` | Threema key storage, message databases, files                  | read and write, recursively                        |
+| `/data/config`   | `config.yaml`, `registration.yaml`                             | read; write only while `registration.yaml` is missing |
+
+This also applies to a new `bridge-profiles` volume, because Docker creates it with uid 1000. To
+switch, stop the bridge, change the owner, then set `user:` and start it again. The `.keep` file is
+for a volume that is still empty: Docker would otherwise reset its owner on the next start.
+
+```bash
+docker compose -f docker-compose.production.yml stop bridge
+docker compose -f docker-compose.production.yml run --rm --no-deps --user 0 --entrypoint sh bridge \
+  -c 'touch /data/profiles/.keep && chown -R 991:991 /data/profiles /data/config'
+docker compose -f docker-compose.production.yml up -d bridge
+```
+
+This changes only the owner. File contents and modes stay as they are, and no user has to pair
+again. If the bridge has no access to a profile, it logs `No access to the Threema profile`, does
+not start that session and refuses to pair over it or to unpair it. The profile itself is left
+unchanged. Images before v0.7.1 only work as uid 1000: to go back to one, first change the owner
+back to 1000:1000 in the same way and remove `user:`. If your homeserver reads `registration.yaml`
+from the same directory, make sure that it still can.
+
+With a read-only root filesystem (`read_only: true`), also mount a tmpfs on `/tmp`.
+
 ## Persistence
 
 - Threema profiles (key storage, per-user SQLite, blobs) live in the `bridge-profiles`
@@ -203,6 +234,7 @@ git tag (Step 1, Option B). Volumes, config and registration are unaffected by t
 | "Registration not found" / not loaded  | Homeserver doesn't see the file        | Re-check Step 5 and reload/restart your homeserver.                                           |
 | Ghost users can't join rooms           | Token mismatch                         | `as_token`/`hs_token` must match in `config.yaml` and `registration.yaml`.                   |
 | Threema session lost after restart     | Profiles not persisted                 | Ensure the `bridge-profiles` volume is intact (see Persistence).                             |
+| "No access to the Threema profile" | `/data` belongs to another uid | See [Running as a different user](#running-as-a-different-user). |
 | "Key storage password wrong"           | `THREEMA_KEY_STORAGE_PASSWORD` changed | Restore the value the profiles were created with in `.env` and restart.                      |
 | Images not delivered                   | Blob mirror unreachable                | Check outbound HTTPS from the bridge container.                                              |
 
