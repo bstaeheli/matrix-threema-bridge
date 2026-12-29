@@ -133,7 +133,7 @@ Nothing is merged automatically.
 | --- | --- | --- |
 | pnpm workspace (root, `apps/bridge`) | weekly | minor and patch grouped, production and development separately; majors and `esbuild` one by one |
 | `vendor/threema-desktop` submodule | weekly | at most one, prefixed `build(upstream-manual)` |
-| Docker base images (except Node) | monthly | grouped |
+| Docker base images (except Node) | monthly | grouped; none today, all current base images are Node |
 | GitHub Actions | monthly | grouped |
 
 Not covered, update by hand: the Node version (it must match upstream's `engines.node`), pnpm
