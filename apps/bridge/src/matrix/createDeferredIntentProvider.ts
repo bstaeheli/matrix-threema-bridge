@@ -128,8 +128,13 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
               userId
             )) as { membership?: string } | undefined;
             return member?.membership;
-          } catch {
-            return undefined; // not in the room / no state yet — caller decides what to do
+          } catch (err) {
+            const { errcode } = err as { errcode?: string };
+            // Not in the room / no state yet: the caller decides what to do.
+            if (errcode === "M_FORBIDDEN" || errcode === "M_NOT_FOUND") return undefined;
+            throw new Error(`Could not read a room membership (${errcode ?? "homeserver not reachable"})`, {
+              cause: err
+            });
           }
         },
         async redactEvent(roomId: string, eventId: string) {

@@ -52,6 +52,7 @@ import type {
   StartPairingCommand,
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
+import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
 import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
@@ -157,6 +158,8 @@ export interface ChildWorkerClientOptions {
   readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
+  /** Management command prefix for messages to the user. Default `!threema`. */
+  readonly commandPrefix?: string;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
   readonly pairingTimeoutMs?: number;
@@ -230,6 +233,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onOwnReadReceipt: ((receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
+  readonly #commandPrefix: string;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
   readonly #pairingTimeoutMs: number;
@@ -244,6 +248,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
   #stopping = false;
+  /** Settles when a refused child has exited; it may use the profile until then. */
+  #refusedChildExit: Promise<void> | undefined;
 
   public constructor(options: ChildWorkerClientOptions) {
     this.#loginId = options.loginId;
@@ -259,6 +265,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onOwnReadReceipt = options.onOwnReadReceipt;
     this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
+    this.#commandPrefix = options.commandPrefix ?? "!threema";
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
@@ -272,6 +279,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
+    await this.#refusedChildExit;
     if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
@@ -362,10 +370,13 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               break;
             }
 
-            case "fatal":
+            case "fatal": {
+              const err = new Error(`ChildWorkerClient: worker fatal error: ${event.error.message}`);
+              const refused = this.#endIfRefused(err);
               this.#teardownChild();
-              settleReject(new Error(`ChildWorkerClient: worker fatal error: ${event.error.message}`));
+              settleReject(refused ?? err);
               break;
+            }
 
             case "incomingMessage":
               void this.#onIncomingMessage?.(event.event);
@@ -404,7 +415,9 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               if (event.error.name !== undefined) {
                 err.name = event.error.name;
               }
-              this.#onConnectionError?.(err);
+              const refused = this.#endIfRefused(err);
+              if (refused !== undefined) settleReject(refused);
+              else if (!this.#stopping) this.#onConnectionError?.(err);
               break;
             }
 
@@ -555,6 +568,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   public async disconnect(): Promise<void> {
     if (this.#child === undefined || this.#endpoint === undefined) {
+      await this.#refusedChildExit;
       return;
     }
 
@@ -705,6 +719,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // Pairing succeeded; wait for the child to exit so its connection is
         // closed before the caller forks a session child (COR-08).
         await exited;
+        await this.#refusedChildExit;
         await activatePairedProfile(this.#profileDir);
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
         return { profileDir: this.#profileDir, states };
@@ -737,10 +752,26 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     });
   }
 
+  /**
+   * If Threema refused the session for good, stops the worker and reports that once, instead of the
+   * worker exit that follows.
+   */
+  #endIfRefused(err: Error): SessionRefusedError | undefined {
+    const refusal = parseSessionRefusal(err.message);
+    if (refusal === undefined) return undefined;
+    const refused = new SessionRefusedError(refusal);
+    if (this.#stopping) return refused;
+    this.#stopping = true;
+    this.#endpoint?.dispose();
+    if (this.#child !== undefined) this.#refusedChildExit = this.#terminateChild(this.#child);
+    this.#clearChildState();
+    this.#onConnectionError?.(refused);
+    return refused;
+  }
+
   #notLoadedError(): Error {
-    return new Error(
-      `ChildWorkerClient: no active session for loginId=${this.#loginId}. Call loadExistingIdentity first.`
-    );
+    // Shown to the user in the room of the message that could not be sent.
+    return new Error(`Your Threema session is not active. Send \`${this.#commandPrefix} status\` to see why.`);
   }
 
   #clearChildState(): void {

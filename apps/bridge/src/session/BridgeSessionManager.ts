@@ -71,6 +71,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
         ? await this.getOrCreateDefaultLogin(ownerMatrixUserId)
         : await this.#requireOwnedLogin(ownerMatrixUserId, loginId);
 
+    // The client of the ended session, or of the pairing, cannot be used again.
+    await this.stopSession(ownerMatrixUserId, login.loginId);
+
     // Mark login as paired in the database
     const updatedLogin = await this.#logins.updateUserLoginStatus(login.loginId, "paired");
 
@@ -146,6 +149,17 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return snapshots;
   }
 
+  /** Records that a session is down; its client has already stopped the worker. */
+  public failSession(loginId: string, reason: string): void {
+    this.#sessions.get(loginId)?.fail(reason);
+  }
+
+  /** Like {@link failSession}, for good: with `relink`, the login does not start again until it is paired. */
+  public async endSession(loginId: string, reason: string, relink: boolean): Promise<void> {
+    this.failSession(loginId, reason);
+    if (relink) await this.#logins.updateUserLoginStatus(loginId, "error");
+  }
+
   public async unpairUser(ownerMatrixUserId: string): Promise<boolean> {
     const login = await this.#logins.getDefaultLogin(ownerMatrixUserId);
     if (login === undefined) {
@@ -183,15 +197,14 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       return undefined;
     }
 
-    return (
-      this.#sessions.get(login.loginId)?.snapshot() ?? {
-        ownerMatrixUserId: login.ownerMatrixUserId,
-        loginId: login.loginId,
-        profileDir: login.profileDir,
-        loginStatus: login.status,
-        sessionStatus: "stopped"
-      }
-    );
+    return {
+      ownerMatrixUserId: login.ownerMatrixUserId,
+      loginId: login.loginId,
+      profileDir: login.profileDir,
+      sessionStatus: "stopped",
+      ...this.#sessions.get(login.loginId)?.snapshot(),
+      loginStatus: login.status
+    };
   }
 
   public async listStatuses(ownerMatrixUserId?: string): Promise<readonly UserBridgeSessionSnapshot[]> {
@@ -299,9 +312,14 @@ export class UserBridgeSession {
       throw new Error(message);
     } catch (error) {
       this.#status = "error";
-      this.#lastError = error instanceof Error ? error.message : String(error);
+      this.#lastError ??= error instanceof Error ? error.message : String(error); // keep what fail() reported
       throw error;
     }
+  }
+
+  public fail(reason: string): void {
+    this.#status = "error";
+    this.#lastError = reason;
   }
 
   public async stop(): Promise<void> {

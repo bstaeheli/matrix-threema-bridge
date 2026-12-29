@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { SessionRefusedError } from "../src/session/sessionRefusal.js";
 import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 import type {
   IncomingThreemaMessageEvent,
@@ -380,7 +382,9 @@ void test("unexpected child exit after ready surfaces onConnectionError", async 
 
 void test("waitForBacklogProcessed resolves on the child's answer and rejects when the child dies first", async () => {
   const { client, fakeChild } = makeClient();
-  await assert.rejects(client.waitForBacklogProcessed(), /no active session/);
+  await assert.rejects(client.waitForBacklogProcessed(), {
+    message: "Your Threema session is not active. Send `!threema status` to see why."
+  });
   const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
   fakeChild.emitReady();
   await loadPromise;
@@ -508,6 +512,78 @@ void test("disconnect: safe to call when no session was ever loaded (no-op)", as
   const { client } = makeClient();
   // Should not throw.
   await client.disconnect();
+});
+
+for (const report of ["connectionError", "fatal"] as const) {
+  void test(`a refusal reported as ${report} stops the worker and is reported once`, async () => {
+    const errors: Error[] = [];
+    const { client, fakeChild } = makeClient({ onConnectionError: (err) => errors.push(err) });
+    fakeChild.exitOnSigterm = true;
+    const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    fakeChild.emitReady();
+    await loadPromise;
+    if (report === "connectionError") fakeChild.emitConnectionError("Threema refused the session: client-was-dropped");
+    else fakeChild.emitFatal("TODO(DESK-487): Connection closed (code=4111, reason=x)");
+    fakeChild.emitConnectionError("something that follows");
+    await sleep(10); // the child exits
+    assert.equal(fakeChild.killSignals[0], "SIGTERM");
+    assert.deepEqual(
+      errors.map((err) => err instanceof SessionRefusedError && err.refusal),
+      [report === "fatal" ? "device-limit-reached" : "client-was-dropped"]
+    );
+  });
+}
+
+void test("a refusal while loading rejects the load and is reported once", async () => {
+  const errors: Error[] = [];
+  const { client, fakeChild } = makeClient({ onConnectionError: (err) => errors.push(err) });
+  fakeChild.exitOnSigterm = true;
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitConnectionError("Threema refused the session: client-was-dropped");
+  await assert.rejects(loadPromise, SessionRefusedError);
+  await sleep(10);
+  assert.equal(errors.length, 1);
+});
+
+for (const use of ["disconnect", "hasIdentity", "startPairing"] as const) {
+  void test(`${use} waits until a refused worker has exited`, async () => {
+    const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
+    await mkdir(`${profileDir}.pairing`);
+    const session = new FakeChild();
+    const pairing = new FakeChild();
+    const children = [session, pairing];
+    const { client } = makeClient({ profileDir, killGraceMs: 2_000, spawnChild: () => children.shift()! });
+    const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    session.emitReady();
+    await loadPromise;
+    session.emitConnectionError("Threema refused the session: client-was-dropped");
+
+    let done = false;
+    const used = client[use]({ keyStoragePassword: "pw" }).then(() => (done = true));
+    if (use === "startPairing") {
+      pairing.replyOk(lastSentId(pairing), undefined);
+      pairing.emit("exit", 0, null);
+    }
+    await sleep(50);
+    assert.equal(done, false);
+    assert.ok(existsSync(`${profileDir}.pairing`), "a new profile is not put in place yet");
+
+    session.emit("exit", 0, "SIGTERM");
+    await used;
+    assert.equal(existsSync(`${profileDir}.pairing`), use !== "startPairing");
+    await client.disconnect(); // the worker is gone: nothing to wait for
+    await rm(profileDir, { recursive: true });
+    await rm(`${profileDir}.pairing`, { recursive: true, force: true });
+  });
+}
+
+void test("waiting for a refused worker that never exits is bounded", async () => {
+  const { client, fakeChild } = makeClient({ killGraceMs: 20 });
+  const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  fakeChild.emitConnectionError("Threema refused the session: client-was-dropped");
+  await assert.rejects(loadPromise, SessionRefusedError);
+  await client.disconnect();
+  assert.deepEqual(fakeChild.killSignals, ["SIGTERM", "SIGKILL"]);
 });
 
 void test("startPairing: forks a pair-mode child, streams state, resolves after the child exits", async () => {
@@ -724,6 +800,6 @@ void test("loadExistingIdentity: rejects if a session child is already running",
 
 void test("listBackfillCandidates and fetchBackfillMessage reject without a session", async () => {
   const { client } = makeClient();
-  await assert.rejects(client.listBackfillCandidates(0), /no active session/);
-  await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /no active session/);
+  await assert.rejects(client.listBackfillCandidates(0), /session is not active/);
+  await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /session is not active/);
 });

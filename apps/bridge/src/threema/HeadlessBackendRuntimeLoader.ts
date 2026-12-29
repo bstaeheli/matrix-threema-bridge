@@ -233,6 +233,7 @@ export class HeadlessBackendRuntimeLoader {
       plugins: [
         createVirtualRuntimeModulePlugin(createVirtualRuntimeSource()),
         createVendorBlobFetchHardeningPlugin(),
+        createVendorDeviceInfoPlugin(),
         createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
         createHeadlessExternalDependencyRecorderPlugin(externalDependencySpecifiers, this.#upstreamRoot)
       ],
@@ -511,6 +512,41 @@ function createVendorBlobFetchHardeningPlugin(): Plugin {
           .replace(bodyReadMarker, bodyReadReplacement);
         return { contents, loader: "ts" };
       });
+    }
+  };
+}
+
+/**
+ * Lets users tell linked devices apart in the Threema app: bridge version and homeserver instead of the
+ * fixed upstream values. Read at run time, because the bundle can be prebuilt. Only changes the
+ * `d2d.DeviceInfo`, which is encrypted for the user's own devices (DGDIK), so Threema's servers do not
+ * see the homeserver name.
+ */
+export function patchDeviceInfo(source: string): string {
+  const replacements = [
+    [
+      "platformDetails: d2m.platformDetails,",
+      "platformDetails: `${process.env.BRIDGE_HOMESERVER_NAME ?? 'unknown'} on Linux`,"
+    ],
+    ["appVersion: import.meta.env.BUILD_VERSION,", "appVersion: process.env.BRIDGE_VERSION ?? 'dev',"],
+    ["label: d2m.label,", "label: import.meta.env.APP_NAME,"]
+  ] as const;
+  return replacements.reduce((text, [marker, replacement]) => {
+    if (text.split(marker).length !== 2) {
+      throw new Error(`Vendor layer-3-codec.ts no longer matches the device info patch: ${marker}`);
+    }
+    return text.replace(marker, () => replacement);
+  }, source);
+}
+
+function createVendorDeviceInfoPlugin(): Plugin {
+  return {
+    name: "headless-vendor-device-info",
+    setup(buildContext) {
+      buildContext.onLoad({ filter: /[\\/]common[\\/]network[\\/]protocol[\\/]layer-3-codec\.ts$/ }, (args) => ({
+        contents: patchDeviceInfo(readFileSync(args.path, "utf8")),
+        loader: "ts"
+      }));
     }
   };
 }

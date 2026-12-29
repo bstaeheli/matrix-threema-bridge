@@ -972,9 +972,10 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   public async isManagementRoomUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean> {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
     if (await this.isRoomEncrypted(roomId)) return false;
-    const botMembership = await intent.getRoomMembership?.(roomId, this.#botMatrixUserId).catch(() => undefined);
+    // Fails if the homeserver is away, so that the caller does not replace a good room.
+    const botMembership = await intent.getRoomMembership?.(roomId, this.#botMatrixUserId);
     if (botMembership !== "join") return false;
-    const ownerMembership = await intent.getRoomMembership?.(roomId, ownerMatrixUserId).catch(() => undefined);
+    const ownerMembership = await intent.getRoomMembership?.(roomId, ownerMatrixUserId);
     return ownerMembership === "join" || ownerMembership === "invite";
   }
 

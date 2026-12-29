@@ -195,6 +195,14 @@ it forks the compiled `dist/worker/worker.js`.
   `ReconnectSupervisor` (`apps/bridge/src/session/ReconnectSupervisor.ts`) re-forks that login's child
   with exponential backoff and a retry cap — a fresh single load, never an in-process reload, isolated
   to that login. A deliberate `disconnect()` is suppressed from this path so it does not self-trigger.
+  A session that dies soon after each start keeps its backoff, so the cap applies to it too.
+  When the cap is reached, the user gets one message in the management room.
+- **Refusal** (`apps/bridge/src/session/sessionRefusal.ts`): if Threema refuses a session for good (for
+  example because the device was removed in the app), it is not reconnected. The worker stops, the user
+  gets one message in the management room, and the login gets the status `error`, so it does not start
+  again until it is paired. The profile stays. If only the protocol version is not supported, or if
+  Threema detected another device with the same ID, the status stays `paired` and the next bridge start
+  tries again. If the homeserver is away, sending the message is repeated for about an hour.
 - **Offline backfill** (#90, `apps/bridge/src/startup/backfill.ts`): runs for every session start
   (boot, reconnect re-fork, after pairing), in the background and independently per login.
   1. Before the child is forked, the parent pins the anchor: the time of the newest

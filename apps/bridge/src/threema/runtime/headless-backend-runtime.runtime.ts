@@ -111,9 +111,29 @@
       });
     }
 
-    function exposeFrontendEndpoint(endpoint, logging, label) {
+    // Upstream shows a dialog when Threema refuses a session for good. The parent process recognizes the
+    // message (parseSessionRefusal). Other dialogs stay unavailable.
+    function createSystemDialogService(onConnectionError) {
+      const service = createUnsupportedFrontendService("systemDialog");
+      return {
+        [TRANSFER_HANDLER]: PROXY_HANDLER,
+        open(dialog) {
+          const reason = dialog.type === "connection-error" ? dialog.context.error : dialog.type;
+          const refused = [
+            "client-was-dropped", "device-slot-state-mismatch", "client-update-required",
+            "mediator-update-required", "unrecoverable-state", "device-cookie-mismatch",
+          ].includes(reason);
+          if (!refused || !onConnectionError) return service.open(dialog);
+          onConnectionError(new Error(`Threema refused the session: ${reason}`));
+          // Nobody can close the dialog, so upstream does not try again.
+          return { closed: new Promise(() => {}), setProgress() {}, [TRANSFER_HANDLER]: PROXY_HANDLER };
+        },
+      };
+    }
+
+    function exposeFrontendEndpoint(endpoint, logging, label, service = createUnsupportedFrontendService(label)) {
       const { local, remote } = endpoint.createEndpointPair();
-      endpoint.exposeProxy(createUnsupportedFrontendService(label), local, logging.logger(`headless.${label}`));
+      endpoint.exposeProxy(service, local, logging.logger(`headless.${label}`));
       return endpoint.transfer(remote, [remote]);
     }
 
@@ -930,7 +950,7 @@
           electronEndpoint: exposeFrontendEndpoint(endpoint, logging, "electron"),
           mediaEndpoint: exposeFrontendEndpoint(endpoint, logging, "media"),
           notificationEndpoint: endpoint.transfer(notifRemote, [notifRemote]),
-          systemDialogEndpoint: exposeFrontendEndpoint(endpoint, logging, "systemDialog"),
+          systemDialogEndpoint: exposeFrontendEndpoint(endpoint, logging, "systemDialog", createSystemDialogService(options.onConnectionError)),
           webRtcEndpoint: exposeFrontendEndpoint(endpoint, logging, "webRtc"),
           systemInfo: {
             os: "linux",

@@ -24,6 +24,8 @@ import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
+import { sendSessionDownNotice } from "./session/sessionNotice.js";
+import { endRefusedSession } from "./session/sessionRefusal.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
@@ -146,7 +148,20 @@ async function main(): Promise<void> {
       config,
       logger,
       getIncomingText: () => incomingText,
-      getReconnectSupervisor: () => reconnectSupervisor
+      getReconnectSupervisor: () => reconnectSupervisor,
+      onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
+      onSessionRefused: (target, refusal) => {
+        void endRefusedSession({
+          target,
+          refusal,
+          reconnectSupervisor,
+          sessionManager,
+          managementRooms: managementRoomManager,
+          messenger,
+          commandPrefix: config.bridge.command_prefix,
+          logger
+        });
+      }
     });
 
     const sessionManager = new BridgeSessionManager({
@@ -165,6 +180,13 @@ async function main(): Promise<void> {
     reconnectSupervisor = new ReconnectSupervisor({
       reconnect: async ({ ownerMatrixUserId, loginId }) => {
         await sessionManager.reconnectSession(ownerMatrixUserId, loginId);
+      },
+      onGiveUp: (target) => {
+        void sendSessionDownNotice(
+          { target, sessionManager, managementRooms: managementRoomManager, messenger, logger },
+          "⚠️ Threema session stopped. Reconnecting failed too many times, so the bridge does not try it again. " +
+            "Ask your bridge administrator to restart the bridge. You do not have to pair again."
+        );
       },
       logger
     });
@@ -355,6 +377,28 @@ async function main(): Promise<void> {
       managementRooms: managementRoomManager
     });
 
+    // --- Worker environment ---
+    // Complete before the listener starts: a command can fork a worker from then on.
+    // The workers show this in the Threema app's list of linked devices.
+    process.env.BRIDGE_HOMESERVER_NAME = config.homeserver.domain;
+
+    // --- Prebuild the headless runtime artifact once (WI-9) ---
+    // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
+    // source. Best-effort: on failure, workers fall back to building per-process. Children
+    // inherit BRIDGE_RUNTIME_ARTIFACT via the forked env (ChildWorkerClient spreads process.env).
+    // The container image brings its own artifact, so nothing is written (or removed) there.
+    let runtimeArtifactDir: string | undefined;
+    try {
+      const artifactPath =
+        imageRuntimeArtifact ??
+        (await prebuildHeadlessRuntimeArtifact({ environment: config.threema.environment, logger }));
+      process.env.BRIDGE_RUNTIME_ARTIFACT = artifactPath;
+      runtimeArtifactDir = imageRuntimeArtifact === undefined ? path.dirname(artifactPath) : undefined;
+      logger.info({ artifactPath }, "Prebuilt headless runtime artifact for workers");
+    } catch (error) {
+      logger.warn({ err: error }, "Failed to prebuild runtime artifact; workers will build per-process");
+    }
+
     // --- Start AppService Bridge ---
     const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
 
@@ -392,23 +436,6 @@ async function main(): Promise<void> {
 
     // --- Ensure management bot profile (display name + avatar) ---
     await ensureBotProfile({ intentProvider: deferredIntentProvider, config, botUserId, logger });
-
-    // --- Prebuild the headless runtime artifact once (WI-9) ---
-    // Each forked worker then imports this prebuilt .mjs instead of re-bundling the vendor
-    // source. Best-effort: on failure, workers fall back to building per-process. Children
-    // inherit BRIDGE_RUNTIME_ARTIFACT via the forked env (ChildWorkerClient spreads process.env).
-    // The container image brings its own artifact, so nothing is written (or removed) there.
-    let runtimeArtifactDir: string | undefined;
-    try {
-      const artifactPath =
-        imageRuntimeArtifact ??
-        (await prebuildHeadlessRuntimeArtifact({ environment: config.threema.environment, logger }));
-      process.env.BRIDGE_RUNTIME_ARTIFACT = artifactPath;
-      runtimeArtifactDir = imageRuntimeArtifact === undefined ? path.dirname(artifactPath) : undefined;
-      logger.info({ artifactPath }, "Prebuilt headless runtime artifact for workers");
-    } catch (error) {
-      logger.warn({ err: error }, "Failed to prebuild runtime artifact; workers will build per-process");
-    }
 
     // --- Restore stored sessions ---
     // Each session start also kicks off that login's offline-message backfill (onSessionStarting).
