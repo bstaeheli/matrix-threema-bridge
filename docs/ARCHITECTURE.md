@@ -503,8 +503,11 @@ conversation tag distinguishes them (`contact-<identity>` vs `group-<creator>-<h
 (@alice:example.org, group-ECHOECHO-fd59…)        -> !room3:example.org  (group)
 ```
 
-Room mappings always include the Matrix owner user ID. Group rooms currently contain the owner, the
-bridge bot, and the ghost(s) of the message sender(s); full group membership sync is on the roadmap.
+Room mappings always include the Matrix owner user ID. Group rooms contain the owner, the bridge bot,
+and the ghosts of all current group members. Each incoming group message carries the group's name,
+picture and members, and `ThreemaIncomingTextRouter` applies the changes: it invites new members and
+removes those who left. The last known members are only kept in memory, so a member who leaves is not
+removed if the bridge restarts before the next message in the group.
 
 ## Storage Model
 

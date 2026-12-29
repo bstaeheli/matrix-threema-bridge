@@ -10,10 +10,14 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 | ------------------------------------------- | :--------------: | :--------------: |
 | Text messages                               |        ✅        |        ✅        |
 | Images, video, audio, files (with captions) |        ✅        |        ✅        |
+| Replies (quotes)                            |        ✅        |        ✅        |
+| Edits and deletions of messages             |        ✅        |       ✅⁴        |
 | Reactions                                   |        ✅        |       ✅³        |
 | Read receipts                               |        ✅        |       ✅³        |
 | 1:1 chats                                   |        ✅        |        ✅        |
 | Group chats                                 |        ✅        |        ✅        |
+| Contact names and pictures                  |        —         |       ✅⁵        |
+| Group names, pictures and members           |        —         |       ✅⁵        |
 | Backfill of messages missed while offline¹  |        —         |        ✅        |
 | Own reactions/reads made on the Threema app |        —         |       ✅²        |
 | Own messages sent on the Threema app⁴       |        —         |       ✅²        |
@@ -29,26 +33,38 @@ With it enabled, a reaction, read, or message done on your Threema phone is mirr
 under your own account, and you are auto-joined into portals/spaces instead of only invited.
 
 ³ Sent by your contacts. Your own reactions and reads made in the Threema app are only mirrored
-into Matrix with double puppeting enabled — see note ².
+into Matrix with double puppeting enabled — see note ². Read receipts of your contacts are bridged in
+1:1 chats only.
 
 ⁴ Text and media (images/video/audio/files), 1:1 and groups — mirrored as **create** only.
 Editing or deleting a message you sent from the Threema app is not yet mirrored (separate
 follow-up); edits/deletes of messages sent *through* the bridge already work in both directions.
+
+⁵ Updated with the next message from the contact, or from anyone in the group. Two changes are missed:
+a contact who removes their picture keeps the old one in Matrix, and a member who leaves the group stays
+in the room if the bridge restarts before the next message in that group.
 
 ## Platform
 
 - **Multi-user** — each Matrix user links their own Threema identity as a secondary
   device; sessions are isolated per user (process-per-login model).
 - **Management commands** — `pair`, `status`, `stop-pairing`, `unpair`, `repair-rooms`,
-  `help` (see the [User Guide](USER_GUIDE.md)).
+  `reset-portal`, `help` (see the [User Guide](USER_GUIDE.md)).
 - **Persistent storage** — PostgreSQL (production) or SQLite (development).
 - **Resilient sessions** — auto-restart on connection errors; clean shutdown.
 - **Production Docker image** and CI pipeline.
 
 ## Not yet implemented
 
-Avatar sync · full group membership sync · typing notifications · Matrix end-to-bridge
-encryption · editing/deleting the owner's own Threema-app-sent messages (see note ⁴ above).
+- Typing notifications ([#6](https://github.com/bstaeheli/matrix-threema-bridge/issues/6))
+- Matrix end-to-bridge encryption ([#8](https://github.com/bstaeheli/matrix-threema-bridge/issues/8))
+- Starting a new 1:1 chat from Matrix ([#9](https://github.com/bstaeheli/matrix-threema-bridge/issues/9))
+- Edits and deletions that you make in the Threema app, see note ⁴
+  ([#87](https://github.com/bstaeheli/matrix-threema-bridge/issues/87))
+- From Matrix to Threema: locations ([#74](https://github.com/bstaeheli/matrix-threema-bridge/issues/74)),
+  `/me` messages ([#75](https://github.com/bstaeheli/matrix-threema-bridge/issues/75)), notices
+  ([#76](https://github.com/bstaeheli/matrix-threema-bridge/issues/76)) and stickers
+  ([#77](https://github.com/bstaeheli/matrix-threema-bridge/issues/77))
 
 ## Known limitations
 

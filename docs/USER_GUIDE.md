@@ -60,6 +60,7 @@ Send these in the management room (your DM with `@threemabot`). The default pref
 | `!threema stop-pairing`| Cancel an in-progress pairing.                                  |
 | `!threema unpair`      | Unlink your Threema account and stop bridging.                  |
 | `!threema repair-rooms`| Recreate/repair your portal rooms.                              |
+| `!threema reset-portal`| Send it in a portal room: ends the bridging of this room. The next message from Threema opens a new one; until then you cannot write to that chat from Matrix. |
 
 ## Important to know
 
