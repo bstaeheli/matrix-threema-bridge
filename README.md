@@ -21,6 +21,7 @@ to or read on your own phone appears in Matrix only with
 - **[Architecture](./docs/ARCHITECTURE.md)** · **[Development](./docs/DEVELOPMENT.md)** ·
   **[Releasing](./docs/RELEASING.md)** · **[Project guidelines](./AGENTS.md)** — for
   developers.
+- **[Security policy](./SECURITY.md)** — how to report a vulnerability.
 - **[License](./LICENSE.md)** (AGPL-3.0).
 
 The roadmap lives in the
