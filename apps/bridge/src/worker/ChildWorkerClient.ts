@@ -161,6 +161,8 @@ export interface ChildWorkerClientOptions {
   readonly onConnectionError?: (error: Error) => void;
   /** Management command prefix for messages to the user. Default `!threema`. */
   readonly commandPrefix?: string;
+  /** True while the bridge tries on its own to bring this session up again. Only for messages to the user. */
+  readonly isReconnecting?: () => boolean;
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
   readonly pairingTimeoutMs?: number;
@@ -236,6 +238,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #commandPrefix: string;
+  readonly #isReconnecting: () => boolean;
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
   readonly #pairingTimeoutMs: number;
@@ -270,6 +273,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
     this.#commandPrefix = options.commandPrefix ?? "!threema";
+    this.#isReconnecting = options.isReconnecting ?? (() => false);
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
@@ -819,7 +823,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     // Shown to the user in the room of the message that could not be sent.
     const status = `\`${this.#commandPrefix} status\``;
     return new UserFacingError(
-      this.#child === undefined
+      this.#child === undefined && !this.#isReconnecting()
         ? `Your Threema session is not active. Send ${status} to see why.`
         : `Your Threema session is still starting. Please try this again once ${status} says "Connected".`
     );

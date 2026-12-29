@@ -10,7 +10,7 @@ import type {
   IncomingThreemaMessageEvent,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
-import { HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
+import { describeError, HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
 import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
 
 /** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
@@ -326,7 +326,10 @@ class LoginDelivery {
       if (this.#missing.delete(messageId)) await this.#saveAnchor();
     } catch (err) {
       const { loginId } = this.#login;
-      this.#logger.error({ err, loginId, messageId }, "Sending a Threema message to Matrix failed; it is repeated");
+      this.#logger.error(
+        { ...describeError(err), loginId, messageId },
+        "Sending a Threema message to Matrix failed; it is repeated"
+      );
       const missing = this.#addMissing(message, describeSender(message));
       missing.downloading = false;
       if (wasRefused(err)) this.#countAttempt(missing);
@@ -505,7 +508,10 @@ class LoginDelivery {
         const missing = this.#addMissing(candidate, from);
         missing.downloading = false;
         failures.push({ messageId, missing, err });
-        this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Sending a missing message failed");
+        this.#logger.error(
+          { ...describeError(err), loginId: this.#login.loginId, messageId },
+          "Sending a missing message failed"
+        );
         // Later messages must not overtake this one while the homeserver is away. But if only this
         // message gets no answer (for example a file a proxy cuts off), it must not block them forever.
         if (!gotNoAnswer(err)) continue;

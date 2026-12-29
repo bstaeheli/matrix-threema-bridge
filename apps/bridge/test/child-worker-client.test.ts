@@ -1005,3 +1005,12 @@ void test("nothing is sent to a worker that is still loading, and it can be ende
   await rejected;
   await assert.rejects(client.sendTextMessage({ conversationId, text: "late" }), /session is not active/);
 });
+
+void test("between two attempts to start, a message is answered like during one", async () => {
+  let reconnecting = true;
+  const { client } = makeClient({ isReconnecting: () => reconnecting });
+  const send = () => client.sendTextMessage({ conversationId: "contact-TESTID01", text: "early" });
+  await assert.rejects(send(), /still starting\. Please try this again once `!threema status` says "Connected"/);
+  reconnecting = false;
+  await assert.rejects(send(), /not active\. Send `!threema status` to see why/);
+});

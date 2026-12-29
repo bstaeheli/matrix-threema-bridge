@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { AppServiceRegistration, Bridge, Logger as LibraryLogger } from "matrix-appservice-bridge";
+import { describeError } from "../src/matrix/homeserverErrors.js";
 import { forwardLibraryLog } from "../src/matrix/libraryLog.js";
 
 void test("only real problems of the Matrix library get into the log of the bridge", async (t) => {
@@ -39,11 +40,12 @@ void test("only real problems of the Matrix library get into the log of the brid
   await bridge.initialise();
   t.after(() => bridge.close());
   const client = bridge.getIntent().matrixClient;
+  let thrown: unknown;
   /** Lines that one request gives. */
   const request = async (status: number, body: object | string) => {
     answer = [status, typeof body === "string" ? body : JSON.stringify(body)];
     log.length = 0;
-    await client.getEvent("!room:x", "$event").catch(() => {});
+    await client.getEvent("!room:x", "$event").catch((err: unknown) => (thrown = err));
     return log.map(({ level, module, text }) => `${level} ${module} ${text}`).join("\n");
   };
 
@@ -54,7 +56,9 @@ void test("only real problems of the Matrix library get into the log of the brid
     await request(401, { errcode: "M_UNKNOWN_TOKEN", error: "x" }),
     /^error MatrixHttpClient .*M_UNKNOWN_TOKEN/
   );
+  assert.ok("err" in describeError(thrown), "a Matrix answer keeps its details");
   assert.match(await request(502, "Bad Gateway secret-token"), /Bad Gateway <redacted>/);
+  assert.deepEqual(describeError(thrown), { reason: "HTTP 502" });
 
   // At the start, whenHomeserverReachable reports the connection, but a Matrix answer stays visible.
   reachable = false;
@@ -64,7 +68,12 @@ void test("only real problems of the Matrix library get into the log of the brid
   await new Promise((resolve) => server.close(resolve));
   assert.equal(await request(0, ""), "");
   reachable = true;
-  assert.match(await request(0, ""), /ECONNREFUSED/);
+  const refused = await request(0, "");
+  assert.match(refused, /ECONNREFUSED/);
+  assert.doesNotMatch(refused, /\n\s+at /, "without the stack of the library");
+  assert.deepEqual(describeError(thrown), { reason: "ECONNREFUSED" });
+  const bug = new TypeError("x is undefined");
+  assert.deepEqual(describeError(bug), { err: bug }, "other errors keep their stack");
 
   new LibraryLogger("bridge").warn("Rejected an edit", { room: "!room:x" });
   assert.deepEqual(log.at(-1), { level: "warn", module: "bridge", text: 'Rejected an edit {"room":"!room:x"}' });

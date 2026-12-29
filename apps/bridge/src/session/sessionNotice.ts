@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { ManagementMessenger } from "../management/ManagementCommandHandler.js";
+import { describeError } from "../matrix/homeserverErrors.js";
 import type { ManagementRoomManager } from "../matrix/ManagementRoomManager.js";
 import type { BridgeSessionManager } from "./BridgeSessionManager.js";
 import type { ReconnectTarget } from "./ReconnectSupervisor.js";
@@ -32,7 +33,10 @@ export async function sendSessionDownNotice(options: SessionNoticeOptions, body:
       await options.messenger.sendNotice(roomId, body);
       return;
     } catch (err) {
-      options.logger.error({ err, loginId, attempt }, "Could not report the end of a Threema session");
+      options.logger.error(
+        { ...describeError(err), loginId, attempt },
+        "Could not report the end of a Threema session"
+      );
       if (attempt >= MAX_ATTEMPTS) return;
     }
     await sleep(options.retryDelayMs ?? 60_000, undefined, { ref: false });
