@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { BridgeStateStore } from "../storage/bridge-state.js";
 import type { BackfillMessageMedia } from "../threema/ThreemaBridgeClient.js";
+import { HomeserverUnavailableError, wasRefused } from "./homeserverErrors.js";
 
 /**
  * Up to v0.7.2, the bridge logged in as each owner and stored the access token in `bridge_state` under this
@@ -12,6 +13,10 @@ const STORED_TOKEN_LOGIN_ID = "-";
 
 /** For the requests that are not part of the bridging itself. */
 const CHECK_TIMEOUT_MS = 10_000;
+/** The next event of the owner waits for the answer, so a homeserver that never answers must not block it. */
+const SEND_TIMEOUT_MS = 60_000;
+/** The same for files, which can take long. */
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * Content key that marks what the bridge sent as an owner, so that it is not taken for something new when
@@ -26,26 +31,47 @@ export interface MirroredMarker {
   readonly roomId: string;
   /** Only for messages. */
   readonly threemaMessageId?: string;
+  /**
+   * Only for messages: different for each request that sends one. Two events with the same value are a message
+   * and its copy. With different values, the bridge sent the message twice.
+   */
+  readonly sendId?: string;
 }
 
 function markMirrored(marker: MirroredMarker): Record<string, unknown> {
   return {
-    [MIRRORED_KEY]: { source: marker.source, room_id: marker.roomId, threema_message_id: marker.threemaMessageId }
+    [MIRRORED_KEY]: {
+      source: marker.source,
+      room_id: marker.roomId,
+      threema_message_id: marker.threemaMessageId,
+      send_id: marker.sendId
+    }
   };
 }
 
 export function mirroredMarkerFrom(content: Record<string, unknown>): MirroredMarker | undefined {
   const marker = content[MIRRORED_KEY];
   if (typeof marker !== "object" || marker === null) return undefined;
-  const { source, room_id: roomId, threema_message_id: threemaMessageId } = marker as Record<string, unknown>;
+  const {
+    source,
+    room_id: roomId,
+    threema_message_id: threemaMessageId,
+    send_id: sendId
+  } = marker as Record<string, unknown>;
   if (typeof source !== "string" || typeof roomId !== "string") return undefined;
-  return { source, roomId, ...(typeof threemaMessageId === "string" && { threemaMessageId }) };
+  return {
+    source,
+    roomId,
+    ...(typeof threemaMessageId === "string" && { threemaMessageId }),
+    ...(typeof sendId === "string" && { sendId })
+  };
 }
 
 /** Minimal fetch surface so tests can inject a recording fake. */
 export interface FetchResponseLike {
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: { get(name: string): string | null };
   json(): Promise<unknown>;
 }
 
@@ -104,7 +130,8 @@ const REMEMBER_READ_RECEIPTS_MS = 60 * 60 * 1000;
  * Appservice double puppeting (#26): client API calls as an owner, with the `as_token` of a dedicated
  * AppService and the `user_id` parameter. With `rate_limited: false` in its registration, the message limit
  * of the homeserver does not apply, unlike with an access token of the owner (#125). Everything is
- * best-effort: any failure degrades to single-puppet behavior (callers no-op on undefined).
+ * best-effort: any failure degrades to single-puppet behavior (callers no-op on undefined). Messages, reactions
+ * and redactions throw a {@link HomeserverUnavailableError} if it is worth sending them again.
  *
  * Before the first action of an owner, the bridge asks the homeserver whether it accepts the token for them.
  * If not, the owner is told once, and the next action asks again. The token is only ever sent in the
@@ -118,6 +145,8 @@ export class DoublePuppetService {
   readonly #state: BridgeStateStore;
   readonly #logger: Logger | undefined;
   readonly #fetch: FetchLike;
+  /** Content URIs, so that repeating a message does not upload its file again. */
+  readonly #uploaded = new WeakMap<BackfillMessageMedia, string>();
   /** Owners the homeserver lets the bridge act as. */
   readonly #accepted = new Set<string>();
   /** Owners who know that the homeserver refuses it. */
@@ -144,9 +173,13 @@ export class DoublePuppetService {
   /** Asks the homeserver whether the bridge can act as this owner. */
   public async stateFor(ownerMatrixUserId: string): Promise<DoublePuppetState> {
     if (!this.#enabled) return "disabled";
+    return (await this.#check(ownerMatrixUserId)) === "accepted" ? "enabled" : "failed";
+  }
+
+  async #check(ownerMatrixUserId: string): Promise<"accepted" | "refused" | "no-answer"> {
     this.#accepted.delete(ownerMatrixUserId);
     try {
-      const response = await this.#send(ownerMatrixUserId, "GET", "client", "/account/whoami", undefined, {
+      const response = await this.#fetchAs(ownerMatrixUserId, "GET", "client", "/account/whoami", undefined, {
         signal: AbortSignal.timeout(CHECK_TIMEOUT_MS)
       });
       const { user_id: userId, errcode } = ((await response.json().catch(() => undefined)) ?? {}) as {
@@ -156,7 +189,7 @@ export class DoublePuppetService {
       if (response.ok && userId === ownerMatrixUserId) {
         this.#accepted.add(ownerMatrixUserId);
         this.#notified.delete(ownerMatrixUserId);
-        return "enabled";
+        return "accepted";
       }
       this.#logger?.warn(
         { ownerMatrixUserId, status: response.status, errcode },
@@ -165,11 +198,12 @@ export class DoublePuppetService {
       // Without an errcode, the answer is not from the homeserver, but from a proxy in front of it.
       if (response.ok || ((response.status === 401 || response.status === 403) && errcode !== undefined)) {
         void this.#notifyRefused(ownerMatrixUserId, response.status);
+        return "refused";
       }
     } catch (error) {
       this.#logger?.warn({ ownerMatrixUserId, ...describeError(error) }, "Double-puppet check errored");
     }
-    return "failed";
+    return "no-answer";
   }
 
   /**
@@ -231,14 +265,17 @@ export class DoublePuppetService {
     return this.#sentReadReceipts.has(`${ownerMatrixUserId}|${eventId}`);
   }
 
-  /** Send an m.reaction annotation as the owner. Returns the event id, or undefined on failure/disabled. */
+  /**
+   * Send an m.reaction annotation as the owner. Returns the event id, or undefined if it was refused or this is
+   * disabled. The event id is missing if the reaction is already there: its echo brings it.
+   */
   public async sendReactionAsOwner(
     ownerMatrixUserId: string,
     roomId: string,
     targetEventId: string,
     emoji: string
-  ): Promise<{ readonly matrixEventId: string } | undefined> {
-    const result = await this.#request(
+  ): Promise<{ readonly matrixEventId?: string } | undefined> {
+    const result = await this.#send(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -251,12 +288,12 @@ export class DoublePuppetService {
         }
       }
     );
-    return matrixEventIdOf(result);
+    return result === undefined ? undefined : (matrixEventIdOf(result) ?? {});
   }
 
-  /** Redact an event the owner sent (withdraw a mirrored reaction). Best-effort. */
+  /** Redact an event the owner sent (withdraw a mirrored reaction). */
   public async redactAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void> {
-    await this.#request(
+    await this.#send(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -290,12 +327,12 @@ export class DoublePuppetService {
     const content: Record<string, unknown> = {
       msgtype: "m.text",
       body: options.text,
-      ...markMirrored({ source: this.#botUserId, roomId, threemaMessageId })
+      ...markMirrored({ source: this.#botUserId, roomId, threemaMessageId, sendId: randomUUID() })
     };
     if (options.inReplyToEventId !== undefined) {
       content["m.relates_to"] = { "m.in_reply_to": { event_id: options.inReplyToEventId } };
     }
-    const result = await this.#request(
+    const result = await this.#send(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -320,15 +357,19 @@ export class DoublePuppetService {
     threemaMessageId: string
   ): Promise<{ readonly matrixEventId: string } | undefined> {
     const filename = media.fileName ?? `threema-media.${media.mimeType.split("/")[1] ?? "bin"}`;
-    const uploaded = await this.#request(
-      ownerMatrixUserId,
-      "POST",
-      "media",
-      `/upload?filename=${encodeURIComponent(filename)}`,
-      { kind: "bytes", bytes: media.bytes, contentType: media.mimeType }
-    );
-    const contentUri = (uploaded as { readonly content_uri?: string } | undefined)?.content_uri;
-    if (typeof contentUri !== "string") return undefined;
+    let contentUri = this.#uploaded.get(media);
+    if (contentUri === undefined) {
+      const uploaded = await this.#send(
+        ownerMatrixUserId,
+        "POST",
+        "media",
+        `/upload?filename=${encodeURIComponent(filename)}`,
+        { kind: "bytes", bytes: media.bytes, contentType: media.mimeType }
+      );
+      contentUri = (uploaded as { readonly content_uri?: string } | undefined)?.content_uri;
+      if (typeof contentUri !== "string") return undefined;
+      this.#uploaded.set(media, contentUri);
+    }
 
     const msgtype = mediaMsgtype(media.type, media.mimeType);
     // Matrix spec 1.10: if caption is present, body = caption and filename = actual file name.
@@ -338,12 +379,12 @@ export class DoublePuppetService {
       body,
       url: contentUri,
       info: { mimetype: media.mimeType, size: media.bytes.length },
-      ...markMirrored({ source: this.#botUserId, roomId, threemaMessageId })
+      ...markMirrored({ source: this.#botUserId, roomId, threemaMessageId, sendId: randomUUID() })
     };
     if (media.caption !== undefined && media.fileName !== undefined) {
       content["filename"] = media.fileName;
     }
-    const result = await this.#request(
+    const result = await this.#send(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -353,11 +394,43 @@ export class DoublePuppetService {
     return matrixEventIdOf(result);
   }
 
+  /** The marker of an event that the owner can read. Fails if it cannot be read. */
+  public async getMirroredMarker(
+    ownerMatrixUserId: string,
+    roomId: string,
+    eventId: string
+  ): Promise<MirroredMarker | undefined> {
+    const response = await this.#fetchAs(
+      ownerMatrixUserId,
+      "GET",
+      "client",
+      `/rooms/${encodeURIComponent(roomId)}/event/${encodeURIComponent(eventId)}`,
+      undefined,
+      { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) }
+    );
+    if (!response.ok) throw new HomeserverUnavailableError(`status ${response.status}`);
+    const { content } = (await response.json()) as { readonly content?: Record<string, unknown> };
+    return mirroredMarkerFrom(content ?? {});
+  }
+
+  /** {@link #send} for what is not worth repeating: undefined on any failure. */
+  async #request(...request: [string, string, "client" | "media", string, RequestBody]): Promise<unknown> {
+    try {
+      return await this.#send(...request);
+    } catch (error) {
+      this.#logger?.warn(
+        { ownerMatrixUserId: request[0], reason: error instanceof Error ? error.message : undefined },
+        "Matrix request as the owner failed; skipping owner attribution"
+      );
+      return undefined;
+    }
+  }
+
   /**
-   * Request as the owner against `/_matrix/{client,media}/v3`. Returns the response JSON, or undefined on
-   * any failure (single-puppet fallback).
+   * Request as the owner against `/_matrix/{client,media}/v3`. Returns the response JSON, or undefined if the
+   * homeserver refused it (single-puppet fallback). Throws a {@link HomeserverUnavailableError} otherwise.
    */
-  async #request(
+  async #send(
     ownerMatrixUserId: string,
     method: string,
     apiBase: "client" | "media",
@@ -365,33 +438,42 @@ export class DoublePuppetService {
     body: RequestBody
   ): Promise<unknown> {
     if (!this.#enabled) return undefined;
-    if (!this.#accepted.has(ownerMatrixUserId) && (await this.stateFor(ownerMatrixUserId)) !== "enabled") {
-      return undefined;
+    if (!this.#accepted.has(ownerMatrixUserId)) {
+      const state = await this.#check(ownerMatrixUserId);
+      if (state === "no-answer") throw new HomeserverUnavailableError("it did not confirm the owner");
+      if (state === "refused") return undefined;
     }
+    let response: FetchResponseLike;
     try {
-      const response = await this.#send(ownerMatrixUserId, method, apiBase, path, body);
-      if (!response.ok) {
-        // Status + errcode only — never echo headers or bodies (they could carry a token).
-        this.#logger?.warn(
-          { ownerMatrixUserId, status: response.status, errcode: await errcodeOf(response) },
-          "Matrix request as the owner failed; skipping owner attribution"
-        );
-        // Only this room, or the owner altogether?
-        if (response.status === 401 || response.status === 403) await this.stateFor(ownerMatrixUserId);
-        return undefined;
-      }
-      return await response.json().catch(() => ({}));
+      response = await this.#fetchAs(ownerMatrixUserId, method, apiBase, path, body, {
+        signal: AbortSignal.timeout(apiBase === "media" ? UPLOAD_TIMEOUT_MS : SEND_TIMEOUT_MS)
+      });
     } catch (error) {
-      this.#logger?.warn(
-        { ownerMatrixUserId, ...describeError(error) },
-        "Matrix request as the owner errored; skipping owner attribution"
-      );
-      return undefined;
+      const { errName, errCode } = describeError(error);
+      throw new HomeserverUnavailableError(`${errName} ${String(errCode)}`);
     }
+    if (response.ok) return await response.json().catch(() => ({}));
+
+    const { status } = response;
+    const { errcode, retryAfterMs } = await errorOf(response);
+    // A repeated request whose first answer was lost, or the owner reacted in Matrix too.
+    if (errcode === "M_DUPLICATE_ANNOTATION") return {};
+    const unauthorized = status === 401 && errcode !== undefined;
+    if (!unauthorized && !wasRefused({ statusCode: status, errcode })) {
+      throw new HomeserverUnavailableError(`status ${status} ${errcode ?? ""}`.trim(), retryAfterMs);
+    }
+    // Status + errcode only — never echo headers or bodies (they could carry a token).
+    this.#logger?.warn(
+      { ownerMatrixUserId, status, errcode },
+      "Homeserver refused a request as the owner; skipping owner attribution"
+    );
+    // Only this room, or the owner altogether?
+    if (status === 401 || status === 403) await this.#check(ownerMatrixUserId);
+    return undefined;
   }
 
   /** The only place that acts as an owner: the as_token can act as anybody, `user_id` decides as whom. */
-  #send(
+  #fetchAs(
     ownerMatrixUserId: string,
     method: string,
     apiBase: "client" | "media",
@@ -439,12 +521,21 @@ function transactionId(threemaMessageId: string): string {
 }
 
 async function errcodeOf(response: FetchResponseLike): Promise<string | undefined> {
-  try {
-    const body = (await response.json()) as { readonly errcode?: string };
-    return typeof body.errcode === "string" ? body.errcode : undefined;
-  } catch {
-    return undefined;
-  }
+  return (await errorOf(response)).errcode;
+}
+
+async function errorOf(
+  response: FetchResponseLike
+): Promise<{ readonly errcode?: string; readonly retryAfterMs?: number }> {
+  const body = ((await response.json().catch(() => undefined)) ?? {}) as Record<string, unknown>;
+  const { errcode, retry_after_ms: fromBody } = body;
+  // Newer versions of the specification use the header; it can also be a date, which is not worth it here.
+  const fromHeader = Number(response.headers?.get("retry-after") ?? NaN) * 1000;
+  const retryAfterMs = Number.isFinite(fromHeader) ? fromHeader : fromBody;
+  return {
+    ...(typeof errcode === "string" && { errcode }),
+    ...(typeof retryAfterMs === "number" && { retryAfterMs })
+  };
 }
 
 function matrixEventIdOf(result: unknown): { readonly matrixEventId: string } | undefined {

@@ -35,6 +35,7 @@ import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
 import { sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession } from "./session/sessionRefusal.js";
 import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
+import { OwnEventQueue } from "./session/OwnEventQueue.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
@@ -173,11 +174,14 @@ async function main(): Promise<void> {
       }
     });
 
+    const ownEvents = new OwnEventQueue({ logger, notifyOwner });
+
     const clientFactory = createClientFactory({
       config,
       logger,
       getIncomingText: () => incomingText,
       contactMessages,
+      ownEvents,
       getReconnectSupervisor: () => reconnectSupervisor,
       onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
       onSessionRefused: (target, refusal) => {
@@ -371,6 +375,8 @@ async function main(): Promise<void> {
       clients: sessionManager,
       events: eventStore,
       reactions: reactionStore,
+      getMirroredMarker: (ownerMatrixUserId, roomId, eventId) =>
+        doublePuppet.getMirroredMarker(ownerMatrixUserId, roomId, eventId),
       holdReadReceipt: (login, conversationId) => contactMessages.holdReadReceipt(login, conversationId),
       ownThreemaIdentity: async (loginId) => (await userLoginStore.getUserLogin(loginId))?.ownThreemaIdentity,
       downloadMatrixContent: async (mxcUrl) => {
@@ -528,6 +534,7 @@ async function main(): Promise<void> {
       database,
       sessionManager,
       reconnectSupervisor,
+      ownEvents,
       runtimeArtifactDir: () => runtimeArtifactDir
     });
 

@@ -492,9 +492,36 @@ access token in `bridge_state`. With such a token, the message limit of the home
 and bursts of own messages were lost
 ([#125](https://github.com/bstaeheli/matrix-threema-bridge/issues/125)). Requests with the `as_token` are not
 limited if the registration contains `rate_limited: false`. At startup, the bridge logs out the stored tokens
-and deletes them. An older version simply logs in again. Synapse remembers the transaction IDs of
-appservice requests in memory only, so a request that is repeated after a restart of Synapse creates a
-second event, unless the echo of the first one has stored the mapping by then.
+and deletes them. An older version simply logs in again. If the homeserver is not reachable then, the tokens
+stay valid until the next start of the bridge.
+
+**Repeating own messages and reactions.** `OwnEventQueue` sends them one after the other per owner. After a
+server or connection error, a 429 or a timeout (60 s, 5 min for a file), it repeats a request after 1 s, 2 s and
+so on up to 60 s, or after the pause the homeserver asks for. An event is dropped 10 min after it arrived (but
+never without an attempt), or at once if 100 events of this owner are waiting. Files wait in the memory of the
+bridge process, which serves all users, so during an outage a new file is also dropped if the waiting files would
+exceed 100 MB for this owner or 200 MB altogether. A single larger file is accepted if no other one is waiting.
+A file is uploaded only once, however often its message is repeated. The owner gets one notice for all
+dropped events of an outage as soon as events can be sent again. The queue exists in memory only: unlike contacts'
+messages, own events that are waiting when the bridge stops are lost. Own read receipts are not repeated.
+
+A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
+`ContactMessageDelivery.catchUp` tries the missing messages of that chat. If the homeserver does not take them
+because it is unavailable, the own event waits in its queue, within the limits above. It does not wait for a message
+that Matrix refuses: the answer is then sent without the reply link, and the reaction is not sent.
+
+Repeating normally leaves no duplicates: the transaction ID of a message comes from its Threema ID, the echo
+stores the mapping, and the homeserver refuses a second equal reaction. But Synapse remembers the transaction IDs
+of appservice requests in memory only. If the answer to a send is lost and Synapse restarts before the bridge
+gets the event, the message appears twice in Matrix. The second event must not go to the contact as a message of
+the owner. So the marker of each sent message contains a random `send_id`: if a marked event arrives for a Threema
+message that already has another event, `acceptMirrored` reads that event and compares. A different `send_id` means
+that the bridge sent the message twice, the same one that the owner copied it, which is sent to the contact. If
+the event cannot be read, it counts as a copy, so that nothing the owner writes is lost. The exceptions are a
+copy of the duplicate itself in the same chat and an edit of the duplicate: neither is sent, and there is no notice.
+
+If the answer to a reaction is lost, the bridge learns its event ID only from the echo. If the owner withdraws the
+reaction in the Threema app before the echo arrives, it stays in Matrix.
 
 **Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
 itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed

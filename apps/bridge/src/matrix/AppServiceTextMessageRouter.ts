@@ -54,6 +54,12 @@ export interface AppServiceTextMessageRouterOptions {
   readonly reactions?: ReactionStore;
   /** The Threema identity of a login, to find the reactions of its owner. */
   readonly ownThreemaIdentity?: (loginId: string) => Promise<string | undefined>;
+  /** The marker of an event of a double-puppeted owner; fails if the event cannot be read. */
+  readonly getMirroredMarker?: (
+    ownerMatrixUserId: string,
+    roomId: string,
+    eventId: string
+  ) => Promise<MirroredMarker | undefined>;
   /** True if a read receipt must wait, as a message of this conversation is not in Matrix yet. */
   readonly holdReadReceipt?: (
     login: Pick<Portal, "ownerMatrixUserId" | "loginId">,
@@ -179,6 +185,7 @@ export class AppServiceTextMessageRouter {
   readonly #events: BridgeEventStore;
   readonly #reactions: ReactionStore;
   readonly #ownThreemaIdentity: NonNullable<AppServiceTextMessageRouterOptions["ownThreemaIdentity"]>;
+  readonly #getMirroredMarker: AppServiceTextMessageRouterOptions["getMirroredMarker"];
   readonly #holdReadReceipt: NonNullable<AppServiceTextMessageRouterOptions["holdReadReceipt"]>;
   readonly #downloadMatrixContent:
     ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
@@ -192,6 +199,7 @@ export class AppServiceTextMessageRouter {
     this.#events = options.events;
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#ownThreemaIdentity = options.ownThreemaIdentity ?? (() => Promise.resolve(undefined));
+    this.#getMirroredMarker = options.getMirroredMarker;
     this.#holdReadReceipt = options.holdReadReceipt ?? (() => false);
     this.#downloadMatrixContent = options.downloadMatrixContent;
     this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
@@ -205,7 +213,7 @@ export class AppServiceTextMessageRouter {
    * content decides, and the mapping is stored here if it is still missing.
    *
    * False for a copy of the marker in something that the owner sent: a forwarded message is in another room,
-   * or its Threema message already belongs to another event.
+   * or its Threema message already belongs to another event, see {@link #isSecondSend}.
    */
   public async acceptMirrored(event: MirroredMatrixEvent): Promise<boolean> {
     const { mirrored, eventId, roomId, sender } = event;
@@ -238,9 +246,42 @@ export class AppServiceTextMessageRouter {
       );
       return true;
     }
-    return (
+    if (
       (await this.#events.getThreemaMessageIdForMatrixEvent(ownerMatrixUserId, loginId, eventId)) === threemaMessageId
+    ) {
+      return true;
+    }
+    return await this.#isSecondSend(portal, mirrored);
+  }
+
+  /**
+   * The Threema message already belongs to another event. If the answer to a send is lost and the homeserver
+   * then restarts, it does not recognise the repeated request, and the bridge creates a second event. That must
+   * not go to the contact, a copy that the owner made must. A copy has the send ID of the first event.
+   *
+   * ponytail: a copy of such a second event in the same room counts as a second send too, so it does not reach
+   * the contact. To tell them apart, the send IDs of second events would have to be stored.
+   */
+  async #isSecondSend(portal: Portal, { threemaMessageId, sendId }: MirroredMarker): Promise<boolean> {
+    if (sendId === undefined || threemaMessageId === undefined || this.#getMirroredMarker === undefined) return false;
+    const { ownerMatrixUserId, loginId, matrixRoomId } = portal;
+    const firstEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+      ownerMatrixUserId,
+      loginId,
+      threemaMessageId
     );
+    if (firstEventId === undefined) return false;
+    let first: MirroredMarker | undefined;
+    try {
+      first = await this.#getMirroredMarker(ownerMatrixUserId, matrixRoomId, firstEventId);
+    } catch (err) {
+      this.#logger?.warn({ err, loginId, threemaMessageId }, "Could not tell a second send from a copy; sending it");
+      return false;
+    }
+    // Without a marker, the first event was redacted.
+    if (first === undefined || first.sendId === sendId) return false;
+    this.#logger?.warn({ loginId, threemaMessageId }, "Own Threema message is in Matrix twice; not sent to Threema");
+    return true;
   }
 
   async #attachMirroredReaction({ ownerMatrixUserId, loginId }: Portal, event: MirroredMatrixEvent): Promise<void> {
