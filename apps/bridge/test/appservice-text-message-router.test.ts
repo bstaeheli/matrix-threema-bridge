@@ -699,6 +699,7 @@ interface OutgoingReactionFixture {
   client: FakeTextClient;
   reactions: InMemoryReactionStore;
   events: InMemoryBridgeEventStore;
+  readonly portals: InMemoryPortalStore;
 }
 
 async function outgoingReactionFixture(): Promise<OutgoingReactionFixture> {
@@ -724,7 +725,7 @@ async function outgoingReactionFixture(): Promise<OutgoingReactionFixture> {
     threemaMessageId: "tmid-1"
   });
   const router = new AppServiceTextMessageRouter({ clients, events, portals, reactions });
-  return { router, client, reactions, events };
+  return { router, client, reactions, events, portals };
 }
 
 void test("routes a Matrix reaction to a Threema apply on the annotated message", async () => {
@@ -872,6 +873,25 @@ void test("a Matrix read receipt from the owner marks the Threema conversation r
 
   assert.equal(routed.handled, true);
   assert.deepEqual(client.markedRead, [{ conversationId: "ECHOECHO" }]);
+});
+
+void test("a read receipt waits while a message of its conversation is not in Matrix yet", async () => {
+  const { client, portals } = await outgoingReactionFixture();
+  const clients = new FakeClientRegistry();
+  clients.addClient("@alice:localhost", "alice-login", client);
+  const asked: unknown[] = [];
+  const router = new AppServiceTextMessageRouter({
+    clients,
+    events: new InMemoryBridgeEventStore(),
+    portals,
+    holdReadReceipt: ({ ownerMatrixUserId, loginId }, conversationId) =>
+      asked.push({ ownerMatrixUserId, loginId, conversationId }) > 0
+  });
+  await router.routeMatrixReadReceipt({ roomId: "!alice-threema:localhost", sender: "@alice:localhost" });
+  assert.deepEqual(asked, [
+    { ownerMatrixUserId: "@alice:localhost", loginId: "alice-login", conversationId: "ECHOECHO" }
+  ]);
+  assert.deepEqual(client.markedRead, []);
 });
 
 void test("a read receipt from a non-owner (e.g. a ghost) does not mark Threema read", async () => {

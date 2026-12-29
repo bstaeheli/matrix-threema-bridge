@@ -1,6 +1,7 @@
 import type { Logger } from "pino";
 import type { BridgeConfig } from "../config.js";
 import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
+import type { ContactMessageDelivery } from "./ContactMessageDelivery.js";
 import type { ReconnectSupervisor, ReconnectTarget } from "./ReconnectSupervisor.js";
 import { SessionRefusedError, type SessionRefusal } from "./sessionRefusal.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
@@ -88,11 +89,12 @@ export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
+  contactMessages: Pick<ContactMessageDelivery, "deliver">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
   onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
-  const { config, logger, getIncomingText, getReconnectSupervisor } = deps;
+  const { config, logger, getIncomingText, contactMessages, getReconnectSupervisor } = deps;
 
   return (login) =>
     new ChildWorkerClient({
@@ -106,92 +108,35 @@ export function createClientFactory(deps: {
         if (message.senderIdentity === undefined) {
           return;
         }
-        const isGroup = message.conversationTag.startsWith("group-");
-        if (message.media !== undefined) {
-          if (isGroup && message.groupName !== undefined) {
-            logger.info(
-              {
-                loginId: login.loginId,
-                from: message.senderIdentity,
-                tag: message.conversationTag,
-                mimeType: message.media.mimeType
-              },
-              "Routing incoming Threema group media to Matrix"
-            );
-            void dispatchIncomingThreemaMessage({
-              incomingText: getIncomingText(),
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              message
-            }).catch((error) => {
-              logger.error(
-                { err: error, login: login.loginId },
-                "Failed to route incoming Threema group media to Matrix"
-              );
-            });
-          } else if (!isGroup) {
-            logger.info(
-              {
-                loginId: login.loginId,
-                from: message.senderIdentity,
-                tag: message.conversationTag,
-                mimeType: message.media.mimeType
-              },
-              "Routing incoming Threema media to Matrix"
-            );
-            void dispatchIncomingThreemaMessage({
-              incomingText: getIncomingText(),
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              message
-            }).catch((error) => {
-              logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema media to Matrix");
-            });
-          }
-        } else if (message.body !== undefined) {
-          if (isGroup && message.groupName !== undefined) {
-            logger.info(
-              { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
-              "Routing incoming Threema group text to Matrix"
-            );
-            void dispatchIncomingThreemaMessage({
-              incomingText: getIncomingText(),
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              message
-            }).catch((error) => {
-              logger.error(
-                { err: error, login: login.loginId },
-                "Failed to route incoming Threema group text to Matrix"
-              );
-            });
-          } else if (!isGroup) {
-            logger.info(
-              { loginId: login.loginId, from: message.senderIdentity, tag: message.conversationTag },
-              "Routing incoming Threema text to Matrix"
-            );
-            void dispatchIncomingThreemaMessage({
-              incomingText: getIncomingText(),
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              message
-            }).catch((error) => {
-              logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema text to Matrix");
-            });
-          }
-        } else {
+        const kind = message.media !== undefined ? "media" : message.body !== undefined ? "text" : undefined;
+        if (kind === undefined) {
           logger.warn(
             {
               loginId: login.loginId,
               messageId: message.messageId,
               tag: message.conversationTag,
-              from: message.senderIdentity,
-              hasBody: message.body !== undefined,
-              hasMedia: message.media !== undefined
+              from: message.senderIdentity
             },
             "Incoming Threema message dropped (no media, no body)"
           );
+          return;
         }
+        const isGroup = message.conversationTag.startsWith("group-");
+        if (isGroup && message.groupName === undefined) {
+          return;
+        }
+        logger.info(
+          {
+            loginId: login.loginId,
+            from: message.senderIdentity,
+            tag: message.conversationTag,
+            mimeType: message.media?.mimeType
+          },
+          `Routing incoming Threema ${isGroup ? "group " : ""}${kind} to Matrix`
+        );
+        void contactMessages.deliver(login, message).catch((error) => {
+          logger.error({ err: error, login: login.loginId }, "Failed to save that a Threema message is missing");
+        });
       },
       // Own-event mirroring (double puppeting, #22/#23): only wired when the feature is enabled,
       // so disabled deployments never even receive the IPC callbacks' dispatches.

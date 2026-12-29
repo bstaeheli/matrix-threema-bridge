@@ -780,7 +780,7 @@
           return;
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
-        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId });
+        __dispatchInbound(options, { senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId, receivedAt: messageTs });
       }
 
       function subscribeConversation(convStore) {

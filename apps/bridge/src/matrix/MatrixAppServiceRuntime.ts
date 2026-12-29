@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type {
   ManagementCommandHandler,
@@ -471,13 +472,37 @@ function hasPrivilegedCreator(roomVersion: string): boolean {
  */
 export const ROOM_AVATAR_SHA256_CONTENT_KEY = "li.bstaehe.threema.avatar_sha256";
 
+/** Custom field in the content of m.room.create, see MatrixAppServiceRoomService. */
+export const CREATION_ID_CONTENT_KEY = "li.bstaehe.threema.creation_id";
+/** How long after a creation without an answer its room may still appear. */
+const CREATION_MAY_RUN_MS = 2 * 60_000;
+
+function isDefiniteRefusal(error: unknown): boolean {
+  const { errcode, statusCode } = error as { readonly errcode?: string; readonly statusCode?: number };
+  return errcode !== undefined && statusCode !== undefined && statusCode >= 400 && statusCode < 500;
+}
+
+/** The request never reached the homeserver. */
+function hadNoConnection(error: unknown): boolean {
+  const { code } = error as { readonly code?: unknown };
+  return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN";
+}
+
 export interface MatrixAppServiceIntentProvider {
   getIntent(matrixUserId?: string): MatrixAppServiceIntent;
 }
 
 export interface MatrixAppServiceIntent {
-  sendEvent(roomId: string, eventType: string, content: MatrixEventContent): Promise<{ readonly event_id: string }>;
+  /** With a transaction ID, a repeated send returns the first event as long as the homeserver remembers the ID. */
+  sendEvent(
+    roomId: string,
+    eventType: string,
+    content: MatrixEventContent,
+    transactionId?: string
+  ): Promise<{ readonly event_id: string }>;
   createRoom?(options: MatrixCreateRoomOptions): Promise<{ readonly room_id: string }>;
+  /** Room IDs this user is in. */
+  getJoinedRooms?(): Promise<readonly string[]>;
   uploadContent?(data: string | Buffer, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }>;
   register?(): Promise<void>;
   setDisplayName?(displayName: string): Promise<void>;
@@ -598,6 +623,11 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   readonly #globalNameSeeded = new Set<string>();
   /** Last time the owner's membership was checked per room — throttles the re-invite GET (Part B, #51). */
   readonly #ownerInviteCheckedAt = new Map<string, number>();
+  /** By portal: the creation that got no answer, so its room may exist. */
+  readonly #unansweredCreations = new Map<
+    string,
+    { readonly ghostMatrixUserId: string; readonly id: string; readonly at: number }
+  >();
 
   public constructor(options: {
     readonly intents: MatrixAppServiceIntentProvider;
@@ -623,44 +653,79 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   public async ensureDirectRoom(options: EnsureDirectRoomOptions): Promise<string> {
-    const ghostIntent = this.#intents.getIntent(options.ghostMatrixUserId);
-    if (ghostIntent.createRoom === undefined) {
-      throw new Error("Matrix AppService intent does not support room creation");
-    }
-
     // No power_level_content_override: the trusted_private_chat preset already grants every invitee
     // (owner + bot) the creator's power level. We must NOT hand-roll a users map at creation — the rules
     // for whether the creator may appear in it are room-version-specific and contradictory across Synapse
     // configs (v11 requires the creator in users; v12/MSC4291 rejects it as implicitly privileged), so
     // any explicit map breaks on one or the other. The bot's authority for the m.space.parent back-link
     // (#44) is the creator's PL 100 (v11) or an implicit additional_creator (v12) — both from the preset.
-    const room = await ghostIntent.createRoom({
+    const roomId = await this.#createPortalRoom(options, {
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId],
       is_direct: true,
       preset: "trusted_private_chat",
       name: options.suggestedName
     });
-    this.#joinOwnerInBackground(room.room_id, options.ownerMatrixUserId);
-    return room.room_id;
+    this.#joinOwnerInBackground(roomId, options.ownerMatrixUserId);
+    return roomId;
   }
 
   public async ensureGroupRoom(options: EnsureGroupRoomOptions): Promise<string> {
-    const ghostIntent = this.#intents.getIntent(options.ghostMatrixUserId);
-    if (ghostIntent.createRoom === undefined) {
-      throw new Error("Matrix AppService intent does not support room creation");
-    }
-
     // See ensureDirectRoom: no power_level_content_override — the preset grants invitees (owner, bot,
     // additional ghosts) the creator's PL (v11) or makes them additional_creators (v12); either way the
     // bot has the authority it needs for the m.space.parent back-link (#44).
     const additionalMembers = options.initialMemberGhostUserIds ?? [];
-    const room = await ghostIntent.createRoom({
+    const roomId = await this.#createPortalRoom(options, {
       invite: [options.ownerMatrixUserId, this.#botMatrixUserId, ...additionalMembers],
       preset: "trusted_private_chat",
       name: options.roomName
     });
-    this.#joinOwnerInBackground(room.room_id, options.ownerMatrixUserId);
-    return room.room_id;
+    this.#joinOwnerInBackground(roomId, options.ownerMatrixUserId);
+    return roomId;
+  }
+
+  /**
+   * Creates a room as the ghost. Matrix has no transaction IDs for this, so if the answer is lost (for
+   * example because a slow homeserver runs into a timeout), each repeat would create another room with
+   * another invitation. The creation event therefore carries an ID that the repeat looks for first.
+   */
+  async #createPortalRoom(
+    { portalKey, ghostMatrixUserId }: { readonly portalKey: string; readonly ghostMatrixUserId: string },
+    options: MatrixCreateRoomOptions
+  ): Promise<string> {
+    const unanswered = this.#unansweredCreations.get(portalKey);
+    if (unanswered !== undefined) {
+      const existing = await this.#findCreatedRoom(unanswered.ghostMatrixUserId, unanswered.id);
+      if (existing === undefined && Date.now() - unanswered.at < CREATION_MAY_RUN_MS) {
+        throw new Error("The homeserver may still be creating the room");
+      }
+      this.#unansweredCreations.delete(portalKey);
+      if (existing !== undefined) return existing;
+    }
+    const ghostIntent = this.#intents.getIntent(ghostMatrixUserId);
+    if (ghostIntent.createRoom === undefined) {
+      throw new Error("Matrix AppService intent does not support room creation");
+    }
+    const id = randomUUID();
+    try {
+      const room = await ghostIntent.createRoom({ ...options, creation_content: { [CREATION_ID_CONTENT_KEY]: id } });
+      return room.room_id;
+    } catch (error) {
+      if (!isDefiniteRefusal(error) && !hadNoConnection(error)) {
+        this.#unansweredCreations.set(portalKey, { ghostMatrixUserId, id, at: Date.now() });
+      }
+      throw error;
+    }
+  }
+
+  async #findCreatedRoom(ghostMatrixUserId: string, id: string): Promise<string | undefined> {
+    const intent = this.#intents.getIntent(ghostMatrixUserId);
+    for (const roomId of (await intent.getJoinedRooms?.()) ?? []) {
+      const creation = await intent.getRoomStateContent?.(roomId, "m.room.create", "");
+      if (creation?.[CREATION_ID_CONTENT_KEY] !== id) continue;
+      // The homeserver sends the invitations last. Without them, it is not finished, or it broke off.
+      return (await intent.getRoomMembership?.(roomId, this.#botMatrixUserId)) === undefined ? undefined : roomId;
+    }
+    return undefined;
   }
 
   public async setRoomAvatar(
@@ -735,7 +800,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
     const sent = await this.#intents
       .getIntent(options.ghostMatrixUserId)
-      .sendEvent(options.roomId, "m.room.message", content);
+      .sendEvent(options.roomId, "m.room.message", content, options.transactionId);
     return { matrixEventId: sent.event_id };
   }
 
@@ -791,7 +856,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       content["filename"] = media.fileName;
     }
 
-    const sent = await intent.sendEvent(roomId, "m.room.message", content);
+    const sent = await intent.sendEvent(roomId, "m.room.message", content, options.transactionId);
 
     return { matrixEventId: sent.event_id };
   }

@@ -163,6 +163,7 @@ void test("creates ghost user and portal, sends incoming Threema text to the cor
   assert.equal(result.remoteUser.matrixUserId, "@threema_echoecho:localhost");
   assert.deepEqual(matrixRooms.ensuredRooms, [
     {
+      portalKey: "@alice:localhost|alice-login|ECHOECHO",
       ownerMatrixUserId: "@alice:localhost",
       ghostMatrixUserId: "@threema_echoecho:localhost",
       suggestedName: "ECHOECHO"
@@ -172,7 +173,8 @@ void test("creates ghost user and portal, sends incoming Threema text to the cor
     {
       roomId: "!room-1:localhost",
       ghostMatrixUserId: "@threema_echoecho:localhost",
-      text: "hello matrix"
+      text: "hello matrix",
+      transactionId: "threema-ECHOECHO-threema-message-1"
     }
   ]);
   assert.deepEqual(
@@ -314,6 +316,7 @@ void test("sets ghost display name from senderName and uses it as room name", as
 
   assert.deepEqual(matrixRooms.ensuredRooms, [
     {
+      portalKey: "@alice:localhost|alice-login|contact-ECHOECHO",
       ownerMatrixUserId: "@alice:localhost",
       ghostMatrixUserId: "@threema_echoecho:localhost",
       suggestedName: "Echo Echo (Threema)"
@@ -413,7 +416,8 @@ void test("routes incoming Threema image to Matrix as m.image via uploadAndSendM
       fileName: "photo.jpg",
       caption: "Look at this!",
       bytes: fakeImageBytes
-    }
+    },
+    transactionId: "threema-ECHOECHO-media-msg-1"
   });
 });
 
@@ -505,6 +509,7 @@ void test("routes incoming Threema group text to a Matrix group room", async () 
   assert.equal(matrixRooms.ensuredRooms.length, 0, "no DM room created");
   assert.equal(matrixRooms.ensuredGroupRooms.length, 1);
   assert.deepEqual(matrixRooms.ensuredGroupRooms[0], {
+    portalKey: "@alice:localhost|alice-login|group-ECHOECHO-abcdef0123456789",
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_sender01:localhost",
     roomName: "Team Chat",

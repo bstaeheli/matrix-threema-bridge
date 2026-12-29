@@ -54,6 +54,11 @@ export interface AppServiceTextMessageRouterOptions {
   readonly reactions?: ReactionStore;
   /** The Threema identity of a login, to find the reactions of its owner. */
   readonly ownThreemaIdentity?: (loginId: string) => Promise<string | undefined>;
+  /** True if a read receipt must wait, as a message of this conversation is not in Matrix yet. */
+  readonly holdReadReceipt?: (
+    login: Pick<Portal, "ownerMatrixUserId" | "loginId">,
+    threemaConversationId: string
+  ) => boolean;
   readonly downloadMatrixContent?: (mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>;
   /** Fetches a preview from the homeserver. Images are sent without one when absent or failing. */
   readonly downloadMatrixThumbnail?: (mxcUrl: string, timeoutMs: number) => Promise<Buffer>;
@@ -174,6 +179,7 @@ export class AppServiceTextMessageRouter {
   readonly #events: BridgeEventStore;
   readonly #reactions: ReactionStore;
   readonly #ownThreemaIdentity: NonNullable<AppServiceTextMessageRouterOptions["ownThreemaIdentity"]>;
+  readonly #holdReadReceipt: NonNullable<AppServiceTextMessageRouterOptions["holdReadReceipt"]>;
   readonly #downloadMatrixContent:
     ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
   readonly #downloadMatrixThumbnail: AppServiceTextMessageRouterOptions["downloadMatrixThumbnail"];
@@ -186,6 +192,7 @@ export class AppServiceTextMessageRouter {
     this.#events = options.events;
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
     this.#ownThreemaIdentity = options.ownThreemaIdentity ?? (() => Promise.resolve(undefined));
+    this.#holdReadReceipt = options.holdReadReceipt ?? (() => false);
     this.#downloadMatrixContent = options.downloadMatrixContent;
     this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
     this.#thumbnailTimeoutMs = options.thumbnailTimeoutMs ?? DEFAULT_THUMBNAIL_TIMEOUT_MS;
@@ -458,6 +465,7 @@ export class AppServiceTextMessageRouter {
     if (portal === undefined) return { handled: false };
     if (event.sender !== portal.ownerMatrixUserId) return { handled: false };
 
+    if (this.#holdReadReceipt(portal, portal.threemaConversationId)) return { handled: true };
     const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
     await client.markRead({ conversationId: portal.threemaConversationId });
     return { handled: true };

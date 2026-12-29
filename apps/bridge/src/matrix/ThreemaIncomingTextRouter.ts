@@ -143,12 +143,16 @@ export interface SendReadReceiptAsGhostOptions {
 }
 
 export interface EnsureDirectRoomOptions {
+  /** Identifies the portal, so that repeating a creation that got no answer finds the first room. */
+  readonly portalKey: string;
   readonly ownerMatrixUserId: string;
   readonly ghostMatrixUserId: string;
   readonly suggestedName: string;
 }
 
 export interface EnsureGroupRoomOptions {
+  /** See {@link EnsureDirectRoomOptions.portalKey}. */
+  readonly portalKey: string;
   readonly ownerMatrixUserId: string;
   readonly ghostMatrixUserId: string;
   readonly roomName: string;
@@ -162,11 +166,15 @@ export interface SendTextAsGhostOptions {
   readonly text: string;
   /** When set, send as a Matrix rich reply (`m.in_reply_to`) to this event. */
   readonly inReplyToEventId?: string;
+  /** The homeserver ignores a repeated send with the same ID and returns the first event. */
+  readonly transactionId?: string;
 }
 
 export interface SendMediaAsGhostOptions {
   readonly roomId: string;
   readonly ghostMatrixUserId: string;
+  /** See {@link SendTextAsGhostOptions.transactionId}. */
+  readonly transactionId?: string;
   readonly media: IncomingThreemaMediaContent;
 }
 
@@ -370,6 +378,10 @@ export class ThreemaIncomingTextRouter {
    * the same portal/room (COR-04). Per message: see {@link #routeOnce}.
    */
   readonly #locks = new Map<string, Promise<unknown>>();
+  /** Rooms created by this process that have not accepted a message yet: a 403 does not mean they are stale. */
+  readonly #unusedRooms = new Set<string>();
+  /** Messages that had a room replaced. If they are still refused, it is not because of the room. */
+  readonly #replacedRoomFor = new Set<string>();
 
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
@@ -393,12 +405,14 @@ export class ThreemaIncomingTextRouter {
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
+      event.threemaMessageId,
       () => this.#createDirectPortal(event, remoteUser),
       (p) =>
         this.#matrixRooms.sendTextAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
           text: event.text,
+          transactionId: transactionIdOf(event),
           ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
         })
     );
@@ -441,12 +455,14 @@ export class ThreemaIncomingTextRouter {
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
+      event.threemaMessageId,
       () => this.#createDirectPortal(event, remoteUser),
       (p) =>
         this.#matrixRooms.uploadAndSendMediaAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
-          media: event.media
+          media: event.media,
+          transactionId: transactionIdOf(event)
         })
     );
 
@@ -473,12 +489,14 @@ export class ThreemaIncomingTextRouter {
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
+      event.threemaMessageId,
       () => this.#createGroupPortal(event, remoteUser),
       (p) =>
         this.#matrixRooms.sendTextAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
           text: event.text,
+          transactionId: transactionIdOf(event),
           ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
         })
     );
@@ -505,12 +523,14 @@ export class ThreemaIncomingTextRouter {
 
     const { result: sent, portal } = await this.#sendWithPortalRecovery(
       initialPortal,
+      event.threemaMessageId,
       () => this.#createGroupPortal(event, remoteUser),
       (p) =>
         this.#matrixRooms.uploadAndSendMediaAsGhost({
           roomId: p.matrixRoomId,
           ghostMatrixUserId: remoteUser.matrixUserId,
-          media: event.media
+          media: event.media,
+          transactionId: transactionIdOf(event)
         })
     );
 
@@ -889,17 +909,33 @@ export class ThreemaIncomingTextRouter {
 
   /**
    * Try to send via sendFn. If the ghost user is forbidden from the room (stale portal),
-   * delete the portal record, recreate the room, and retry once.
+   * delete the portal record, recreate the room, and retry once. A room that was only just created is
+   * not stale: the homeserver refuses the message, and every repeat would leave one more empty room. For the
+   * same reason, each message replaces a room at most once.
    */
   async #sendWithPortalRecovery<T>(
     portal: Portal,
+    messageId: string,
     recreateFn: () => Promise<Portal>,
     sendFn: (p: Portal) => Promise<T>
   ): Promise<{ result: T; portal: Portal }> {
+    const send = async (p: Portal) => {
+      const result = await sendFn(p);
+      this.#unusedRooms.delete(p.matrixRoomId);
+      return { result, portal: p };
+    };
     try {
-      return { result: await sendFn(portal), portal };
+      return await send(portal);
     } catch (error: unknown) {
-      if (!isRoomForbiddenError(error)) throw error;
+      const message = `${portalKeyOf(portal)}|${messageId}`;
+      if (
+        !isRoomForbiddenError(error) ||
+        this.#unusedRooms.has(portal.matrixRoomId) ||
+        this.#replacedRoomFor.has(message)
+      ) {
+        throw error;
+      }
+      this.#replacedRoomFor.add(message);
       // Stale portal: ghost can no longer send to the persisted room. Delete and recreate.
       await this.#portals.deletePortal(portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId);
       let newPortal: Portal;
@@ -919,7 +955,7 @@ export class ThreemaIncomingTextRouter {
           throw createErr;
         }
       }
-      return { result: await sendFn(newPortal), portal: newPortal };
+      return await send(newPortal);
     }
   }
 
@@ -1239,6 +1275,7 @@ export class ThreemaIncomingTextRouter {
       event.senderThreemaIdentity
     );
     const roomId = await this.#matrixRooms.ensureDirectRoom({
+      portalKey: portalKeyOf(event),
       ownerMatrixUserId: event.ownerMatrixUserId,
       ghostMatrixUserId: remoteUser.matrixUserId,
       suggestedName: displayName
@@ -1251,6 +1288,7 @@ export class ThreemaIncomingTextRouter {
       matrixRoomId: roomId,
       conversationType: "direct"
     });
+    this.#unusedRooms.add(roomId);
     void this.#spaces
       ?.ensurePortalInSpace({
         ownerMatrixUserId: event.ownerMatrixUserId,
@@ -1279,6 +1317,7 @@ export class ThreemaIncomingTextRouter {
     }
 
     const roomId = await this.#matrixRooms.ensureGroupRoom({
+      portalKey: portalKeyOf(event),
       ownerMatrixUserId: event.ownerMatrixUserId,
       ghostMatrixUserId: remoteUser.matrixUserId,
       roomName: event.groupName,
@@ -1292,6 +1331,7 @@ export class ThreemaIncomingTextRouter {
       matrixRoomId: roomId,
       conversationType: "group"
     });
+    this.#unusedRooms.add(roomId);
     void this.#spaces
       ?.ensurePortalInSpace({
         ownerMatrixUserId: event.ownerMatrixUserId,
@@ -1310,6 +1350,17 @@ export class ThreemaIncomingTextRouter {
 
     return portal;
   }
+}
+
+/** Threema message IDs are unique per sender. The path of the request adds the room. */
+function transactionIdOf(event: { readonly senderThreemaIdentity: string; readonly threemaMessageId: string }): string {
+  return `threema-${event.senderThreemaIdentity}-${event.threemaMessageId}`;
+}
+
+function portalKeyOf(
+  event: Pick<ThreemaIncomingBaseEvent, "ownerMatrixUserId" | "loginId" | "threemaConversationId">
+): string {
+  return `${event.ownerMatrixUserId}|${event.loginId}|${event.threemaConversationId}`;
 }
 
 function isRoomForbiddenError(error: unknown): boolean {

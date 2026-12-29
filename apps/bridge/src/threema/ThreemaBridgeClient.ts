@@ -107,6 +107,7 @@ export interface IncomingThreemaMessageEvent {
   readonly messageId: string;
   /** Decimal Threema message id this text message quotes (reply), if any. */
   readonly quotedMessageId?: string;
+  readonly receivedAt: Date;
 }
 
 /**

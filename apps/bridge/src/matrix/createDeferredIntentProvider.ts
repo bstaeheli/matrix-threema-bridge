@@ -1,7 +1,30 @@
-import type { Bridge } from "matrix-appservice-bridge";
+import type { Bridge, Intent } from "matrix-appservice-bridge";
+import { responseOf, wasRefused } from "./homeserverErrors.js";
 
 // BridgeInstance is the resolved return type of runMatrixAppServiceBridge.
 export type BridgeInstance = Bridge;
+
+/**
+ * If joining fails, the library throws an error without the reason. Join once more to learn it: a room that
+ * does not exist any more, or does not accept the user, is replaced after a 403, but not during an outage.
+ */
+async function withJoinReason<T>(intent: Intent, roomId: string, action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (err) {
+    if (responseOf(err).errcode !== undefined) throw err;
+    try {
+      await intent.botSdkIntent.underlyingClient.joinRoom(roomId);
+    } catch (reason) {
+      if (!wasRefused(reason)) throw reason;
+      throw Object.assign(new Error("The user cannot join the room", { cause: reason }), {
+        errcode: "M_FORBIDDEN",
+        statusCode: 403
+      });
+    }
+    throw err; // joined now, so the next attempt can work
+  }
+}
 
 export function createDeferredIntentProvider(getBridge: () => BridgeInstance | undefined) {
   return {
@@ -12,9 +35,28 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
       }
       const intent = matrixUserId === undefined ? bridgeInstance.getIntent() : bridgeInstance.getIntent(matrixUserId);
       return {
-        async sendEvent(roomId: string, eventType: string, content: Record<string, unknown>) {
+        async sendEvent(roomId: string, eventType: string, content: Record<string, unknown>, transactionId?: string) {
           await intent.ensureRegistered();
-          return await intent.sendEvent(roomId, eventType, content);
+          if (transactionId === undefined) return await intent.sendEvent(roomId, eventType, content);
+          // The library always makes up a transaction ID of its own, so send this one directly.
+          await withJoinReason(intent, roomId, () => intent.join(roomId));
+          try {
+            const path = [roomId, "send", eventType, transactionId].map(encodeURIComponent).join("/");
+            return (await intent.botSdkIntent.underlyingClient.doRequest(
+              "PUT",
+              `/_matrix/client/v3/rooms/${path}`,
+              null,
+              content
+            )) as { event_id: string };
+          } catch (err) {
+            // Refused, so nothing was sent. The library joins the room again before it repeats the send.
+            if ((err as { errcode?: string }).errcode !== "M_FORBIDDEN") throw err;
+            return await withJoinReason(intent, roomId, () => intent.sendEvent(roomId, eventType, content));
+          }
+        },
+        async getJoinedRooms() {
+          await intent.ensureRegistered();
+          return await intent.botSdkIntent.underlyingClient.getJoinedRooms();
         },
         async createRoom(options: {
           invite: readonly string[];

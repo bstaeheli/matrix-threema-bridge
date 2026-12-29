@@ -1,0 +1,20 @@
+/** Errors of the Matrix libraries have a status and a Matrix error code if there was an answer. */
+export function responseOf(err: unknown): { readonly status?: number; readonly errcode?: string } {
+  const { statusCode, httpStatus, errcode } = (err ?? {}) as Record<string, unknown>;
+  const status = statusCode ?? httpStatus;
+  return {
+    ...(typeof status === "number" && { status }),
+    ...(typeof errcode === "string" && { errcode })
+  };
+}
+
+/**
+ * The homeserver refused this very request. Other 4xx do not say that: 401 and 429 concern the bridge, and
+ * without a Matrix error code a proxy answered, for example with 404 while the homeserver restarts. Only
+ * 413 is about the request there too.
+ */
+export function wasRefused(err: unknown): boolean {
+  const { status = 0, errcode } = responseOf(err);
+  if (status === 413) return true;
+  return errcode !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 429;
+}
