@@ -144,10 +144,16 @@ The bridge and your homeserver must reach each other. Pick whichever matches you
 
   Then use container names in the config — e.g. `homeserver.address: http://synapse:8008`
   and `appservice.address: http://matrix-threema-bridge:9000`.
-- **Homeserver runs on the host (not in Docker).** Use host-reachable URLs — e.g.
-  `homeserver.address: http://<host-ip>:8008`, and expose the bridge's port `9000` (the
-  compose file already publishes it) so the homeserver can reach
-  `appservice.address: http://<host-ip>:9000`.
+- **Homeserver runs on the same host, not in Docker.** The compose file publishes the bridge's port on
+  `127.0.0.1`, so use `appservice.address: http://127.0.0.1:9000`. For `homeserver.address` use a
+  host-reachable URL, e.g. `http://<host-ip>:8008`, because inside the bridge container `127.0.0.1`
+  is the container itself.
+- **Homeserver runs on another host, or in a container without a shared network.** Set
+  `BRIDGE_BIND_ADDRESS` in `.env` to the address of this host that the homeserver can reach: its private
+  address, or the gateway address of the homeserver's Docker network. Then use
+  `appservice.address: http://<that address>:9000` and a `homeserver.address` that the bridge can reach.
+  Avoid `0.0.0.0`, and restrict access with a firewall. Ports published by Docker commonly bypass front
+  ends such as `ufw`, so check the result from another machine.
 
 ## Step 4: Start the bridge (registration is auto-generated)
 
@@ -199,7 +205,8 @@ bridge, restrict the mode of the new file (see below) and register it with your 
 
 ```bash
 # Bridge is up (unauthenticated liveness probe; intentionally no version):
-curl -s http://localhost:9000/health      # → {"ok":true}
+# (with BRIDGE_BIND_ADDRESS, use that address instead of 127.0.0.1)
+curl -s http://127.0.0.1:9000/health      # → {"ok":true}
 
 # Follow logs:
 docker compose -f docker-compose.production.yml logs -f bridge
@@ -273,6 +280,18 @@ available, so use v0.7.0 or later.
 
 Change the `image:` line of the `bridge` service in your compose file before you pull. Volumes,
 config and registration are unaffected by the move.
+
+### Upgrading to v0.7.2 or later: port 9000 on loopback only
+
+`docker-compose.production.yml` now publishes port 9000 on `127.0.0.1` instead of all interfaces. This
+affects you once you take over the new compose file, and only if your homeserver reaches the bridge
+through an address of the host (`appservice.address: http://<host-ip>:9000`). Nothing changes if both
+share a Docker network. Before you restart, do one of these:
+
+- Set `BRIDGE_BIND_ADDRESS=<host-ip>` in `.env`. Nothing else changes.
+- If the homeserver runs on the same host, not in Docker: change the address to `http://127.0.0.1:9000`
+  in `config.yaml` (`appservice.address`) **and** in every copy of `registration.yaml` (`url`), because
+  the bridge does not update an existing file. Then restart the homeserver and the bridge.
 
 ### Running as a different user
 

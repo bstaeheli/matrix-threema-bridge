@@ -34,8 +34,10 @@ services:
     volumes:
       - ./config:/data/config
       - bridge-profiles:/data/profiles
+    # Loopback only by default. A homeserver on the shared Docker network does not use this port; for
+    # other setups set BRIDGE_BIND_ADDRESS in .env (docs/DEPLOYMENT.md, Step 3).
     ports:
-      - "9000:9000"
+      - "${BRIDGE_BIND_ADDRESS:-127.0.0.1}:9000:9000"
     depends_on:
       postgres:
         condition: service_healthy
