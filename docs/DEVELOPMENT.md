@@ -124,6 +124,29 @@ builds it, locally `pnpm run install:threema-upstream-deps` checks for the Rust/
 The bridge bundles the upstream workspace packages (`@threema/protocol`, `@threema/crypto`,
 `@threema/ts-utils`, ...) from source at runtime, so no upstream `tsc`/turbo build is needed.
 
+## Automated dependency updates
+
+Dependabot version updates are configured in [`.github/dependabot.yml`](../.github/dependabot.yml).
+Nothing is merged automatically.
+
+| What | When | Pull requests |
+| --- | --- | --- |
+| pnpm workspace (root, `apps/bridge`) | weekly | minor and patch grouped, production and development separately; majors and `esbuild` one by one |
+| `vendor/threema-desktop` submodule | weekly | at most one, prefixed `build(upstream-manual)` |
+| Docker base images (except Node) | monthly | grouped; none today, all current base images are Node |
+| GitHub Actions | monthly | grouped |
+
+Not covered, update by hand: the Node version (it must match upstream's `engines.node`), pnpm
+(`packageManager`, `PNPM_VERSION`, `VENDOR_PNPM_VERSION`), the `WASM_BINDGEN_VERSION` and
+`BINARYEN_VERSION` build arguments, the images in the Compose files, and majors of `typescript`,
+`@types/node` and `@types/express`.
+
+A `build(upstream-manual)` PR only says that upstream's `stable` branch has moved. **Do not merge it
+as it is**, even with green checks: they do not cover pairing, the profile database migrations or the
+Docker image. Close it, or use it as the reminder to do the update by hand: pin a release tag and
+follow the update flow in [`ARCHITECTURE.md`](./ARCHITECTURE.md#upstream-merge-strategy) ("Upstream Merge Strategy"),
+then verify live.
+
 ## Releasing
 
 See [`RELEASING.md`](./RELEASING.md) for the versioning scheme and the release script.
