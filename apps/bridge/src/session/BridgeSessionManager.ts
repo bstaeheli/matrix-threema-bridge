@@ -1,9 +1,15 @@
 import { rm } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { assertProfileReplaceable, profileDirs } from "../threema/profileDirectory.js";
+import type { ReconnectTarget } from "./ReconnectSupervisor.js";
+import { SessionRefusedError } from "./sessionRefusal.js";
+
+/** Much longer than a normal start (about 5 s), so that usually only one session at a time loads. */
+const DEFAULT_START_WAIT_MS = 30_000;
 
 export type UserBridgeSessionStatus = "created" | "starting" | "running" | "stopped" | "error";
 
@@ -27,6 +33,10 @@ export interface BridgeSessionManagerOptions {
    * before that session is stopped.
    */
   readonly onSessionStarting?: (login: UserLogin) => Promise<(client: ThreemaBridgeClient) => () => Promise<void>>;
+  /** Called for each start that failed, but not if it was stopped meanwhile. */
+  readonly onStartFailed?: (target: ReconnectTarget, error: unknown) => void;
+  /** How long a stored session holds up the start of the next one at most. Default 30000ms. */
+  readonly startWaitMs?: number;
 }
 
 export class BridgeSessionManager implements ThreemaClientRegistry {
@@ -34,6 +44,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   readonly #clientFactory: (login: UserLogin) => ThreemaBridgeClient;
   readonly #keyStoragePasswordForLogin: (login: UserLogin) => Promise<string>;
   readonly #onSessionStarting: BridgeSessionManagerOptions["onSessionStarting"];
+  readonly #onStartFailed: BridgeSessionManagerOptions["onStartFailed"];
+  readonly #startWaitMs: number;
   readonly #logger: BridgeSessionManagerOptions["logger"];
   readonly #sessions = new Map<string, UserBridgeSession>();
   /** Set by {@link stopAllSessions}: no session starts any more. */
@@ -44,6 +56,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     this.#clientFactory = options.clientFactory;
     this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (() => Promise.resolve(""));
     this.#onSessionStarting = options.onSessionStarting;
+    this.#onStartFailed = options.onStartFailed;
+    this.#startWaitMs = options.startWaitMs ?? DEFAULT_START_WAIT_MS;
     this.#logger = options.logger;
   }
 
@@ -124,26 +138,30 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return await this.startSession(ownerMatrixUserId, targetLoginId);
   }
 
+  /** Starts one after the other, but does not wait long for a slow one. Resolves once all have started or failed. */
   public async startStoredSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
-    const startedSessions: UserBridgeSessionSnapshot[] = [];
+    const starts: Promise<UserBridgeSessionSnapshot>[] = [];
     for (const login of await this.#logins.listUserLogins()) {
       if (login.status !== "paired") {
         continue;
       }
-      try {
-        startedSessions.push(await this.startSession(login.ownerMatrixUserId, login.loginId));
-      } catch (error) {
-        startedSessions.push({
+      const start = this.#startSession(login).catch((error: unknown): UserBridgeSessionSnapshot => {
+        if (!this.#stopping) {
+          this.#logger?.error({ err: error, loginId: login.loginId }, "Failed to restore Threema session");
+        }
+        return {
           ownerMatrixUserId: login.ownerMatrixUserId,
           loginId: login.loginId,
           profileDir: login.profileDir,
           loginStatus: login.status,
           sessionStatus: "error",
           lastError: error instanceof Error ? error.message : String(error)
-        });
-      }
+        };
+      });
+      starts.push(start);
+      await Promise.race([start, sleep(this.#startWaitMs, undefined, { ref: false })]);
     }
-    return startedSessions;
+    return await Promise.all(starts);
   }
 
   /** For the end of the bridge: also keeps {@link startStoredSessions} and others from starting more. */
@@ -241,12 +259,19 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
 
   async #startSession(login: UserLogin): Promise<UserBridgeSessionSnapshot> {
     const session = this.#getOrCreateSession(login);
-    await session.beforeStop?.(); // starting a running session again replaces its work
-    const onStarted = await this.#onSessionStarting?.(login);
-    const password = await this.#keyStoragePasswordForLogin(login);
-    if (this.#stopping) throw new Error("The bridge is stopping");
-    await session.start(password);
-    session.beforeStop = onStarted?.(session.client);
+    try {
+      await session.beforeStop?.(); // starting a running session again replaces its work
+      const onStarted = await this.#onSessionStarting?.(login);
+      const password = await this.#keyStoragePasswordForLogin(login);
+      if (this.#stopping) throw new Error("The bridge is stopping");
+      await session.start(password);
+      session.beforeStop = onStarted?.(session.client);
+    } catch (error) {
+      if (!this.#stopping && !session.stopRequested) {
+        this.#onStartFailed?.({ ownerMatrixUserId: login.ownerMatrixUserId, loginId: login.loginId }, error);
+      }
+      throw error;
+    }
     await this.#persistOwnIdentity(login, session).catch(() => {});
     return session.snapshot();
   }
@@ -297,6 +322,8 @@ export class UserBridgeSession {
   #ownThreemaIdentity: string | undefined;
   /** Winds down work that uses this session; awaited by {@link stop}. Safe to call twice. */
   public beforeStop: (() => Promise<void>) | undefined;
+  /** Set by {@link stop}: a start that fails from then on was ended on purpose. */
+  public stopRequested = false;
 
   public get ownThreemaIdentity(): string | undefined {
     return this.#ownThreemaIdentity;
@@ -326,10 +353,7 @@ export class UserBridgeSession {
         return;
       }
 
-      const message = `No Threema identity found in profile directory: ${this.#login.profileDir}`;
-      this.#status = "error";
-      this.#lastError = message;
-      throw new Error(message);
+      throw new SessionRefusedError("no-identity");
     } catch (error) {
       this.#status = "error";
       this.#lastError ??= error instanceof Error ? error.message : String(error); // keep what fail() reported
@@ -344,6 +368,7 @@ export class UserBridgeSession {
   }
 
   public async stop(): Promise<void> {
+    this.stopRequested = true;
     try {
       await this.beforeStop?.();
       await this.#client.disconnect();

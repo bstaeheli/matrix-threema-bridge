@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import pino from "pino";
+import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
+import { ReconnectSupervisor, type ReconnectTarget } from "../src/session/ReconnectSupervisor.js";
+import { sendSessionDownNotice } from "../src/session/sessionNotice.js";
+import { endRefusedSession, reportFailedStart, type SessionRefusal } from "../src/session/sessionRefusal.js";
+import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
+import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
+
+type Start = "ready" | "hang" | "crash" | "killed" | "spawn error" | { readonly fatal: string };
+
+/** A worker process that does what `start` says and ends `exitMs` after SIGTERM. */
+class FakeWorker extends EventEmitter implements ChildHandle {
+  public alive = true;
+  public constructor(
+    start: Start,
+    readonly exitMs: number
+  ) {
+    super();
+    setImmediate(() => {
+      if (start === "ready") this.emit("message", { kind: "event", type: "ready" });
+      else if (start === "crash") this.#exit(1, null);
+      else if (start === "killed") this.#exit(137, null);
+      else if (start === "spawn error") {
+        this.alive = false;
+        this.emit("error", new Error("spawn EAGAIN"));
+      } else if (start !== "hang") {
+        this.emit("message", { kind: "event", type: "fatal", error: { message: start.fatal } });
+        this.emit("message", { kind: "event", type: "connectionError", error: { message: "something that follows" } });
+        this.kill();
+      }
+    });
+  }
+  public send(): void {}
+  public kill(): void {
+    setTimeout(() => this.#exit(null, "SIGTERM"), this.exitMs);
+  }
+  #exit(code: number | null, signal: string | null): void {
+    if (!this.alive) return;
+    this.alive = false;
+    this.emit("exit", code, signal);
+  }
+}
+
+/** The session classes as main.ts connects them. `starts` has what the workers of each login do, the last one repeats. */
+async function setup(
+  t: TestContext,
+  starts: Record<string, Start[]>,
+  { maxAttempts = 3, exitMs = 0, startupTimeoutMs = 60, startWaitMs = 5_000, lost = [] as string[] } = {}
+) {
+  const profileRoot = await mkdtemp(path.join(tmpdir(), "failed-start-"));
+  const logins = new InMemoryUserLoginStore({ profileRoot });
+  const logged: string[] = [];
+  const logger = pino({ level: "info" }, { write: (line: string) => void logged.push(line) });
+  const events: string[] = [];
+  const notices: string[] = [];
+  const workers: Record<string, FakeWorker[]> = {};
+  let overlaps = 0;
+
+  for (const name of Object.keys(starts)) {
+    const { profileDir } = await logins.createUserLogin({ ownerMatrixUserId: `@${name}:localhost`, loginId: name });
+    await logins.updateUserLoginStatus(name, "paired");
+    workers[name] = [];
+    if (lost.includes(name)) continue;
+    await mkdir(path.join(profileDir, "data"), { recursive: true });
+    await writeFile(path.join(profileDir, "data", "keystorage.pb3"), "x");
+  }
+
+  const noticeOptions = (target: ReconnectTarget) => ({
+    target,
+    sessionManager: manager,
+    managementRooms: { ensureManagementRoom: () => Promise.resolve("!mgmt:localhost") },
+    messenger: {
+      sendNotice: (_room: string, body: string) => {
+        notices.push(`${target.loginId}: ${body}`);
+        return Promise.resolve();
+      }
+    },
+    logger
+  });
+  const onSessionRefused = (target: ReconnectTarget, refusal: SessionRefusal): void => {
+    void endRefusedSession({
+      ...noticeOptions(target),
+      refusal,
+      reconnectSupervisor: supervisor,
+      commandPrefix: "!threema"
+    });
+  };
+  const manager: BridgeSessionManager = new BridgeSessionManager({
+    logins,
+    logger,
+    startWaitMs,
+    clientFactory: ({ ownerMatrixUserId, loginId, profileDir }) =>
+      new ChildWorkerClient({
+        loginId,
+        profileDir,
+        startupTimeoutMs,
+        disconnectTimeoutMs: 20,
+        killGraceMs: 50,
+        spawnChild: () => {
+          const mine = workers[loginId]!;
+          if (mine.some((worker) => worker.alive)) overlaps++;
+          const plan = starts[loginId]!;
+          const worker = new FakeWorker(plan[Math.min(mine.length, plan.length - 1)]!, exitMs);
+          mine.push(worker);
+          events.push(`fork ${loginId}`);
+          return worker;
+        },
+        onConnectionError: (error) => {
+          const target = { ownerMatrixUserId, loginId };
+          reportConnectionError(target, error);
+        }
+      }),
+    onStartFailed: (target, error) =>
+      reportFailedStart(target, error, { onSessionRefused, reconnectSupervisor: supervisor })
+  });
+  const reportConnectionError = (target: ReconnectTarget, error: Error): void => {
+    events.push(`connection error ${target.loginId}`);
+    if ("refusal" in error) onSessionRefused(target, error.refusal as SessionRefusal);
+    else {
+      manager.failSession(target.loginId, error.message);
+      supervisor.notifyConnectionLost(target);
+    }
+  };
+  const supervisor: ReconnectSupervisor = new ReconnectSupervisor({
+    baseDelayMs: 5,
+    maxDelayMs: 20,
+    maxAttempts,
+    logger,
+    reconnect: async ({ ownerMatrixUserId, loginId }) => {
+      await manager.reconnectSession(ownerMatrixUserId, loginId);
+    },
+    onGiveUp: (target) => void sendSessionDownNotice(noticeOptions(target), "gave up")
+  });
+  t.after(async () => {
+    supervisor.cancelAll();
+    await manager.stopAllSessions();
+    await rm(profileRoot, { recursive: true });
+  });
+  const status = async (name: string) => await manager.getStatus(`@${name}:localhost`);
+  const until = async (condition: () => boolean | Promise<boolean>) => {
+    for (let i = 0; !(await condition()); i++) {
+      assert.ok(i < 1_000, "timeout");
+      await sleep(5);
+    }
+  };
+  return { manager, supervisor, workers, notices, events, logged, status, until, overlaps: () => overlaps };
+}
+
+for (const failure of ["crash", "killed", "hang", "spawn error", { fatal: "no space left on device" }] as const) {
+  void test(`a stored session is started again after: ${JSON.stringify(failure)}`, async (t) => {
+    const s = await setup(t, { alice: [failure, failure, "ready"] }, { exitMs: 20 });
+    const [started] = await s.manager.startStoredSessions();
+    assert.equal(started?.sessionStatus, "error");
+    await s.until(async () => (await s.status("alice"))?.sessionStatus === "running");
+    await sleep(100); // nothing that comes late from the failed workers stops the new one
+    assert.equal(s.workers.alice!.length, 3);
+    assert.equal((await s.status("alice"))?.sessionStatus, "running");
+    assert.equal(s.overlaps(), 0, "never two workers with the same profile");
+    assert.deepEqual(new Set(s.events), new Set(["fork alice"]), "a failed start is not reported as a lost connection");
+    assert.deepEqual(s.notices, []);
+    assert.match(s.logged.join(""), /Failed to restore Threema session/);
+  });
+}
+
+void test("a session that never starts is given up with one notice", async (t) => {
+  const s = await setup(t, { alice: ["crash"] });
+  await s.manager.startStoredSessions();
+  await s.until(() => s.notices.length > 0);
+  await sleep(100);
+  assert.deepEqual(s.notices, ["alice: gave up"]);
+  assert.equal(s.workers.alice!.length, 1 + 3);
+  assert.equal((await s.status("alice"))?.loginStatus, "paired");
+});
+
+for (const [name, fatal, notice, loginStatus] of [
+  ["a removed device", "Threema refused the session: client-was-dropped", /removed in the Threema app/, "error"],
+  ["a wrong password", "Key storage cannot be decrypted, wrong password?", /password.*administrator/, "paired"],
+  ["a damaged profile", "Key storage contents are malformed or invalid", /damaged.*!threema pair/, "paired"]
+] as const) {
+  void test(`${name} is reported once and not tried again`, async (t) => {
+    const s = await setup(t, { alice: [{ fatal }] });
+    await s.manager.startStoredSessions();
+    await sleep(150);
+    assert.equal(s.workers.alice!.length, 1);
+    assert.equal(s.notices.length, 1);
+    assert.match(s.notices[0]!, notice);
+    assert.equal((await s.status("alice"))?.loginStatus, loginStatus);
+  });
+}
+
+void test("a lost profile is reported once and not tried again", async (t) => {
+  const s = await setup(t, { alice: ["ready"] }, { lost: ["alice"] });
+  await s.manager.startStoredSessions();
+  await sleep(150);
+  assert.equal(s.workers.alice!.length, 0);
+  assert.equal(s.notices.length, 1);
+  assert.match(s.notices[0]!, /not found.*!threema pair/);
+  assert.match((await s.status("alice"))?.lastError ?? "", /not found/);
+  assert.equal((await s.status("alice"))?.loginStatus, "paired", "a storage that comes back is used at the next start");
+});
+
+void test("a refusal at a later attempt ends the attempts", async (t) => {
+  const s = await setup(t, { alice: ["crash", { fatal: "Threema refused the session: client-was-dropped" }] });
+  await s.manager.startStoredSessions();
+  await s.until(() => s.notices.length > 0);
+  await sleep(100);
+  assert.equal(s.workers.alice!.length, 2);
+  assert.equal(s.notices.length, 1);
+});
+
+void test("a login that hangs does not hold up the next one, and nothing is accepted before both are done", async (t) => {
+  const s = await setup(t, { hangs: ["hang", "ready"], works: ["ready"] }, { startupTimeoutMs: 400, startWaitMs: 20 });
+  const starting = s.manager.startStoredSessions();
+  await s.until(async () => (await s.status("works"))?.sessionStatus === "running");
+  assert.equal((await s.status("hangs"))?.sessionStatus, "starting");
+  assert.deepEqual(
+    (await starting).map(({ loginId, sessionStatus }) => [loginId, sessionStatus]),
+    [
+      ["hangs", "error"],
+      ["works", "running"]
+    ]
+  );
+  await s.until(async () => (await s.status("hangs"))?.sessionStatus === "running");
+  assert.equal(s.workers.works!.length, 1);
+});
+
+void test("logins start one after the other as long as none is slow", async (t) => {
+  const s = await setup(t, { first: ["crash"], second: ["ready"] }, { maxAttempts: 0 });
+  await s.manager.startStoredSessions();
+  assert.deepEqual(s.events, ["fork first", "fork second"]);
+});
+
+for (const how of ["stopSession", "stopAllSessions", "unpairUser"] as const) {
+  void test(`a start that ${how} ends is not tried again`, async (t) => {
+    const s = await setup(t, { alice: ["hang"], bob: ["ready"] }, { startupTimeoutMs: 5_000 });
+    const starting = s.manager.startStoredSessions();
+    await s.until(() => s.workers.alice!.length === 1);
+    await s.manager[how]("@alice:localhost");
+    await starting;
+    await sleep(100);
+    assert.equal(s.workers.alice!.length, 1);
+    assert.equal(s.workers.bob!.length, how === "stopAllSessions" ? 0 : 1);
+    assert.doesNotMatch(s.logged.join(""), /Scheduling Threema session reconnect/);
+  });
+}

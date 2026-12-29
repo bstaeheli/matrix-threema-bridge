@@ -104,7 +104,7 @@ export class ReconnectSupervisor {
     this.#entries.delete(loginId);
   }
 
-  /** Start a session without a pending reconnect interrupting it; reconnect only if the start fails. */
+  /** Start (or remove) a session without a pending reconnect interrupting it; reconnect only if that fails. */
   public async startInstead<T>(target: ReconnectTarget, start: () => Promise<T>): Promise<T> {
     this.cancel(target.loginId);
     try {
