@@ -212,7 +212,7 @@ bridge and register the new file with your homeserver again (for Synapse: replac
 ```bash
 # Bridge is up (unauthenticated liveness probe; intentionally no version):
 # (with BRIDGE_BIND_ADDRESS, use that address instead of 127.0.0.1)
-curl -s http://127.0.0.1:9000/health      # → {"ok":true}
+curl -s http://127.0.0.1:9000/health      # → OK
 
 # Follow logs:
 docker compose -f docker-compose.production.yml logs -f bridge
