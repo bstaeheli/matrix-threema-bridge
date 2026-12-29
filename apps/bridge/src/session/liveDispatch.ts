@@ -299,7 +299,8 @@ export function createClientFactory(deps: {
             threemaConversationId: edit.conversationTag,
             senderThreemaIdentity: edit.senderIdentity,
             targetThreemaMessageId: edit.targetMessageId,
-            newText: edit.newText
+            newText: edit.newText,
+            media: edit.media
           })
           .catch((error) => {
             logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema edit to Matrix");

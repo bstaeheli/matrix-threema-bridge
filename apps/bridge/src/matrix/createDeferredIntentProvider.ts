@@ -137,6 +137,11 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
             });
           }
         },
+        async getEventContent(roomId: string, eventId: string) {
+          await intent.ensureRegistered();
+          const event = await intent.botSdkIntent.underlyingClient.getEvent(roomId, eventId);
+          return event.content as Record<string, unknown>;
+        },
         async redactEvent(roomId: string, eventId: string) {
           await intent.ensureRegistered();
           await intent.botSdkIntent.underlyingClient.redactEvent(roomId, eventId);

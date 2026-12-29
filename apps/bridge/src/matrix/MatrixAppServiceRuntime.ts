@@ -502,6 +502,8 @@ export interface MatrixAppServiceIntent {
   leave?(roomId: string): Promise<void>;
   /** Current room membership of a user ("join", "leave", …) or undefined when unknown. */
   getRoomMembership?(roomId: string, userId: string): Promise<string | undefined>;
+  /** Content of an event; fails if it cannot be read, and is empty if the event was redacted. */
+  getEventContent?(roomId: string, eventId: string): Promise<MatrixEventContent>;
   redactEvent?(roomId: string, eventId: string): Promise<void>;
   sendReadReceipt?(roomId: string, eventId: string): Promise<void>;
   /** Send a state event with an arbitrary state key (e.g. for m.space.child / m.space.parent). */
@@ -738,17 +740,24 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   public async editTextAsGhost(options: EditTextAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
-    // m.replace edit: the fallback body ("* …") shows on clients that don't apply the edit;
+    const intent = this.#intents.getIntent(options.ghostMatrixUserId);
+    const newContent =
+      options.media === undefined
+        ? { msgtype: "m.text", body: options.newText }
+        : withCaption(
+            await intent.getEventContent?.(options.roomId, options.targetEventId),
+            options.newText,
+            options.media.fileName
+          );
+    // m.replace edit: clients that don't apply the edit show the outer content, text with "* …";
     // m.new_content carries the replacement.
     const content: Record<string, unknown> = {
-      msgtype: "m.text",
-      body: `* ${options.newText}`,
-      "m.new_content": { msgtype: "m.text", body: options.newText },
+      ...newContent,
+      ...(newContent.msgtype === "m.text" && { body: `* ${newContent.body}` }),
+      "m.new_content": newContent,
       "m.relates_to": { rel_type: "m.replace", event_id: options.targetEventId }
     };
-    const sent = await this.#intents
-      .getIntent(options.ghostMatrixUserId)
-      .sendEvent(options.roomId, "m.room.message", content);
+    const sent = await intent.sendEvent(options.roomId, "m.room.message", content);
     return { matrixEventId: sent.event_id };
   }
 
@@ -763,7 +772,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
 
     const uploaded = await intent.uploadContent(media.bytes, {
-      name: media.fileName ?? `threema-media.${media.mimeType.split("/")[1] ?? "bin"}`,
+      name: media.fileName ?? fallbackFileName(media.mimeType),
       type: media.mimeType
     });
 
@@ -1154,6 +1163,34 @@ function escapeHtml(value: string): string {
 
 function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/png" {
   return bytes[0] === 0x89 && bytes[1] === 0x50 ? "image/png" : "image/jpeg";
+}
+
+function fallbackFileName(mimeType: string): string {
+  return `threema-media.${mimeType.split("/")[1] ?? "bin"}`;
+}
+
+/**
+ * The content of a bridged media event with another caption, none if it is empty. m.new_content replaces
+ * the original content entirely, so it has to repeat the media.
+ */
+function withCaption(
+  original: MatrixEventContent | undefined,
+  caption: string,
+  fileName: string | undefined
+): { readonly msgtype: string; readonly body: string; readonly filename?: string } {
+  const { msgtype, body, url, info } = original ?? {};
+  if (typeof msgtype !== "string" || typeof body !== "string") {
+    throw new Error("Cannot edit the caption: the original Matrix event has no readable content");
+  }
+  if (typeof url !== "string") {
+    // The media itself was never bridged: the backfill sent its notice with the caption as text.
+    const notice = /^\[Media unavailable: .*\]/.exec(body)?.[0];
+    return { msgtype, body: [notice, caption].filter(Boolean).join("\n") };
+  }
+  const mimeType = (info as { readonly mimetype?: string } | undefined)?.mimetype ?? "";
+  const name = fileName ?? fallbackFileName(mimeType);
+  const media = { msgtype, url, info };
+  return caption === "" ? { ...media, body: name } : { ...media, body: caption, filename: name };
 }
 
 function mediaMsgtype(type: string, mimeType?: string): string {
