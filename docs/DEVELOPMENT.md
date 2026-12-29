@@ -91,9 +91,9 @@ sessions are connected, and prints the log file.
 With the path of a git worktree, the bridge runs the code of that worktree with the dev setup of the main
 checkout: `start` links `.env` and the two config files, and uses the vendor tree of the worktree if it has one,
 else that of the main checkout. It refuses if the worktree uses or expects another `vendor/threema-desktop` commit
-than the main checkout has, or a vendor tree with changed files, because these could migrate the shared Threema
-profiles for good. This protects worktrees only: a separate clone is not compared with your main checkout, so do not
-use the config of the main checkout there.
+than the main checkout has, because that version could migrate the shared Threema profiles for good. Changed files
+in the vendor tree only give a warning. This protects worktrees only: a separate clone is not compared with your
+main checkout, so do not use the config of the main checkout there.
 
 ```sh
 pnpm install --frozen-lockfile                         # once in the worktree
