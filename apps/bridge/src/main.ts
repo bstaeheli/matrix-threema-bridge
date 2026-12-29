@@ -288,6 +288,7 @@ async function main(): Promise<void> {
         return await sessionManager.getClient(matrixUserId, login.loginId);
       },
       messenger,
+      logger,
       keyStoragePasswordForUser: () => Promise.resolve(keyStoragePassword),
       statusForUser: async (matrixUserId) => {
         const status = await sessionManager.getStatus(matrixUserId);

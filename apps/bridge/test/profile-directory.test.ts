@@ -222,7 +222,12 @@ void test("a failed swap says which profile is in use and what to do", options, 
     try {
       await assert.rejects(
         activatePairedProfile(profileDir),
-        /already linked the new device.*EACCES.*previous profile is still in use.*remove the new device.*pair again/
+        (error: Error) =>
+          /already linked the new device.*previous profile is still in use.*remove the new device.*pair again/.test(
+            error.message
+          ) &&
+          !error.message.includes(root) &&
+          (error.cause as NodeJS.ErrnoException).code === "EACCES"
       );
     } finally {
       await chmod(root, 0o700);

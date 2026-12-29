@@ -1,10 +1,7 @@
+import type { Logger } from "pino";
 import type { DoublePuppetState } from "../matrix/DoublePuppet.js";
-import {
-  PairingStoppedError,
-  PairingTimeoutError,
-  type PairingState,
-  type ThreemaBridgeClient
-} from "../threema/ThreemaBridgeClient.js";
+import { PairingStoppedError, type PairingState, type ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { describePairingFailure } from "../userMessage.js";
 
 export interface ManagementCommandEvent {
   readonly roomId: string;
@@ -42,6 +39,7 @@ export interface ManagementCommandHandlerOptions {
    * sender's own portal rooms.
    */
   readonly resetPortalForRoom?: (matrixUserId: string, roomId: string) => Promise<boolean>;
+  readonly logger?: Pick<Logger, "error">;
 }
 
 const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
@@ -71,6 +69,7 @@ export class ManagementCommandHandler {
   readonly #unpairUser: (matrixUserId: string) => Promise<boolean>;
   readonly #repairRoomsForUser: (matrixUserId: string) => Promise<{ repairedCount: number }>;
   readonly #resetPortalForRoom: (matrixUserId: string, roomId: string) => Promise<boolean>;
+  readonly #logger: ManagementCommandHandlerOptions["logger"];
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -84,6 +83,7 @@ export class ManagementCommandHandler {
     this.#unpairUser = options.unpairUser ?? (() => Promise.resolve(false));
     this.#repairRoomsForUser = options.repairRoomsForUser ?? (() => Promise.resolve({ repairedCount: 0 }));
     this.#resetPortalForRoom = options.resetPortalForRoom ?? (() => Promise.resolve(false));
+    this.#logger = options.logger;
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -242,24 +242,40 @@ export class ManagementCommandHandler {
       "Starting Threema pairing. Scan the QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
     );
 
+    let qrCodeShown = false;
+    let failedState: Extract<PairingState, { state: "error" }> | undefined;
     try {
       await client.startPairing({
         keyStoragePassword: await this.#keyStoragePasswordForUser(event.sender),
-        onPairingState: async (state) => this.#sendPairingState(event.roomId, state)
+        onPairingState: async (state) => {
+          if (state.state === "error") {
+            failedState = state; // reported once, below: startPairing() fails right after this
+            return;
+          }
+          qrCodeShown ||= state.state === "waiting-for-handshake";
+          await this.#sendPairingState(event.roomId, state);
+        }
       });
-
-      await this.#onPairingComplete(event.sender);
-      await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
     } catch (error) {
       if (error instanceof PairingStoppedError) return; // reported by stop-pairing or unpair
-      const message = error instanceof Error ? error.message : String(error);
+      this.#logger?.error({ err: error, matrixUserId: event.sender }, "Threema pairing failed");
+      const commandPrefix = this.#commandPrefix;
+      const reason = describePairingFailure({ error, state: failedState, qrCodeShown, commandPrefix });
+      await this.#messenger.sendNotice(event.roomId, `❌ ${reason}`);
+      return;
+    }
+
+    try {
+      await this.#onPairingComplete(event.sender);
+    } catch (error) {
+      this.#logger?.error({ err: error, matrixUserId: event.sender }, "Could not start the session after the pairing");
       await this.#messenger.sendNotice(
         event.roomId,
-        error instanceof PairingTimeoutError
-          ? `❌ The Threema pairing was not completed in time. Send \`${this.#commandPrefix} pair\` to start a new one.`
-          : `❌ Threema pairing failed: ${message}`
+        `❌ Your Threema account is linked, but the session did not start. Send \`${this.#commandPrefix} status\` to see why.`
       );
+      return;
     }
+    await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
   }
 
   async #sendPairingState(roomId: string, state: PairingState): Promise<void> {
@@ -279,11 +295,6 @@ export class ManagementCommandHandler {
         .map((emoji) => emoji.emoji)
         .join(" ");
       await this.#messenger.sendNotice(roomId, `Select the matching emoji set on the phone: ${displayEmojis}`);
-      return;
-    }
-
-    if (state.state === "error") {
-      await this.#messenger.sendNotice(roomId, `Threema pairing failed: ${state.message}`);
       return;
     }
 

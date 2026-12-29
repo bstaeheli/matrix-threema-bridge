@@ -17,6 +17,7 @@ import type {
   StartPairingCommand,
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
+import { maskErrorSecrets } from "../threema/HeadlessBackendRuntimeLoader.js";
 import { HeadlessThreemaBackendHost } from "../threema/HeadlessThreemaBackendHost.js";
 import { ThreemaDesktopAdapter } from "../threema/ThreemaDesktopAdapter.js";
 import { installThreemaTlsPinning } from "../threema/tls-pinning.js";
@@ -387,7 +388,8 @@ async function runPairing(
       }
     });
     sendResponseAndExit({ kind: "response", id, ok: true, result: undefined }, 0);
-  } catch (err) {
+  } catch (error) {
+    const err = maskErrorSecrets(error); // the message contains the stack of upstream
     logger.error({ err }, "Threema pairing failed in pairing worker");
     sendResponseAndExit({ kind: "response", id, ok: false, error: serializeError(err) }, 1);
   }

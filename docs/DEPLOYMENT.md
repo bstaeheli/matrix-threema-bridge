@@ -414,6 +414,7 @@ two volume lines and run `up -d`. Everything since the copy is then missing.
 | Ghost users can't join rooms           | Token mismatch                         | `as_token`/`hs_token` must match in `config.yaml` and `registration.yaml`.                   |
 | Threema session lost after restart     | Profiles not persisted                 | Ensure the `bridge-profiles` volume is intact (see Persistence).                             |
 | "No access to the Threema profile" | `/data` belongs to another uid | See [Running as a different user](#running-as-a-different-user). |
+| "Could not reach the Threema server for pairing" | The bridge has no connection to the Threema servers | Often temporary: send `!threema pair` again. If it stays, check that the bridge container may open outbound HTTPS and WebSocket connections (port 443), and its DNS. The bridge log has the details: "Threema pairing failed". |
 | "Key storage password wrong"           | `THREEMA_KEY_STORAGE_PASSWORD` changed | Restore the value the profiles were created with in `.env` and restart.                      |
 | Images not delivered                   | Blob mirror unreachable                | Check outbound HTTPS from the bridge container.                                              |
 

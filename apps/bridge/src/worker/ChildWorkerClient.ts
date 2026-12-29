@@ -54,6 +54,7 @@ import type {
 } from "./ipc-protocol.js";
 import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
 import { PairingInProgressError, PairingStoppedError, PairingTimeoutError } from "../threema/ThreemaBridgeClient.js";
+import { UserFacingError } from "../userMessage.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -651,7 +652,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   public startPairing(options: StartPairingOptions): Promise<PairingResult> {
     if (this.#child !== undefined) {
       return Promise.reject(
-        new Error(
+        new UserFacingError(
           `Your Threema session is already running. To link it again, send \`${this.#commandPrefix} unpair\` ` +
             `and then \`${this.#commandPrefix} pair\`.`
         )
@@ -659,7 +660,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     }
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       return Promise.reject(
-        new Error(
+        new UserFacingError(
           `A pairing is already running. Scan its QR code, or stop it with \`${this.#commandPrefix} stop-pairing\`.`
         )
       );

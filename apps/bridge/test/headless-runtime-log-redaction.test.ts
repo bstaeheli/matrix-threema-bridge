@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { maskRuntimeLogSecrets } from "../src/threema/HeadlessBackendRuntimeLoader.js";
+import { maskErrorSecrets, maskRuntimeLogSecrets } from "../src/threema/HeadlessBackendRuntimeLoader.js";
 
 // SEC-05: the runtime embeds device/identity material in free-text log messages, which
 // Pino's path-based `redact` cannot reach. maskRuntimeLogSecrets is the chokepoint that
@@ -37,4 +37,17 @@ void test("leaves ordinary log text and short hex untouched", () => {
 void test("does not mangle a 65+ char hex run (only exact 64-hex DGIDs are masked)", () => {
   const longHex = "c".repeat(65);
   assert.equal(maskRuntimeLogSecrets(longHex), longHex);
+});
+
+void test("masks the rendezvous path and pairing data in an error, its stack and its cause", () => {
+  const cause = new Error(`connect failed: wss://rendezvous-0a.threema.ch/0a/${dgid}`);
+  const error = new TypeError(`Could not connect: ${cause.stack} (path ${dgid})`, { cause });
+  const masked = maskErrorSecrets(error);
+
+  assert.equal(masked.name, "TypeError");
+  for (const text of [masked.message, masked.stack ?? ""]) {
+    assert.ok(!text.includes(dgid), text);
+    assert.match(text, /wss:\/\/rendezvous-0a\.threema\.ch\/<redacted>/);
+  }
+  assert.equal(masked.cause, undefined);
 });
