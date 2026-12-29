@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { parse } from "yaml";
+import { parse, YAMLParseError } from "yaml";
 import { z } from "zod";
 
 const urlString = z.url();
@@ -8,6 +8,18 @@ const urlString = z.url();
 const MAX_WORKER_STARTUP_TIMEOUT_SECONDS = 2147483;
 export const DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS = 300;
 const WORKER_STARTUP_TIMEOUT_ENV = "BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS";
+
+/** Token values of the example configs. They are public, so they must never reach a registration. */
+const PLACEHOLDER_TOKENS: readonly string[] = ["GENERATE_ME", "REPLACE_WITH_RANDOM_TOKEN"];
+
+function appserviceToken(field: "as_token" | "hs_token") {
+  return z
+    .string()
+    .min(1)
+    .refine((token) => !PLACEHOLDER_TOKENS.includes(token), {
+      error: `appservice.${field} still has the placeholder of the example config. Generate a token with: openssl rand -hex 32`
+    });
+}
 
 const configSchema = z.object({
   homeserver: z.object({
@@ -19,8 +31,8 @@ const configSchema = z.object({
     hostname: z.string().min(1),
     port: z.number().int().positive(),
     registration: z.string().min(1),
-    as_token: z.string().min(1),
-    hs_token: z.string().min(1),
+    as_token: appserviceToken("as_token"),
+    hs_token: appserviceToken("hs_token"),
     sender_localpart: z.string().min(1).default("threemabot"),
     id: z.string().min(1).default("matrix-threema-bridge"),
     // Bot profile shown in the management room. Both optional: when omitted the
@@ -105,9 +117,21 @@ const configSchema = z.object({
 
 export type BridgeConfig = z.infer<typeof configSchema>;
 
+/** The errors and warnings of the parser quote the file, which contains tokens and passwords. */
+function parseYaml(content: string): unknown {
+  try {
+    return parse(content, { logLevel: "error" });
+  } catch (error) {
+    const start = error instanceof YAMLParseError ? error.linePos?.[0] : undefined;
+    const position = start === undefined ? "" : ` (line ${start.line}, column ${start.col})`;
+    // eslint-disable-next-line preserve-caught-error -- the cause would be logged with the quote
+    throw new Error(`The config file is not valid YAML${position}.`);
+  }
+}
+
 export async function loadConfig(configPath: string): Promise<BridgeConfig> {
   const rawConfig = await readFile(configPath, "utf8");
-  const parsedConfig: unknown = parse(rawConfig);
+  const parsedConfig = parseYaml(rawConfig);
 
   const config = configSchema.parse(parsedConfig);
 

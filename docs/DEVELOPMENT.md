@@ -28,7 +28,8 @@ sibling services (`.devcontainer/bridge-dev/`).
    (`.devcontainer/bridge-dev/`). Do **not** modify the upstream devcontainer under
    `.devcontainer/` — it is used by Threema Desktop maintainers and must stay merge-compatible.
 
-4. Copy `dev/config/bridge.dev.yaml.example` to `dev/config/bridge.dev.yaml` and adjust it.
+4. Adjust `dev/config/bridge.dev.yaml`. The setup script created it from `bridge.dev.yaml.example` with
+   random tokens. If you copy the example yourself, replace the tokens, or the bridge does not start.
    Never commit `bridge.dev.yaml` (it contains secrets).
 
 5. After the first bridge start, register the AppService with the local Synapse:
