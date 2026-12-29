@@ -48,6 +48,18 @@ for (const impl of implementations) {
     }
   });
 
+  void test(`${impl.name}: an event can be recorded with its own time`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      const timestamp = new Date("2026-01-01T00:00:00.000Z");
+      const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" };
+      await store.recordEvent({ ...login, direction: "threema-to-matrix", threemaMessageId: "1", timestamp });
+      assert.deepEqual(await store.getLatestEventTimestamp(login.ownerMatrixUserId, login.loginId), timestamp);
+    } finally {
+      await close();
+    }
+  });
+
   void test(`${impl.name}: hasEventForMatrixMessage is scoped to matrix-to-threema`, async () => {
     const { store, close } = await impl.make();
     try {

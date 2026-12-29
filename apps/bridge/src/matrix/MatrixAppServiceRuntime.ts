@@ -26,6 +26,8 @@ export interface MatrixAppServiceMessageEvent {
   readonly roomId: string;
   readonly sender: string;
   readonly type: string;
+  /** When the homeserver received the event, epoch ms. */
+  readonly sentAtMs?: number;
   readonly content: {
     readonly msgtype?: string;
     readonly body?: string;

@@ -15,6 +15,8 @@ export interface RecordBridgeEventInput {
   readonly direction: BridgeEventDirection;
   readonly matrixEventId?: string;
   readonly threemaMessageId?: string;
+  /** When the event was bridged, if that was not now. The offline backfill starts at the newest one. */
+  readonly timestamp?: Date;
 }
 
 /** Key for releasing a previously recorded claim (outbound rollback on send failure). */
@@ -78,7 +80,7 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
     }
     const event: BridgeEvent = {
       ...input,
-      timestamp: this.#now()
+      timestamp: input.timestamp ?? this.#now()
     };
     this.#events.push(event);
     return { inserted: true };

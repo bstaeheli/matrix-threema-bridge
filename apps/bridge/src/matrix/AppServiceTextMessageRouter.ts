@@ -84,6 +84,7 @@ export interface MirroredMatrixEvent {
   readonly roomId: string;
   readonly sender: string;
   readonly type: string;
+  readonly sentAtMs?: number;
   readonly mirrored: MirroredMarker;
   readonly relatesTo?: { readonly event_id?: string; readonly key?: string };
 }
@@ -213,12 +214,15 @@ export class AppServiceTextMessageRouter {
 
     const { threemaMessageId } = mirrored;
     if (threemaMessageId === undefined) return false;
+    const now = Date.now();
     const { inserted } = await this.#events.recordEvent({
       ownerMatrixUserId,
       loginId,
       direction: "threema-to-matrix",
       matrixEventId: eventId,
-      threemaMessageId
+      threemaMessageId,
+      // Not the time of the delivery: after an outage, the backfill would skip what arrived in between.
+      timestamp: new Date(Math.min(event.sentAtMs ?? now, now))
     });
     if (inserted) {
       this.#logger?.info(

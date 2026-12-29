@@ -57,7 +57,7 @@ export class SqlBridgeEventStore implements BridgeEventStore {
         input.threemaMessageId ?? null,
         input.matrixEventId ?? null,
         input.direction,
-        toIsoTimestamp(this.#now()),
+        toIsoTimestamp(input.timestamp ?? this.#now()),
         ...(isOutbound ? [input.ownerMatrixUserId, input.loginId, input.matrixEventId] : [])
       ]
     );

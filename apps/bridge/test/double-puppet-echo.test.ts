@@ -29,6 +29,7 @@ interface MatrixEvent {
   readonly type: string;
   readonly content: Content;
   readonly redacts?: string;
+  readonly origin_server_ts?: number;
 }
 
 /**
@@ -241,6 +242,21 @@ void test("a mapping that is stored for a returning event is logged once, withou
       "Own Threema message came back from Matrix before it was stored; stored it now"
     ]
   ]);
+});
+
+void test("a mapping stored after an outage has the time of the event, so the backfill still covers the outage", async () => {
+  const sender = await setup();
+  const mirrored = await sender.phoneText("1", "sent right before a crash");
+  const sentAt = Date.now() - 3_600_000;
+
+  const restarted = await setup();
+  await restarted.deliver({ ...mirrored, origin_server_ts: sentAt });
+  assert.equal((await restarted.events.getLatestEventTimestamp(OWNER, LOGIN))?.getTime(), sentAt);
+
+  // A homeserver whose clock is ahead must not move the start of the backfill into the future.
+  const ahead = await setup();
+  await ahead.deliver({ ...mirrored, origin_server_ts: Date.now() + 3_600_000 });
+  assert.ok((await ahead.events.getLatestEventTimestamp(OWNER, LOGIN))!.getTime() <= Date.now());
 });
 
 void test("an own message that cannot be mirrored is logged, without its text", async () => {

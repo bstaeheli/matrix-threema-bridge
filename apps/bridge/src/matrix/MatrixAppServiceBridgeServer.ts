@@ -178,6 +178,7 @@ export function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent |
     roomId: event.room_id,
     sender: event.sender,
     type: event.type,
+    sentAtMs: event.origin_server_ts,
     content: {
       msgtype: typeof event.content["msgtype"] === "string" ? event.content["msgtype"] : undefined,
       body: typeof event.content["body"] === "string" ? event.content["body"] : undefined,

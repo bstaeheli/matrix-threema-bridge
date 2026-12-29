@@ -95,8 +95,8 @@ const LOGIN_REFUSED_NOTICE =
   "differs from the one in the bridge configuration. Please tell the administrator of the bridge. The " +
   "login is tried again at the next start of the bridge.";
 
-/** An echo arrives within moments, so this only has to cover many messages that are read at once. */
-const MAX_REMEMBERED_READ_RECEIPTS = 1000;
+/** An echo normally arrives within moments, but a request can wait, and a homeserver can be busy. */
+const REMEMBER_READ_RECEIPTS_MS = 60 * 60 * 1000;
 
 /**
  * Appservice double puppeting (#26): mints a real per-owner Matrix access token via
@@ -123,8 +123,8 @@ export class DoublePuppetService {
   /** Running logins per owner, shared by concurrent actions. */
   readonly #logins = new Map<string, Promise<string | undefined>>();
   readonly #notifyOwner: DoublePuppetServiceOptions["notifyOwner"];
-  /** The latest read receipts sent as an owner, as `<owner>|<event ID>`, oldest first. */
-  readonly #sentReadReceipts = new Set<string>();
+  /** When the latest read receipts were sent as an owner, by `<owner>|<event ID>`, oldest first. */
+  readonly #sentReadReceipts = new Map<string, number>();
 
   public constructor(options: DoublePuppetServiceOptions) {
     this.#enabled = options.enabled;
@@ -174,10 +174,13 @@ export class DoublePuppetService {
   /** Advance the owner's read receipt on an event. Best-effort no-op on failure/disabled. */
   public async sendReadReceiptAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void> {
     // Before the request: the homeserver can deliver the echo before it answers.
-    this.#sentReadReceipts.add(`${ownerMatrixUserId}|${eventId}`);
-    if (this.#sentReadReceipts.size > MAX_REMEMBERED_READ_RECEIPTS) {
-      const [oldest] = this.#sentReadReceipts;
-      this.#sentReadReceipts.delete(oldest!);
+    const key = `${ownerMatrixUserId}|${eventId}`;
+    const now = Date.now();
+    this.#sentReadReceipts.delete(key);
+    this.#sentReadReceipts.set(key, now);
+    for (const [oldest, sentAt] of this.#sentReadReceipts) {
+      if (now - sentAt < REMEMBER_READ_RECEIPTS_MS) break;
+      this.#sentReadReceipts.delete(oldest);
     }
     await this.#request(
       ownerMatrixUserId,

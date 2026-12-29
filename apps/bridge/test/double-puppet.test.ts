@@ -284,7 +284,8 @@ void test("the state is enabled when the login works", async () => {
   assert.equal(await service.stateFor(OWNER), "enabled");
 });
 
-void test("a read receipt sent as the owner is known as mirrored before its echo can arrive", async () => {
+void test("a read receipt sent as the owner is known as mirrored before its echo can arrive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
   const { service } = createService({
     handler: (request) => {
       if (request.url !== loginUrl) assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), true);
@@ -297,10 +298,14 @@ void test("a read receipt sent as the owner is known as mirrored before its echo
   assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), true);
   assert.equal(service.isMirroredReadReceipt("@other:localhost", "$event"), false);
 
-  // The memory is limited: the oldest entries go first.
-  for (let i = 0; i < 1000; i++) await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", `$later-${i}`);
+  // Many messages that are read at once do not push out the first ones, but old entries go.
+  for (let i = 0; i < 2000; i++) await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", `$later-${i}`);
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), true);
+  t.mock.timers.tick(3_600_001);
+  await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$last");
   assert.equal(service.isMirroredReadReceipt(OWNER, "$event"), false);
-  assert.equal(service.isMirroredReadReceipt(OWNER, "$later-0"), true);
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$later-1999"), false);
+  assert.equal(service.isMirroredReadReceipt(OWNER, "$last"), true);
 });
 
 void test("disabled service performs zero fetches", async () => {
