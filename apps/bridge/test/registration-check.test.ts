@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
 import { AppServiceRegistration } from "matrix-appservice-bridge";
 import { createMatrixAppServiceRegistration } from "../src/matrix/MatrixAppServiceRegistration.js";
-import { checkBridgeReachable, isRegistrationAccepted } from "../src/startup/registrationCheck.js";
+import { checkBridgeReachable, isTokenAccepted } from "../src/startup/registrationCheck.js";
 
 const BOT = "@threemabot:example.com";
 
@@ -41,7 +41,7 @@ async function check(
     logger: { error: (text: string) => void errors.push(text), debug: () => {} } as never,
     retryMs: 1
   };
-  const accepted = await isRegistrationAccepted(options);
+  const accepted = await isTokenAccepted(options);
   if (accepted) await checkBridgeReachable(options);
   assert.doesNotMatch(errors.join(), /secret/);
   assert.ok(requests.every(({ headers }) => headers.authorization === "Bearer secret-as"));
@@ -74,21 +74,27 @@ void test("a homeserver that does not know the bot yet is not reported (Conduit 
   assert.deepEqual([accepted, errors], [true, []]);
 });
 
-for (const answer of [[200, { user_id: "@otherbot:example.com" }]] as const) {
-  void test(`a bot user that the homeserver does not grant is reported: ${JSON.stringify(answer)}`, async (t) => {
-    const { accepted, errors } = await check(t, { [WHOAMI]: [answer] });
-    assert.equal(accepted, false);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0]!, /does not let the bridge use its bot user @threemabot:example\.com.*sender_localpart/);
-  });
-}
+void test("another bot user on the homeserver is reported, and the start goes on", async (t) => {
+  const answers = { [WHOAMI]: [[200, { user_id: "@otherbot:example.com" }]], [PING]: [[200, {}]] } as const;
+  const { accepted, errors } = await check(t, answers);
+  assert.equal(accepted, true);
+  assert.deepEqual(errors, [
+    "The homeserver has another bot user (@otherbot:example.com) for the bridge than registration.yaml " +
+      `(${BOT}). Register the current registration.yaml with it and restart it (docs/DEPLOYMENT.md, Step 5).`
+  ]);
+});
 
-void test("a registration.yaml of another domain or bot is reported without asking the homeserver", async (t) => {
+void test("a registration.yaml of another domain or bot is reported, and the start goes on", async (t) => {
   for (const options of [{ domain: "example.org", bot: "@threemabot:example.org" }, { bot: "@otherbot:example.com" }]) {
-    const { accepted, errors, requests } = await check(t, {}, options);
-    assert.deepEqual([accepted, errors.length, requests], [false, 1, 0]);
+    const { accepted, errors, requests } = await check(t, { [PING]: [[200, {}]] }, options);
+    assert.deepEqual([accepted, errors.length, requests], [true, 1, 1]);
     assert.match(errors[0]!, /^registration\.yaml does not fit homeserver\.domain or appservice\.sender_localpart/);
   }
+});
+
+void test("a bot other than the sender is fine if registration.yaml has it as a user", async (t) => {
+  const answers = { [WHOAMI]: [[200, { user_id: BOT }]], [PING]: [[200, {}]] } as const;
+  assert.deepEqual((await check(t, answers, { bot: "@threema_bot:example.com" })).errors, []);
 });
 
 for (const [body, reason] of [

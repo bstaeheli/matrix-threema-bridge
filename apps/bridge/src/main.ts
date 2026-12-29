@@ -51,7 +51,7 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
-import { checkBridgeReachable, isRegistrationAccepted } from "./startup/registrationCheck.js";
+import { checkBridgeReachable, isTokenAccepted } from "./startup/registrationCheck.js";
 import { listenError, StartupError } from "./startup/StartupError.js";
 import { backfillPortalsIntoSpaces, ensureManagementRoomsForRunning } from "./startup/backfill.js";
 
@@ -546,7 +546,7 @@ async function main(): Promise<void> {
           botUserId,
           logger
         };
-        if (!(await isRegistrationAccepted(check))) return;
+        if (!(await isTokenAccepted(check))) return;
         void checkBridgeReachable(check);
         await prewarmMembershipCache({
           bridgeInstance: startedBridge,

@@ -24,39 +24,36 @@ interface Answer {
 const REGISTER_AGAIN = "restart it (docs/DEPLOYMENT.md, Step 5).";
 
 /**
- * Tells in one line if the homeserver does not accept the bridge as it is registered. Returns false then, because
- * everything else would only fail for the same reason. Any other problem is left to the requests that follow.
+ * Tells in one line if the registration does not fit. That only explains the errors that follow, so the start goes on.
+ * Returns false only if the homeserver does not know the token: then every other request fails for the same reason.
  */
-export async function isRegistrationAccepted(options: RegistrationCheckOptions): Promise<boolean> {
+export async function isTokenAccepted(options: RegistrationCheckOptions): Promise<boolean> {
   const { registration, homeserverDomain, botUserId, logger } = options;
+  const senderUserId = `@${registration.getSenderLocalpart()}:${homeserverDomain}`;
   const ghostUserId = ghostUserIdForConversation("contact-ECHOECHO", homeserverDomain) ?? "";
-  if (
-    `@${registration.getSenderLocalpart()}:${homeserverDomain}` !== botUserId ||
-    !registration.isUserMatch(ghostUserId, false)
-  ) {
+  const mayUse = (userId: string): boolean => userId === senderUserId || registration.isUserMatch(userId, false);
+  if (!mayUse(botUserId) || !mayUse(ghostUserId)) {
     logger.error(
       "registration.yaml does not fit homeserver.domain or appservice.sender_localpart in the config. Delete it, " +
         `restart the bridge, register the new file with the homeserver and ${REGISTER_AGAIN}`
     );
-    return false;
+    return true;
   }
 
   const answer = await request(options, "GET", "/_matrix/client/v3/account/whoami");
-  if (answer === undefined) return true;
-  const { errcode, user_id: userId } = answer.body;
-  if (errcode === "M_UNKNOWN_TOKEN" || errcode === "M_MISSING_TOKEN") {
+  const { errcode, user_id: userId } = answer?.body ?? {};
+  if (errcode === "M_UNKNOWN_TOKEN") {
     logger.error(
       `The homeserver does not accept the bridge's as_token. Register the current registration.yaml with it and ${REGISTER_AGAIN}`
     );
     return false;
   }
-  // Not M_FORBIDDEN: Conduit also answers that as long as the bot is not registered, which happens after this check.
-  if (answer.status === 200 && typeof userId === "string" && userId !== botUserId) {
+  // Not for M_FORBIDDEN: Conduit answers that until the bot is registered, which happens after this check.
+  if (answer?.status === 200 && typeof userId === "string" && userId !== senderUserId) {
     logger.error(
-      `The homeserver does not let the bridge use its bot user ${botUserId}. Its copy of registration.yaml does not ` +
-        `fit homeserver.domain or appservice.sender_localpart. Register the current file with it and ${REGISTER_AGAIN}`
+      `The homeserver has another bot user (${userId}) for the bridge than registration.yaml (${senderUserId}). ` +
+        `Register the current registration.yaml with it and ${REGISTER_AGAIN}`
     );
-    return false;
   }
   return true;
 }
