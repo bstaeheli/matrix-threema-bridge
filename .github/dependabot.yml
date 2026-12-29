@@ -1,0 +1,82 @@
+# Dependabot version updates. No automerge: every PR is reviewed and merged by hand.
+# What arrives and how to treat it: docs/DEVELOPMENT.md, "Automated dependency updates".
+# Commit prefixes keep the PR titles valid for .github/workflows/pr-title-lint.yml.
+
+version: 2
+
+updates:
+  # pnpm workspace (root and apps/*, one lockfile). vendor/ has its own workspace and belongs to
+  # upstream Threema Desktop: it changes only through the submodule.
+  - package-ecosystem: "npm"
+    directory: "/"
+    exclude-paths:
+      - "vendor/**"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 4
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    ignore:
+      # The types follow the runtime: Node is pinned to 24 (see the docker entry below) and
+      # matrix-appservice-bridge is built on Express 4.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/express"
+        update-types: ["version-update:semver-major"]
+      # typescript-eslint does not support TypeScript 7 yet. Remove once it does.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+    groups:
+      # Majors match no group and arrive as single PRs. So does esbuild: it bundles the vendored
+      # backend at runtime, and its 0.x "minor" releases can break.
+      production-minor-patch:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]
+        exclude-patterns: ["esbuild"]
+      development-minor-patch:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+
+  # Only a signal that upstream Threema Desktop (branch from .gitmodules) has moved. Never merge
+  # such a PR as it is.
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "build(upstream-manual)"
+    labels:
+      - "ready-for-human"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/apps/bridge"
+      - "/.devcontainer/bridge-dev"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "build(deps)"
+    ignore:
+      # The Node version must equal the one in vendor/threema-desktop/package.json (engines.node,
+      # engineStrict). It moves together with the submodule, including NODE_VERSION in docker.yml.
+      - dependency-name: "node"
+    groups:
+      base-images:
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions:
+        patterns: ["*"]
