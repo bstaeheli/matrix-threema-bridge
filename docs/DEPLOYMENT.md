@@ -72,7 +72,7 @@ Create a directory for the deployment and download the compose file and the two 
 
 ```bash
 mkdir -p matrix-threema-bridge/config && cd matrix-threema-bridge
-base=https://raw.githubusercontent.com/bstaeheli/matrix-threema-bridge/v0.7.2   # the release you run
+base=https://raw.githubusercontent.com/bstaeheli/matrix-threema-bridge/v0.7.3   # the release you run
 curl -fsSL "$base/docker-compose.production.yml" -o docker-compose.production.yml
 curl -fsSL "$base/.env.example" -o .env
 curl -fsSL "$base/docker/config.production.yaml.example" -o config/config.yaml
@@ -256,8 +256,8 @@ step 3.
          exclusive: false
    ```
 
-   - `rate_limited: false` is required. Without it, the message limit of the homeserver applies, and some
-     messages and reactions are lost if a user sends many in a short time.
+   - `rate_limited: false` is required. Without it, the message limit of the homeserver applies: if a user
+     sends many messages and reactions in a short time, they appear late, and some can be missing.
    - The namespace must include every user of the bridge.
 
 2. Register it in the same way as in [Step 5](#step-5-register-the-appservice-with-your-homeserver),
