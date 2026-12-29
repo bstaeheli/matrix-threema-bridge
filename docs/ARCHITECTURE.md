@@ -236,7 +236,8 @@ it forks the compiled `dist/worker/worker.js`.
      the download is over, which goes on for as long as data comes in. No other message waits for it, so it can appear
      below newer ones. In case it is not delivered (failed download, restart), passes ask for it, at most 20 s
      apart. They wait up to 10 s for a download they start. A failed one counts as an attempt if any other
-     message got through since the last one. The message-store observer handles all files; the notification hook
+     message got through since the last one. A file the contact deletes during its download is not delivered, and
+     the next pass takes it off the list. The message-store observer handles all files; the notification hook
      only passes on texts.
   8. Stopping a session ends its passes first and waits up to 5 s for the messages being sent, so that
      their events, or their failure, are recorded before the database closes.

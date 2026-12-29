@@ -774,6 +774,18 @@ void test("a missing message that is deleted in Threema is no longer missing", a
   assert.deepEqual(h.texts(), []);
 });
 
+void test("a file that is deleted in Threema during its download is no longer missing", async () => {
+  const { h, alice } = await Harness.running(5);
+  alice.deliverSlow(message("deleted", new Date()));
+  h.readInMatrix(alice);
+  await until(async () => (await h.anchor("alice")) !== undefined, "file missing");
+  assert.deepEqual(alice.read, [], "the receipt waits");
+  h.removeFromThreema("alice", "deleted");
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  await until(() => alice.read.length > 0, "receipt passed on");
+  assert.deepEqual([h.texts(), h.notices], [[], []]);
+});
+
 void test("read receipts do not wait for ever for a backlog that is never reported as complete", async () => {
   const h = new Harness();
   await h.addLogin("alice", ago(60 * MINUTE));

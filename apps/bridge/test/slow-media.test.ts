@@ -19,7 +19,11 @@ const SECOND = 1000;
 type Json = Record<string, unknown>;
 
 /** The live observer, the backfill and the notification hook, with a message store like upstream's. */
-function setup({ own = false, type = "video" } = {}) {
+function setup({
+  own = false,
+  type = "video",
+  directDownload = async (): Promise<Buffer | undefined> => undefined
+} = {}) {
   const logs: string[] = [];
   const dispatched: Json[] = [];
   const directDownloads: number[] = [];
@@ -47,7 +51,10 @@ function setup({ own = false, type = "video" } = {}) {
     return { bytes: Buffer.from("video"), mediaType: "video/mp4" };
   };
   const contact = { get: () => ({ type: 0, view: { identity: "ECHOECHO", displayName: "Echo" } }) };
-  const store = { get: () => ({ type, view, controller: { blob, sender: () => contact } }) };
+  // Like upstream: deleting a message deactivates its model, whose last view stays readable.
+  let active = true;
+  const lifetimeGuard = { active: { get: () => active } };
+  const store = { get: () => ({ type, view, controller: { blob, sender: () => contact, lifetimeGuard } }) };
   const receiver = {
     type: 0,
     view: { identity: "ECHOECHO", displayName: "Echo" },
@@ -80,7 +87,10 @@ function setup({ own = false, type = "video" } = {}) {
     __failedDownloads: new Set(),
     hlog: (_level: string, ...args: unknown[]) => void logs.push(args.join(" ")),
     options,
-    directBlobDownload: async () => void directDownloads.push(Date.now())
+    directBlobDownload: () => {
+      directDownloads.push(Date.now());
+      return directDownload();
+    }
   };
   const functions = [
     ["withTimeout", 4],
@@ -127,6 +137,10 @@ function setup({ own = false, type = "video" } = {}) {
     finish: () => {
       Object.assign(view, { state: "synced", fileData: {} });
       downloads.at(-1)!.resolve();
+    },
+    /** The contact deletes the message for everyone. */
+    delete: () => {
+      active = false;
     },
     fail: () => {
       view.state = "unsynced";
@@ -211,6 +225,56 @@ slowTest("a failed download is not delivered, and tried again by the backfill", 
   await pass(SECOND);
   assert.ok(third.value?.status === "ok");
   assert.equal(third.value.message.media?.bytes.toString(), "video");
+});
+
+const fallback = async () => Buffer.from("fallback");
+
+slowTest("the direct download still helps if upstream's download fails", async () => {
+  const s = setup({ directDownload: fallback });
+  s.receive();
+  s.fail();
+  await pass(10 * SECOND);
+  assert.deepEqual(contents(s.dispatched.slice(1)), [["1", "fallback"]]);
+});
+
+for (const own of [false, true]) {
+  slowTest(`a file deleted during its download is not delivered (own: ${own})`, async () => {
+    const s = setup({ own, directDownload: fallback });
+    s.receive();
+    await pass(60 * SECOND);
+    s.delete();
+    s.fail(); // upstream needs the active model at the end of the download
+    await pass(10 * SECOND);
+    assert.deepEqual(contents(s.dispatched), own ? [] : [["1", undefined]], "only the announcement");
+    assert.equal(s.directDownloads.length, 0);
+  });
+}
+
+slowTest("a file deleted while it is fetched directly is not delivered", async () => {
+  const direct = Promise.withResolvers<Buffer>();
+  const s = setup({ directDownload: () => direct.promise });
+  s.receive();
+  s.fail();
+  await pass(10 * SECOND);
+  assert.equal(s.directDownloads.length, 1);
+  s.delete();
+  direct.resolve(await fallback());
+  await pass(SECOND);
+  assert.deepEqual(contents(s.dispatched), [["1", undefined]], "only the announcement");
+});
+
+slowTest("the backfill does not return a file deleted during its download, and no notice about it", async () => {
+  // Upstream marks a message as failed if the server no longer has its file.
+  for (const state of ["unsynced", "failed"]) {
+    const s = setup({ directDownload: fallback });
+    const answer = s.fetch();
+    await pass(5 * SECOND);
+    s.delete();
+    s.fail();
+    s.view.state = state;
+    await pass(10 * SECOND);
+    assert.equal(answer.value?.status, "failed");
+  }
 });
 
 slowTest("a slow file from the owner's phone still arrives", async () => {

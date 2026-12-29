@@ -228,7 +228,8 @@ async function fetchImage(blob: (view: Record<string, unknown>) => Promise<unkno
     caption: "my caption",
     state: "unsynced"
   };
-  const image = value({ type: "image", view, controller: { blob: () => blob(view) } });
+  const lifetimeGuard = { active: value(true) };
+  const image = value({ type: "image", view, controller: { blob: () => blob(view), lifetimeGuard } });
   const fetchMessage = runtimeFunction<
     (handle: unknown, conversation: unknown, id: string) => Promise<BackfillFetchResult>
   >("fetchBackfillMessage", {
