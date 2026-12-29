@@ -210,11 +210,14 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     // Stop session if running
     if (session !== undefined) {
       await session.stop();
-      this.#sessions.delete(login.loginId);
+      if (this.#sessions.get(login.loginId) === session) this.#sessions.delete(login.loginId);
     }
 
     // Delete the login first: if the database fails, the profile is still complete.
     await this.#logins.deleteUserLogin(login.loginId);
+    // A reconnect that had read the login before that can have started another session meanwhile.
+    await this.#sessions.get(login.loginId)?.stop();
+    this.#sessions.delete(login.loginId);
     const remaining: string[] = [];
     for (const dir of profileDirs(login.profileDir)) {
       await rm(dir, { recursive: true, force: true }).catch((err: unknown) => {

@@ -332,36 +332,61 @@ for (const [name, plan] of [
   });
 }
 
-void test("a stop that takes long does not forget the session that replaced the old one", async () => {
-  const logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
-  await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" });
-  const stopMs = [0, 30];
-  let running = 0;
-  const manager = new BridgeSessionManager({
-    logins,
-    clientFactory: () => {
-      let loaded = false;
-      return {
-        hasIdentity: () => Promise.resolve(true),
-        loadExistingIdentity: () => {
-          loaded = true;
-          running++;
-          return Promise.resolve({ profileDir: "" });
-        },
-        disconnect: async () => {
-          if (loaded) running--;
-          loaded = false;
-          await sleep(stopMs.shift() ?? 0);
-        }
-      } as unknown as ThreemaBridgeClient;
-    }
+for (const how of ["stopSession", "unpairUser"] as const) {
+  void test(`${how} that takes long does not forget the session that replaced the old one`, async (t) => {
+    const profileRoot = await mkdtemp(path.join(tmpdir(), "failed-start-"));
+    t.after(() => rm(profileRoot, { recursive: true }));
+    const logins = new InMemoryUserLoginStore({ profileRoot });
+    await logins.createUserLogin({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" });
+    const stopMs = [0, 30];
+    let running = 0;
+    const manager = new BridgeSessionManager({
+      logins,
+      clientFactory: () => {
+        let loaded = false;
+        return {
+          hasIdentity: () => Promise.resolve(true),
+          loadExistingIdentity: () => {
+            loaded = true;
+            running++;
+            return Promise.resolve({ profileDir: "" });
+          },
+          disconnect: async () => {
+            if (loaded) running--;
+            loaded = false;
+            await sleep(stopMs.shift() ?? 0);
+          }
+        } as unknown as ThreemaBridgeClient;
+      }
+    });
+    await manager.startSession("@alice:localhost");
+    const quick = manager.reconnectSession("@alice:localhost");
+    await Promise.all([quick, manager[how]("@alice:localhost")]);
+    assert.equal(running, how === "unpairUser" ? 0 : 1);
+    assert.equal(
+      (await manager.getStatus("@alice:localhost"))?.sessionStatus,
+      how === "unpairUser" ? undefined : "running"
+    );
+    await manager.stopAllSessions();
+    assert.equal(running, 0);
   });
-  await manager.startSession("@alice:localhost");
-  const quick = manager.reconnectSession("@alice:localhost");
-  await Promise.all([quick, manager.stopSession("@alice:localhost")]);
-  assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "running");
-  await manager.stopAllSessions();
-  assert.equal(running, 0);
+}
+
+void test("unpairing ends a retry that read the login just before its deletion", async (t) => {
+  const s = await setup(t, { alice: ["crash", "ready"] });
+  await s.manager.startStoredSessions();
+  const remove = s.logins.deleteUserLogin.bind(s.logins);
+  t.mock.method(s.logins, "deleteUserLogin", async (loginId: string) => {
+    s.manager.reconnectSession("@alice:localhost", "alice").catch(() => {});
+    await s.until(() => s.workers.alice!.length === 2);
+    await remove(loginId);
+  });
+  const deps = { sessionManager: s.manager, reconnectSupervisor: s.supervisor };
+  assert.equal(await unpairLogin("@alice:localhost", deps), true);
+  await sleep(100);
+  assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, 0);
+  assert.equal(s.workers.alice!.length, 2);
+  assert.deepEqual(s.notices, []);
 });
 
 for (const [name, start, unpairFails, forks, notices] of [
