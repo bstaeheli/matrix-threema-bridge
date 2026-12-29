@@ -2,10 +2,11 @@ import type { Logger } from "pino";
 import type { BridgeConfig } from "../config.js";
 import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
 import type { ContactMessageDelivery } from "./ContactMessageDelivery.js";
+import type { OwnEventQueue } from "./OwnEventQueue.js";
 import type { ReconnectSupervisor, ReconnectTarget } from "./ReconnectSupervisor.js";
 import { SessionRefusedError, type SessionRefusal } from "./sessionRefusal.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
-import { ChildWorkerClient } from "../worker/ChildWorkerClient.js";
+import { ChildWorkerClient, type ChildWorkerClientOptions } from "../worker/ChildWorkerClient.js";
 import type { IncomingThreemaMessageEvent } from "../threema/ThreemaBridgeClient.js";
 
 export type { IncomingThreemaMessageEvent };
@@ -89,15 +90,19 @@ export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
-  contactMessages: Pick<ContactMessageDelivery, "deliver">;
+  contactMessages: Pick<ContactMessageDelivery, "deliver" | "catchUp">;
+  ownEvents: Pick<OwnEventQueue, "add">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
   onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
+  /** For tests. */
+  spawnChild?: ChildWorkerClientOptions["spawnChild"];
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
-  const { config, logger, getIncomingText, contactMessages, getReconnectSupervisor } = deps;
+  const { config, logger, getIncomingText, contactMessages, ownEvents, getReconnectSupervisor } = deps;
 
   return (login) =>
     new ChildWorkerClient({
+      spawnChild: deps.spawnChild,
       loginId: login.loginId,
       profileDir: login.profileDir,
       environment: config.threema.environment,
@@ -147,8 +152,9 @@ export function createClientFactory(deps: {
                 { loginId: login.loginId, tag: reaction.conversationTag, action: reaction.action },
                 "Mirroring own Threema reaction to Matrix as owner"
               );
-              void getIncomingText()
-                .routeOwnReaction({
+              ownEvents.add(login.ownerMatrixUserId, async () => {
+                await contactMessages.catchUp(login, reaction.conversationTag);
+                await getIncomingText().routeOwnReaction({
                   ownerMatrixUserId: login.ownerMatrixUserId,
                   loginId: login.loginId,
                   threemaConversationId: reaction.conversationTag,
@@ -156,10 +162,8 @@ export function createClientFactory(deps: {
                   targetThreemaMessageId: reaction.targetMessageId,
                   emoji: reaction.emoji,
                   action: reaction.action
-                })
-                .catch((error) => {
-                  logger.error({ err: error, login: login.loginId }, "Failed to mirror own Threema reaction to Matrix");
                 });
+              });
             }
           : undefined,
       onOwnReadReceipt:
@@ -188,8 +192,9 @@ export function createClientFactory(deps: {
               { loginId: login.loginId, tag: message.conversationTag, hasMedia: message.media !== undefined },
               "Mirroring own Threema message to Matrix as owner"
             );
-            void getIncomingText()
-              .routeOwnMessage({
+            const sendOwnMessage = async () => {
+              await contactMessages.catchUp(login, message.conversationTag);
+              await getIncomingText().routeOwnMessage({
                 ownerMatrixUserId: login.ownerMatrixUserId,
                 loginId: login.loginId,
                 threemaMessageId: message.messageId,
@@ -197,10 +202,9 @@ export function createClientFactory(deps: {
                 body: message.body,
                 media: message.media,
                 quotedThreemaMessageId: message.quotedMessageId
-              })
-              .catch((error) => {
-                logger.error({ err: error, login: login.loginId }, "Failed to mirror own Threema message to Matrix");
               });
+            };
+            ownEvents.add(login.ownerMatrixUserId, sendOwnMessage, message.media?.bytes.length);
           }
         : undefined,
       onIncomingReaction: config.bridge.features.reactions

@@ -4,6 +4,7 @@ import type { Logger } from "pino";
 import type { BridgeInstance } from "../matrix/createDeferredIntentProvider.js";
 import type { MatrixAppServiceRuntime } from "../matrix/MatrixAppServiceRuntime.js";
 import type { BridgeSessionManager } from "./BridgeSessionManager.js";
+import type { OwnEventQueue } from "./OwnEventQueue.js";
 import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
 import { GracefulShutdown } from "./GracefulShutdown.js";
 
@@ -15,6 +16,7 @@ export function registerShutdownHandlers(deps: {
   database: { close(): void | Promise<void> };
   sessionManager: BridgeSessionManager;
   reconnectSupervisor: ReconnectSupervisor;
+  ownEvents: Pick<OwnEventQueue, "stop">;
   runtimeArtifactDir: () => string | undefined;
 }): void {
   const {
@@ -25,6 +27,7 @@ export function registerShutdownHandlers(deps: {
     database,
     sessionManager,
     reconnectSupervisor,
+    ownEvents,
     runtimeArtifactDir
   } = deps;
 
@@ -50,6 +53,7 @@ export function registerShutdownHandlers(deps: {
       // Cancel pending reconnects and read receipts first so none fires mid-teardown.
       reconnectSupervisor.cancelAll();
       runtime.cancelDelayedReadReceipts();
+      ownEvents.stop();
       await sessionManager.stopAllSessions();
     }
   });

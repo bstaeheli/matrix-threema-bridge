@@ -43,6 +43,10 @@ Matrix only if **double puppeting** is enabled. Without it, they are missing in 
 you have to accept the invitation to each new portal room yourself. Everything your contacts send, and
 everything you send from Matrix, works either way.
 
+If the homeserver is unavailable, the bridge repeats your messages and reactions for up to 10 minutes. If some are
+still missing after that, the management room shows how many. Your contacts have received them in any case. Many
+large files (more than 100 MB together) can be missing earlier.
+
 `!threema status` shows whether it is on and works for you. If the homeserver does not
 let the bridge act as you, you also get a notice in the management room. Only the
 administrator of the bridge can enable it, for all users at once: see

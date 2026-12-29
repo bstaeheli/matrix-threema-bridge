@@ -18,3 +18,14 @@ export function wasRefused(err: unknown): boolean {
   if (status === 413) return true;
   return errcode !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 429;
 }
+
+/** Worth another try later. The message never contains the token or the answer. */
+export class HomeserverUnavailableError extends Error {
+  public constructor(
+    reason: string,
+    public readonly retryAfterMs?: number
+  ) {
+    super(`The homeserver did not carry out the request: ${reason}`);
+    this.name = "HomeserverUnavailableError";
+  }
+}

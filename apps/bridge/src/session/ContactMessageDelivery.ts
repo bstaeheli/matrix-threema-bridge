@@ -10,7 +10,7 @@ import type {
   IncomingThreemaMessageEvent,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
-import { responseOf, wasRefused } from "../matrix/homeserverErrors.js";
+import { HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
 import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
 
 /** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
@@ -31,6 +31,8 @@ const DEFAULT_BACKLOG_TIMEOUT_MS = 60_000;
 const RECEIPT_TIMEOUT_FACTOR = 10;
 /** How long stopping a session waits for the messages being sent to Matrix right now. */
 const STOP_TIMEOUT_MS = 5_000;
+/** How long the events of the owner wait for the missing messages of a chat. */
+const CATCH_UP_TIMEOUT_MS = 60_000;
 /** First pause before a repeat, and the shortest time between two passes that live messages ask for. */
 const DEFAULT_RETRY_DELAY_MS = 5_000;
 /** Longest pause between two passes, in units of the first one (5 min). */
@@ -92,6 +94,15 @@ export class ContactMessageDelivery {
     return this.#logins.get(loginKey(login))?.holdReadReceipt(conversationId) ?? false;
   }
 
+  /**
+   * To be called before something of the owner is sent in a chat: a reaction or an answer to a message needs
+   * that message in Matrix. Tries the missing messages of the chat once. Throws a
+   * {@link HomeserverUnavailableError} if that did not get through to the end, but not if Matrix refuses them.
+   */
+  public async catchUp(login: LoginKey, conversationId: string): Promise<void> {
+    await this.#logins.get(loginKey(login))?.catchUp(conversationId);
+  }
+
   #forLogin(login: LoginKey): LoginDelivery {
     const key = loginKey(login);
     let delivery = this.#logins.get(key);
@@ -124,6 +135,9 @@ interface RunningSession {
   canPass: boolean;
   backlogProcessed: boolean;
   passing: boolean;
+  lastPass?: Promise<void>;
+  /** The last pass tried every missing message. */
+  lastPassComplete: boolean;
   lastPassAt: number;
   /** When the next pass is due; Infinity if none is needed. */
   dueAt: number;
@@ -184,6 +198,7 @@ class LoginDelivery {
       canPass: false,
       backlogProcessed: false,
       passing: false,
+      lastPassComplete: false,
       lastPassAt: 0,
       dueAt: Infinity
     };
@@ -309,12 +324,29 @@ class LoginDelivery {
     session.dueAt = Math.min(session.dueAt, at);
     if (session.passing || session.stopped || !session.canPass) return;
     clearTimeout(session.timer);
-    session.timer = setTimeout(() => void this.#pass(session), Math.max(session.dueAt - Date.now(), 0));
+    session.timer = setTimeout(() => this.#startPass(session), Math.max(session.dueAt - Date.now(), 0));
     session.timer.unref();
+  }
+
+  #startPass(session: RunningSession): void {
+    clearTimeout(session.timer);
+    session.lastPass = this.#pass(session);
+  }
+
+  public async catchUp(conversationId: string): Promise<void> {
+    const session = this.#session;
+    if (session?.canPass !== true || !this.#isMissingIn(conversationId)) return;
+    if (!session.passing) this.#startPass(session);
+    // A long pass goes on alone.
+    await Promise.race([session.lastPass, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
+    if (this.#isMissingIn(conversationId) && !session.lastPassComplete) {
+      throw new HomeserverUnavailableError("older messages of the chat are still missing");
+    }
   }
 
   async #pass(session: RunningSession): Promise<void> {
     session.passing = true;
+    session.lastPassComplete = false;
     session.lastPassAt = Date.now();
     session.dueAt = Infinity;
     const coversBacklog = session.backlogProcessed;
@@ -387,6 +419,8 @@ class LoginDelivery {
         if (aboutMessage) missing.endedPass = true;
       }
     }
+
+    session.lastPassComplete = !homeserverGone;
 
     const givenUp: MissingMessage[] = [];
     for (const { messageId, missing, err } of failures) {
@@ -485,7 +519,10 @@ class LoginDelivery {
   }
 
   #hasUnsentMessages(conversationId: string): boolean {
-    if (!this.#backlogListed || this.#sending.has(conversationId)) return true;
+    return !this.#backlogListed || this.#sending.has(conversationId) || this.#isMissingIn(conversationId);
+  }
+
+  #isMissingIn(conversationId: string): boolean {
     for (const { conversationTag } of this.#missing.values()) if (conversationTag === conversationId) return true;
     return false;
   }

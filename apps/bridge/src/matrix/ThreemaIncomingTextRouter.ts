@@ -269,7 +269,8 @@ export interface ThreemaOwnMessageEvent {
 
 /**
  * Narrow owner-attribution surface of the DoublePuppetService (#26) — kept local so the router
- * depends only on what it calls (pattern: SpaceManager's SpaceRoomService).
+ * depends only on what it calls (pattern: SpaceManager's SpaceRoomService). Sending returns undefined if the
+ * homeserver refused it, and throws if it is worth another try.
  */
 export interface OwnerPuppetService {
   isEnabled(): boolean;
@@ -279,7 +280,7 @@ export interface OwnerPuppetService {
     roomId: string,
     targetEventId: string,
     emoji: string
-  ): Promise<{ readonly matrixEventId: string } | undefined>;
+  ): Promise<{ readonly matrixEventId?: string } | undefined>;
   redactAsOwner(ownerMatrixUserId: string, roomId: string, eventId: string): Promise<void>;
   /** Send a text message as the owner (double puppeting, WP8/#60). */
   sendMessageAsOwner(
@@ -786,6 +787,10 @@ export class ThreemaIncomingTextRouter {
    * keyed by the owner's own Threema identity (no collision with the MATRIX_SELF_REACTOR
    * sentinel). The homeserver delivers the mirrored reaction to the bridge again, possibly before its
    * event id is stored here: see {@link AppServiceTextMessageRouter.acceptMirrored}.
+   *
+   * If this throws, it can be called again. The row of the reaction stays in between, so that the event ID is
+   * stored if the reaction arrived and only the answer was lost. A row without an event ID is sent again; the
+   * homeserver refuses a reaction that is already there.
    */
   public async routeOwnReaction(event: ThreemaOwnReactionEvent): Promise<void> {
     const doublePuppet = this.#doublePuppet;
@@ -814,33 +819,28 @@ export class ThreemaIncomingTextRouter {
     if (event.action === "withdraw") {
       const existing = await this.#reactions.findByContent(key);
       if (existing?.matrixReactionEventId !== undefined) {
-        await doublePuppet
-          .redactAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, existing.matrixReactionEventId)
-          .catch(() => {});
+        await doublePuppet.redactAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, existing.matrixReactionEventId);
       }
       await this.#reactions.deleteByContent(key);
       return;
     }
 
     const { inserted } = await this.#reactions.recordReaction({ ...key, direction: "threema-to-matrix" });
-    if (!inserted) return; // already mirrored (observer re-fire / restart)
+    if (!inserted && (await this.#reactions.findByContent(key))?.matrixReactionEventId !== undefined) {
+      return; // already mirrored (observer re-fire / restart / echo)
+    }
 
-    try {
-      const sent = await doublePuppet.sendReactionAsOwner(
-        event.ownerMatrixUserId,
-        portal.matrixRoomId,
-        targetEventId,
-        event.emoji
-      );
-      if (sent === undefined) {
-        // Degraded single-puppet fallback: roll back the dedup row so a later retry can re-send.
-        await this.#reactions.deleteByContent(key);
-        return;
-      }
-      await this.#reactions.setMatrixReactionEventId(key, sent.matrixEventId);
-    } catch (error) {
+    const sent = await doublePuppet.sendReactionAsOwner(
+      event.ownerMatrixUserId,
+      portal.matrixRoomId,
+      targetEventId,
+      event.emoji
+    );
+    if (sent === undefined) {
+      // Degraded single-puppet fallback: roll back the dedup row so a later reaction can be sent.
       await this.#reactions.deleteByContent(key);
-      throw error;
+    } else if (sent.matrixEventId !== undefined) {
+      await this.#reactions.setMatrixReactionEventId(key, sent.matrixEventId);
     }
   }
 
@@ -857,7 +857,8 @@ export class ThreemaIncomingTextRouter {
    * and would never match a bridge-sent message's matrix-to-threema row). A phone-typed message has
    * no such mapping and proceeds.
    *
-   * Best-effort; no-op when doublePuppet is absent/disabled. Handles both 1:1 (`contact-`) and group
+   * If this throws, it can be called again: what arrived in the meantime is not sent twice, as its echo has
+   * stored the mapping. No-op when doublePuppet is absent/disabled. Handles both 1:1 (`contact-`) and group
    * (`group-`) conversation tags.
    */
   public async routeOwnMessage(event: ThreemaOwnMessageEvent): Promise<void> {
@@ -927,7 +928,7 @@ export class ThreemaIncomingTextRouter {
             ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
           });
     if (sent === undefined) {
-      this.#logger?.warn(logContext, "Own Threema message not mirrored: the send as the owner failed");
+      this.#logger?.warn(logContext, "Own Threema message not mirrored: the homeserver refused it");
       return; // degraded single-puppet fallback
     }
 

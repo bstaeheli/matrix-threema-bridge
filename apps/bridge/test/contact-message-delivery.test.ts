@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import pino from "pino";
 import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
+import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
 import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -113,6 +114,7 @@ class Harness {
   public clock: (() => Date) | undefined;
   public readonly events = new InMemoryBridgeEventStore({ now: () => this.clock?.() ?? new Date() });
   public delivery!: ContactMessageDelivery;
+  public stop!: () => Promise<void>;
 
   public async addLogin(name: string, lastBridgedAt?: Date): Promise<void> {
     const ownerMatrixUserId = `@${name}:localhost`;
@@ -173,6 +175,7 @@ class Harness {
       retryDelayMs
     });
     this.delivery = delivery;
+    this.stop = async () => await manager.stopAllSessions();
     const manager: BridgeSessionManager = new BridgeSessionManager({
       logins: this.logins,
       clientFactory: ({ ownerMatrixUserId, loginId }) => {
@@ -773,6 +776,38 @@ void test("read receipts wait for the backfill at the start, and are dropped whe
   await until(() => alice.read.length > 0, "receipt passed on");
   assert.deepEqual(h.texts(), ["missed"]);
   assert.deepEqual(alice.read, ["contact-OTHER001"]);
+});
+
+const catchUp = async (h: Harness, contact = "ECHOECHO") =>
+  await h.delivery.catchUp({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" }, `contact-${contact}`);
+
+void test("before something of the owner is sent, the missing messages of that chat are", async () => {
+  const { h, alice } = await Harness.running(2_000);
+  await catchUp(h); // nothing is missing
+  h.down = true;
+  alice.deliver(message("question", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  await assert.rejects(catchUp(h), HomeserverUnavailableError, "the event of the owner has to wait");
+  assert.equal(h.tried.length, 2, "tried at once");
+  h.down = false;
+  await catchUp(h, "OTHER001");
+  assert.deepEqual(h.texts(), [], "not for other chats");
+  await Promise.all([catchUp(h), catchUp(h)]);
+  assert.deepEqual(h.texts(), ["question"]);
+  assert.equal(h.tried.length, 3);
+});
+
+void test("what the owner sends does not wait for a message that Matrix refuses, or for a session that is gone", async () => {
+  const { h, alice } = await Harness.running(2_000);
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  await catchUp(h);
+  await catchUp(h);
+  assert.deepEqual(h.notices, [], "not given up faster");
+  await h.stop();
+  await catchUp(h);
+  assert.equal(h.tried.length, 3);
 });
 
 void test("stopping during a pause ends the repeats at once and keeps what is missing", async () => {

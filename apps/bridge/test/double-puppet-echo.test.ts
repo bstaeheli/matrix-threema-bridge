@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
+import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
 import { DoublePuppetService, type FetchLike } from "../src/matrix/DoublePuppet.js";
 import { toRuntimeEvent } from "../src/matrix/MatrixAppServiceBridgeServer.js";
 import { MatrixAppServiceRuntime } from "../src/matrix/MatrixAppServiceRuntime.js";
@@ -38,6 +39,8 @@ interface MatrixEvent {
  * as after a crash.
  */
 async function setup(options: { readonly answers?: boolean; readonly botUserId?: string } = {}) {
+  /** `up: false` loses requests; `delivers: false` holds back events; `readable: false` breaks reading one. */
+  const homeserver = { answers: options.answers ?? true, up: true, delivers: true, readable: true };
   const portals = new InMemoryPortalStore();
   for (const [matrixRoomId, threemaConversationId] of [
     [ROOM, CONVERSATION],
@@ -84,6 +87,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
         clients: { getClient: () => Promise.resolve(client) },
         downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("%PDF-1.7"), contentType: "application/pdf" }),
         logger: { warn: () => {}, info: (...args: unknown[]) => void infos.push(args) },
+        getMirroredMarker: (...args) => doublePuppet.getMirroredMarker(...args),
         ownThreemaIdentity: (loginId) => Promise.resolve(loginId === LOGIN ? OWN_IDENTITY : undefined)
       })
     });
@@ -100,13 +104,22 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
   const fetchImpl: FetchLike = async (url, init) => {
     const answer = (body: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve(body) });
     const sender = new URL(url).searchParams.get("user_id")!;
+    if (!homeserver.up) throw new Error("connect ECONNREFUSED");
     if (url.includes("/account/whoami")) return answer({ user_id: sender });
+    if (init?.method === "GET") {
+      if (!homeserver.readable) return { ok: false, status: 502, json: () => Promise.resolve({}) };
+      return answer(timeline.find((e) => url.includes(`/event/${encodeURIComponent(e.event_id)}?`)));
+    }
     if (url.includes("/upload")) return answer({ content_uri: "mxc://x/file" });
     const [, room, action, typeOrTarget] = /\/rooms\/([^/]+)\/(send|redact)\/([^/]+)\//
       .exec(url)!
       .map(decodeURIComponent);
     let event = byTransaction.get(url);
     if (event === undefined) {
+      if (typeOrTarget === "m.reaction" && timeline.some((e) => e.type === "m.reaction")) {
+        const refusal = { errcode: "M_DUPLICATE_ANNOTATION" };
+        return { ok: false, status: 400, json: () => Promise.resolve(refusal) };
+      }
       event = {
         event_id: `$puppet-${timeline.length}`,
         room_id: room!,
@@ -117,11 +130,19 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
       };
       byTransaction.set(url, event);
       timeline.push(event);
-      await deliver(event);
+      if (homeserver.delivers) await deliver(event);
     }
-    if (options.answers === false) throw new Error("socket hang up");
+    if (!homeserver.answers) throw new Error("socket hang up");
     return answer({ event_id: event.event_id });
   };
+  const doublePuppet = new DoublePuppetService({
+    enabled: true,
+    botUserId: options.botUserId ?? "@threemabot:x",
+    asToken: "as",
+    homeserverUrl: "http://x",
+    state: new InMemoryBridgeStateStore(),
+    fetchImpl
+  });
   const warnings: [context: unknown, message: string][] = [];
   const incoming = new ThreemaIncomingTextRouter({
     logger: { warn: (context: unknown, message?: string) => void warnings.push([context, message ?? ""]) },
@@ -130,20 +151,29 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
     reactions,
     remoteUsers: new InMemoryRemoteUserStore({ homeserverDomain: "x" }),
     matrixRooms: {} as MatrixRoomService,
-    doublePuppet: new DoublePuppetService({
-      enabled: true,
-      botUserId: options.botUserId ?? "@threemabot:x",
-      asToken: "as",
-      homeserverUrl: "http://x",
-      state: new InMemoryBridgeStateStore(),
-      fetchImpl
-    })
+    doublePuppet
   });
   const phoneText = async (threemaMessageId: string, body: string, quotedThreemaMessageId?: string) => {
     await incoming.routeOwnMessage({ ...own, threemaMessageId, body, quotedThreemaMessageId });
     return timeline.at(-1)!;
   };
-  return { incoming, warnings, infos, events, reactions, threema, commands, timeline, deliver, fromClient, phoneText };
+  /** Synapse keeps the transaction IDs of an appservice in memory only. */
+  const restartHomeserver = () => byTransaction.clear();
+  return {
+    homeserver,
+    restartHomeserver,
+    incoming,
+    warnings,
+    infos,
+    events,
+    reactions,
+    threema,
+    commands,
+    timeline,
+    deliver,
+    fromClient,
+    phoneText
+  };
 }
 
 const pdf = { type: "file", mimeType: "application/pdf", fileName: "a.pdf", bytes: Buffer.from("%PDF-1.7") } as const;
@@ -153,10 +183,15 @@ for (const answers of [true, false]) {
 
   void test(`own messages from the phone are not sent to Threema again if the event arrives ${when}`, async () => {
     const t = await setup({ answers });
-    await t.phoneText("1", "hello");
-    await t.phoneText("2", "a reply", "1");
-    await t.incoming.routeOwnMessage({ ...own, threemaMessageId: "3", media: pdf });
-    await t.incoming.routeOwnMessage({ ...own, threemaMessageId: "4", media: { ...pdf, caption: "caption" } });
+    for (const send of [
+      () => t.phoneText("1", "hello"),
+      () => t.phoneText("2", "a reply", "1"),
+      () => t.incoming.routeOwnMessage({ ...own, threemaMessageId: "3", media: pdf }),
+      () => t.incoming.routeOwnMessage({ ...own, threemaMessageId: "4", media: { ...pdf, caption: "caption" } })
+    ]) {
+      if (!answers) await assert.rejects(send(), HomeserverUnavailableError);
+      await send(); // the repeat
+    }
 
     assert.equal(t.timeline.length, 4);
     assert.deepEqual(t.threema, []);
@@ -277,13 +312,7 @@ void test("an own message that cannot be mirrored is logged, without its text", 
   ]);
 
   const lost = await setup({ answers: false });
-  await lost.phoneText("1", "private");
-  assert.deepEqual(lost.warnings, [
-    [
-      { loginId: LOGIN, tag: CONVERSATION, threemaMessageId: "1" },
-      "Own Threema message not mirrored: the send as the owner failed"
-    ]
-  ]);
+  await assert.rejects(lost.phoneText("1", "private"), (error: Error) => !`${error.message}`.includes("private"));
 });
 
 void test("a mirrored message that looks like a command is not run as one", async () => {
@@ -350,5 +379,77 @@ void test("a copy of another user's mirrored message is a real one", async () =>
   const key = Object.keys(content).find((k) => k.endsWith(".mirrored"))!;
   const marker = { ...(content[key] as Content), room_id: "!of-bob:x", threema_message_id: "99" };
   await t.fromClient("m.room.message", { ...content, [key]: marker });
+  assert.equal(t.threema.length, 1);
+});
+
+/** The answer to a send is lost, and the homeserver restarts before it delivers the event: there are two then. */
+async function setupSentTwice() {
+  const t = await setup({ answers: false });
+  t.homeserver.delivers = false;
+  await assert.rejects(t.phoneText("1", "hello"), HomeserverUnavailableError);
+  t.restartHomeserver();
+  t.homeserver.answers = true;
+  const second = await t.phoneText("1", "hello");
+  assert.equal(t.timeline.length, 2);
+  return { ...t, first: t.timeline[0]!, second };
+}
+
+void test("a message that the bridge sent twice as the homeserver restarted does not reach the contact again", async () => {
+  const t = await setupSentTwice();
+  for (const event of [t.first, t.second, t.first]) await t.deliver(event);
+  assert.deepEqual(t.threema, []);
+  assert.equal((await t.events.listEvents()).length, 1);
+
+  // Also if both arrive before the bridge has the answer to the second one.
+  const early = await setup({ answers: false });
+  early.homeserver.delivers = false;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(early.phoneText("1", "hello"), HomeserverUnavailableError);
+    early.restartHomeserver();
+  }
+  await Promise.all(early.timeline.map(early.deliver));
+  assert.deepEqual(early.threema, []);
+  assert.equal((await early.events.listEvents()).length, 1);
+});
+
+void test("a copy of a message is still sent to the contact, also if it cannot be compared", async () => {
+  const t = await setup();
+  const { content } = await t.phoneText("1", "hello");
+  await t.fromClient("m.room.message", content);
+  assert.equal(t.threema.length, 1);
+  t.homeserver.readable = false;
+  await t.fromClient("m.room.message", content);
+  assert.equal(t.threema.length, 2);
+});
+
+for (const [when, state] of [
+  ["never arrived", { up: false }],
+  ["arrived without an answer", { answers: false }],
+  ["arrived without an answer, and is delivered late", { answers: false, delivers: false }]
+] as const) {
+  void test(`a reaction that ${when} is one reaction after the repeat, and can be withdrawn`, async () => {
+    const t = await setup();
+    await t.phoneText("1", "hello");
+    const reaction = { ...own, targetThreemaMessageId: "1", senderThreemaIdentity: OWN_IDENTITY, emoji: "👍" };
+    Object.assign(t.homeserver, state);
+    await assert.rejects(t.incoming.routeOwnReaction({ ...reaction, action: "apply" }), HomeserverUnavailableError);
+    Object.assign(t.homeserver, { up: true, answers: true, delivers: true });
+    await t.incoming.routeOwnReaction({ ...reaction, action: "apply" });
+    assert.deepEqual(
+      t.timeline.map((e) => e.type),
+      ["m.room.message", "m.reaction"]
+    );
+    await t.deliver(t.timeline[1]!);
+    await t.incoming.routeOwnReaction({ ...reaction, action: "withdraw" });
+    assert.equal(t.timeline.at(-1)!.redacts, t.timeline[1]!.event_id);
+    assert.deepEqual(t.threema, []);
+  });
+}
+
+void test("a copy of a message that was deleted since is still sent to the contact", async () => {
+  const t = await setup();
+  const { content } = await t.phoneText("1", "hello");
+  t.timeline[0] = { ...t.timeline[0]!, content: {} };
+  await t.fromClient("m.room.message", content);
   assert.equal(t.threema.length, 1);
 });

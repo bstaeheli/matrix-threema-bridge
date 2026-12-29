@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
-import { dispatchIncomingThreemaMessage } from "../src/session/liveDispatch.js";
+import type { ChildHandle } from "../src/worker/ChildWorkerClient.js";
+import { createClientFactory, dispatchIncomingThreemaMessage } from "../src/session/liveDispatch.js";
 import type { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 
 // Minimal stub that records which route* method was called and with what args.
@@ -129,4 +131,75 @@ void test("dispatchIncomingThreemaMessage: group media without groupName → rou
     }
   });
   assert.equal(calls.length, 0, "no route called for group media without groupName");
+});
+
+/** The client of a session whose worker process is `child`. */
+async function startClient(calls: unknown[][]) {
+  const child = Object.assign(new EventEmitter(), { send: () => {}, kill: () => {} });
+  const record =
+    (name: string) =>
+    async (...args: unknown[]) =>
+      void calls.push([name, ...args]);
+  const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+  const client = createClientFactory({
+    config: {
+      threema: { environment: "sandbox", tls_pinning: true, worker_startup_timeout_seconds: 5 },
+      double_puppet: { enabled: true },
+      bridge: { command_prefix: "!threema", features: { reactions: true, read_receipts: true } }
+    },
+    logger,
+    getIncomingText: () => ({
+      routeOwnReaction: record("reaction"),
+      routeOwnMessage: record("message")
+    }),
+    contactMessages: { deliver: record("deliver"), catchUp: record("catchUp") },
+    ownEvents: {
+      add: (owner: string, task: () => Promise<void>, bytes?: number) => {
+        calls.push(["add", owner, bytes]);
+        void task();
+      }
+    },
+    getReconnectSupervisor: () => ({}),
+    onSessionFailed: () => {},
+    onSessionRefused: () => {},
+    spawnChild: () => child as unknown as ChildHandle
+  } as unknown as Parameters<typeof createClientFactory>[0])({
+    profileDir: "/fake",
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice"
+  });
+  const loading = client.loadExistingIdentity({ keyStoragePassword: "test" } as never);
+  child.emit("message", { kind: "event", type: "ready" });
+  await loading;
+  return async (type: string, event: object) => {
+    child.emit("message", { kind: "event", type, event });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+}
+
+void test("before a reaction or message of the owner is sent, the missing messages of the chat are", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  const conversationTag = "contact-ECHOECHO";
+  await emit("ownReaction", {
+    conversationTag,
+    targetMessageId: "1",
+    senderIdentity: "ALICE001",
+    emoji: "x",
+    action: "apply"
+  });
+  await emit("ownMessage", { conversationTag, messageId: "2", media: fakeMedia });
+  assert.deepEqual(
+    calls.map(([name, first, second]) =>
+      name === "add" ? [name, first, second] : name === "catchUp" ? [name, second] : [name]
+    ),
+    [
+      ["add", "@alice:localhost", undefined],
+      ["catchUp", conversationTag],
+      ["reaction"],
+      ["add", "@alice:localhost", fakeMedia.bytes.length],
+      ["catchUp", conversationTag],
+      ["message"]
+    ]
+  );
 });

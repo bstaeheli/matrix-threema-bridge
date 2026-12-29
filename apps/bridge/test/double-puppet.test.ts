@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Logger } from "pino";
+import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
 import { DoublePuppetService, type FetchLike, type FetchResponseLike } from "../src/matrix/DoublePuppet.js";
 import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
@@ -19,6 +20,14 @@ const mirrored = (threemaMessageId?: string) => ({
     ...(threemaMessageId !== undefined && { threema_message_id: threemaMessageId })
   }
 });
+/** The send ID is random. */
+function withoutSendId(body: unknown): unknown {
+  const copy = structuredClone(body) as Record<string, Record<string, unknown>>;
+  const marker = copy["io.github.bstaeheli.matrix_threema_bridge.mirrored"]!;
+  assert.equal(typeof marker["send_id"], "string");
+  delete marker["send_id"];
+  return copy;
+}
 const HOMESERVER = "http://localhost:8008";
 const AS_TOKEN = "dp-as-token-secret";
 
@@ -210,7 +219,7 @@ for (const [cause, fail] of [
       handler: () => jsonResponse(200, { event_id: "$e" })
     });
     const react = () => service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍");
-    assert.equal(await react(), undefined);
+    await assert.rejects(react(), HomeserverUnavailableError);
     assert.equal(await service.stateFor(OWNER), "failed");
     up = true;
     assert.deepEqual(await react(), { matrixEventId: "$e" });
@@ -272,10 +281,13 @@ void test("an as_token with a line break does not end up in the log", async () =
       return Promise.resolve(jsonResponse(200, { user_id: OWNER }));
     }
   });
-  assert.equal(await service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍"), undefined);
-  assert.equal(warnings.length, 1);
+  await assert.rejects(service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍"), (error: Error) => {
+    warnings.push([error.message, error.stack, error.cause]);
+    return true;
+  });
+  await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$event");
   assert.equal(await service.stateFor(OWNER), "failed");
-  assert.equal(warnings.length, 2);
+  assert.equal(warnings.length, 3);
   assert.ok(warnings.every((warning) => JSON.stringify(warning).includes("TypeError")));
   assert.doesNotMatch(JSON.stringify(warnings), /secret-/);
 });
@@ -396,6 +408,60 @@ void test("a failed action is logged with its error code, without the token", as
   assert.ok(!JSON.stringify(warnings).includes(AS_TOKEN));
 });
 
+void test("only failures that are worth it are thrown for another try, with the pause the homeserver asks for", async () => {
+  let answer: () => FetchResponseLike | Promise<FetchResponseLike>;
+  const { service } = createService({ handler: () => answer() });
+  const text = () => service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" });
+  const retryAfter = async () => {
+    const error = await text().then(
+      () => assert.fail("no error"),
+      (err: unknown) => err
+    );
+    assert.ok(error instanceof HomeserverUnavailableError);
+    return error.retryAfterMs;
+  };
+  answer = () => jsonResponse(429, { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 1234 });
+  assert.equal(await retryAfter(), 1234);
+  answer = () => ({
+    ...jsonResponse(429, { errcode: "M_LIMIT_EXCEEDED" }),
+    headers: new Headers({ "retry-after": "7" })
+  });
+  assert.equal(await retryAfter(), 7000);
+  for (const [status, body] of [
+    [500, { errcode: "M_UNKNOWN" }],
+    [502, {}],
+    [404, {}]
+  ] as const) {
+    answer = () => jsonResponse(status, body);
+    assert.equal(await retryAfter(), undefined);
+  }
+  answer = () => Promise.reject(new TypeError("fetch failed"));
+  assert.equal(await retryAfter(), undefined);
+
+  for (const [status, body] of [
+    [400, { errcode: "M_BAD_JSON" }],
+    [403, { errcode: "M_FORBIDDEN" }],
+    [413, {}]
+  ] as const) {
+    answer = () => jsonResponse(status, body);
+    assert.equal(await text(), undefined);
+  }
+});
+
+void test("a send that is never answered ends, so that it does not block the next ones", async (t) => {
+  const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort(new DOMException("", "TimeoutError")));
+  const { service } = createService({
+    handler: ({ signal }) => (signal?.aborted ? Promise.reject(signal.reason as Error) : new Promise(() => {}))
+  });
+  const image = { type: "image", mimeType: "image/png", bytes: Buffer.from("x") } as const;
+  await assert.rejects(service.sendReactionAsOwner(OWNER, "!room:localhost", "$t", "👍"), /TimeoutError/);
+  await assert.rejects(service.sendMediaAsOwner(OWNER, "!room:localhost", image, "1"), /TimeoutError/);
+  assert.deepEqual(
+    timeout.mock.calls.map((call) => call.arguments[0]),
+    [10_000, 60_000, 300_000]
+  );
+});
+
 // --- Own-message mirroring (double puppeting, WP8/#60) ---
 
 void test("sendMessageAsOwner sends m.text as the owner and returns the event id", async () => {
@@ -418,7 +484,7 @@ void test("sendMessageAsOwner sends m.text as the owner and returns the event id
   );
   assert.equal(sendCall!.method, "PUT");
   assert.equal(sendCall!.authorization, `Bearer ${AS_TOKEN}`);
-  assert.deepEqual(sendCall!.body, { msgtype: "m.text", body: "hi from my phone", ...mirrored("1") });
+  assert.deepEqual(withoutSendId(sendCall!.body), { msgtype: "m.text", body: "hi from my phone", ...mirrored("1") });
 });
 
 void test("sendMessageAsOwner with a quote threads an m.in_reply_to relation", async () => {
@@ -436,7 +502,7 @@ void test("sendMessageAsOwner with a quote threads an m.in_reply_to relation", a
 
   assert.deepEqual(sent, { matrixEventId: "$own-reply-1" });
   const sendCall = requests.find((r) => !isWhoami(r));
-  assert.deepEqual(sendCall!.body, {
+  assert.deepEqual(withoutSendId(sendCall!.body), {
     msgtype: "m.text",
     body: "replying",
     "m.relates_to": { "m.in_reply_to": { event_id: "$orig-1" } },
@@ -486,7 +552,7 @@ void test("sendMediaAsOwner uploads then sends an m.image message as the owner",
 
   // No caption given, so "filename" is omitted (Matrix spec 1.10: body already IS the filename).
   const sendCall = requests.find((r) => r.url.includes("/send/m.room.message/"));
-  assert.deepEqual(sendCall!.body, {
+  assert.deepEqual(withoutSendId(sendCall!.body), {
     msgtype: "m.image",
     body: "photo.jpg",
     url: "mxc://localhost/abc123",
@@ -523,7 +589,7 @@ void test("sendMediaAsOwner uses the caption as body when a caption is present",
   assert.equal(body.filename, "doc.pdf");
 });
 
-void test("sendMediaAsOwner returns undefined when the upload fails, without attempting the send", async () => {
+void test("sendMediaAsOwner fails when the upload fails, without attempting the send", async () => {
   const { service } = createService({
     handler: (request) => {
       if (request.url.includes("/upload")) return jsonResponse(500, { errcode: "M_UNKNOWN" });
@@ -531,18 +597,25 @@ void test("sendMediaAsOwner returns undefined when the upload fails, without att
     }
   });
 
-  const sent = await service.sendMediaAsOwner(
-    OWNER,
-    "!room:localhost",
-    {
-      type: "image",
-      mimeType: "image/png",
-      bytes: Buffer.from("bytes")
-    },
-    "3"
-  );
+  const image = { type: "image", mimeType: "image/png", bytes: Buffer.from("bytes") } as const;
+  await assert.rejects(service.sendMediaAsOwner(OWNER, "!room:localhost", image, "3"), HomeserverUnavailableError);
+});
 
-  assert.equal(sent, undefined);
+void test("a file is uploaded once, however often its message is repeated", async () => {
+  let sends = 0;
+  const { service, requests } = createService({
+    handler: ({ url }) => {
+      if (url.includes("/upload")) return jsonResponse(200, { content_uri: "mxc://localhost/a" });
+      return ++sends < 3 ? jsonResponse(500, {}) : jsonResponse(200, { event_id: "$e" });
+    }
+  });
+  const image = { type: "image", mimeType: "image/png", bytes: Buffer.from("bytes") } as const;
+  const send = () => service.sendMediaAsOwner(OWNER, "!room:localhost", image, "3");
+  await assert.rejects(send(), HomeserverUnavailableError);
+  await assert.rejects(send(), HomeserverUnavailableError);
+  assert.deepEqual(await send(), { matrixEventId: "$e" });
+  assert.equal(requests.filter(({ url }) => url.includes("/upload")).length, 1);
+  assert.equal((requests.at(-1)!.body as { url: string }).url, "mxc://localhost/a");
 });
 
 void test("sendMediaAsOwner returns undefined when disabled, without any fetch", async () => {
