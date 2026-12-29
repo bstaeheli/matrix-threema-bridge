@@ -58,7 +58,8 @@ See [FEATURES.md](FEATURES.md) for the full capability matrix and current limita
 ## Commands
 
 Send these in the management room (your DM with `@threemabot`). The default prefix is
-`!threema`.
+`!threema`. In the management room you can leave it out, for example `status`. In all other rooms, a
+message is a command only with the prefix; without it, it goes to your contact.
 
 | Command                | What it does                                                    |
 | ---------------------- | --------------------------------------------------------------- |

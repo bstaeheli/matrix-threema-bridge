@@ -298,7 +298,7 @@ void test("reset-portal outside an owned portal room reports usage", async () =>
 
   await handler.handle({ body: "reset-portal", roomId: "!mgmt:localhost", sender: "@alice:localhost" });
 
-  assert.match(messenger.notices[0]?.body ?? "", /inside one of your own portal rooms/);
+  assert.match(messenger.notices[0]?.body ?? "", /^Run `!threema reset-portal` inside one of your own portal rooms/);
 });
 
 void test("reports pairing errors to the management room", async () => {

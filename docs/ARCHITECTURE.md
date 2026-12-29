@@ -717,7 +717,9 @@ Command model (implemented):
 !threema repair-rooms
 ```
 
-In a management room the `!threema` prefix is optional; the bare command word is accepted.
+In the user's management room the `!threema` prefix is optional; the bare command word is accepted. If none is
+stored (first contact, or after an unpair), a room with only the user and the bot counts as one. In all other
+rooms, above all in portals, only messages with the prefix are commands. Captions and file names never are.
 
 Pairing flow (process-per-login; resolves COR-08):
 

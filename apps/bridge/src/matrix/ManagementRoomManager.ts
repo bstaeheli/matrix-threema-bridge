@@ -120,6 +120,18 @@ export class ManagementRoomManager {
     await this.#fileInSpace(options.ownerMatrixUserId, loginId);
   }
 
+  /**
+   * True for the stored management room of the user. If none is stored (before the first adoption, or after
+   * an unpair deleted the login), a room with nobody but the user and the bot counts.
+   */
+  public async isManagementRoom(roomId: string, matrixUserId: string, botUserId: string): Promise<boolean> {
+    const logins = await this.#logins.listUserLogins(matrixUserId);
+    const stored = logins.flatMap(({ managementRoomId }) => managementRoomId ?? []);
+    if (stored.length > 0) return stored.includes(roomId);
+    const members = await this.#rooms.getJoinedMembers(roomId);
+    return members.length === 2 && members.includes(matrixUserId) && members.includes(botUserId);
+  }
+
   // --- Thin pass-throughs so callers only depend on the manager, not the room service. ---
 
   public async joinRoom(roomId: string): Promise<void> {
