@@ -159,6 +159,17 @@ void test("a file that is too large for Threema is refused with a notice", async
   ]);
 });
 
+void test("a text that is too long for Threema is refused with a notice, and the session does not get it", async () => {
+  const { send } = await setup(() => Promise.reject(new Error("not used")));
+  const body = "x".repeat(7001);
+  const reason = "The text is too long for Threema. Please shorten it, or split it into several messages.";
+  const text = await send("m.room.message", { msgtype: "m.text", body });
+  assert.deepEqual(text.notices, [`Not sent to Threema. ${reason}`]);
+  const relatesTo = { rel_type: "m.replace", event_id: "$known" };
+  const edit = await send("m.room.message", { msgtype: "m.text", body: `* ${body}`, newContentBody: body, relatesTo });
+  assert.deepEqual(edit.notices, [`Not changed in Threema. ${reason}`]);
+});
+
 void test("another user of the bridge is told that the chat is not theirs", async () => {
   const { send } = await setup(() => Promise.reject(new Error("not used")));
   const { notices } = await send("m.room.message", { msgtype: "m.text", body: "x" }, undefined, "@bob:localhost");

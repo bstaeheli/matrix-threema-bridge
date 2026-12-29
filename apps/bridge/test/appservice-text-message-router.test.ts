@@ -1194,17 +1194,39 @@ void test("still sends HEIC unchanged and does not request a thumbnail for it (#
   });
 });
 
-void test("refuses a file that is too large for Threema before it gets into the queue", async () => {
-  const message = "The file is too large for Threema (at most 100 MiB). Please send a smaller file.";
-  const maxSize = 100 * 1024 * 1024 - 16; // the encryption adds 16 bytes
-  const refused = await routeImage({ data: Buffer.alloc(maxSize + 1), content: { msgtype: "m.file" } });
-  await assert.rejects(refused.send(), { name: "UserFacingError", message });
-  assert.equal(refused.media(), undefined);
+void test("refuses what is too large for Threema before it gets into the queue", async () => {
+  const tooLarge = "The file is too large for Threema (at most 100 MiB). Please send a smaller file.";
+  const tooLongText = "The text is too long for Threema. Please shorten it, or split it into several messages.";
+  const tooLongCaption =
+    "The caption or the file name is too long for Threema. Please shorten it, or send the caption as a separate message.";
+  const file = (content: Partial<MatrixTextMessageEvent["content"]>, size = 1) =>
+    routeImage({ data: Buffer.alloc(size), content: { msgtype: "m.file", ...content } });
+  const maxFile = 100 * 1024 * 1024 - 16; // the encryption adds 16 bytes
 
-  const info = { size: maxSize };
-  const accepted = await routeImage({ data: Buffer.alloc(maxSize), content: { msgtype: "m.file", info } });
-  await accepted.send();
-  assert.equal(accepted.media()?.bytes.length, maxSize);
+  const refused = [
+    [tooLongText, await file({ msgtype: "m.text", body: "x".repeat(7001) })],
+    [tooLongText, await file({ msgtype: "m.text", body: "ü".repeat(3501) })],
+    [tooLarge, await file({}, maxFile + 1)],
+    [tooLarge, await file({ info: { size: maxFile + 1 } })],
+    [tooLongCaption, await file({ filename: "a.pdf", body: "x".repeat(7000) })],
+    [tooLongCaption, await file({ filename: "a.pdf", body: "\n".repeat(3500) })],
+    [tooLongCaption, await file({ body: "x".repeat(7000) })],
+    [tooLongCaption, await file({ info: { mimetype: `a/${"b".repeat(7000)}` } })]
+  ] as const;
+  for (const [message, { send, client }] of refused) {
+    await assert.rejects(send(), { name: "UserFacingError", message });
+    assert.deepEqual([client.sentTexts, client.sentMedia], [[], []]);
+  }
+
+  const accepted = [
+    await file({ msgtype: "m.text", body: "x".repeat(7000) }),
+    await file({ info: { size: maxFile } }, maxFile),
+    await file({ filename: "a.pdf", body: "x".repeat(6900) })
+  ];
+  for (const { send, client } of accepted) {
+    await send();
+    assert.equal(client.sentTexts.length + client.sentMedia.length, 1);
+  }
 });
 
 void test("a declared size saves the download of a file that is too large", async () => {
