@@ -229,7 +229,7 @@ export class ManagementCommandHandler {
       await this.#onPairingComplete(event.sender);
       await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
     } catch (error) {
-      if (error instanceof PairingStoppedError) return; // reported by stop-pairing
+      if (error instanceof PairingStoppedError) return; // reported by stop-pairing or unpair
       const message = error instanceof Error ? error.message : String(error);
       await this.#messenger.sendNotice(
         event.roomId,

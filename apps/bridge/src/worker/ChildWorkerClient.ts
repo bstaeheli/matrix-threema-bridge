@@ -219,7 +219,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
    * profile while it is about to be replaced. A second pairing would write to the same directory.
    * The value stops the pairing.
    */
-  static readonly #pairings = new Map<string, () => Promise<boolean>>();
+  static readonly #pairings = new Map<string, (discard: boolean) => Promise<boolean>>();
 
   readonly #loginId: string;
   readonly #profileDir: string;
@@ -671,6 +671,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     let fatalError: Error | undefined;
     /** The key storage is being written and Threema links the device: too late to stop. */
     let completing = false;
+    let discarded = false;
 
     const endpoint = new RpcEndpoint({
       send: (msg) => child.send(msg as ParentToChildMessage),
@@ -703,11 +704,14 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       });
     });
 
-    ChildWorkerClient.#pairings.set(this.#profileDir, async () => {
-      if (completing || fatalError !== undefined) return false;
-      fatalError = new PairingStoppedError();
-      this.#logger?.info({ loginId: this.#loginId }, "Stopping the Threema pairing");
-      void this.#terminateChild(child);
+    ChildWorkerClient.#pairings.set(this.#profileDir, async (discard) => {
+      if (!discard && (completing || fatalError !== undefined)) return false;
+      discarded ||= discard;
+      if (fatalError === undefined) {
+        fatalError = new PairingStoppedError();
+        this.#logger?.info({ loginId: this.#loginId }, "Stopping the Threema pairing");
+        void this.#terminateChild(child);
+      }
       // The pairing can still win, if the child succeeded before the signal reached it.
       return await result.then(
         () => false,
@@ -737,6 +741,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // closed before the caller forks a session child (COR-08).
         await exited;
         await this.#refusedChildExit;
+        if (discarded) {
+          await this.#discardFailedPairing();
+          throw new PairingStoppedError();
+        }
         await activatePairedProfile(this.#profileDir);
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
         return { profileDir: this.#profileDir, states };
@@ -748,8 +756,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     return result;
   }
 
-  public async stopPairing(): Promise<boolean> {
-    return (await ChildWorkerClient.#pairings.get(this.#profileDir)?.()) ?? false;
+  public async stopPairing(discard = false): Promise<boolean> {
+    return (await ChildWorkerClient.#pairings.get(this.#profileDir)?.(discard)) ?? false;
   }
 
   // ---------------------------------------------------------------------------

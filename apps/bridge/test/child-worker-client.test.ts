@@ -748,6 +748,7 @@ async function setupPairing(pairingTimeoutMs = 60_000) {
       sendImage: () => Promise.resolve()
     },
     stopPairingForUser: (user) => manager.stopPairing(user),
+    unpairUser: (user) => manager.unpairUser(user),
     onPairingComplete: () => Promise.resolve(void completed++)
   });
   const send = (command: string, sender = "@alice:x") =>
@@ -769,6 +770,7 @@ async function setupPairing(pairingTimeoutMs = 60_000) {
     send,
     logins,
     createSession,
+    stopAll: () => manager.stopAllSessions(),
     /** Everything the user has read since the start of the pairing. */
     texts: () => notices.filter((n) => !n.startsWith("Starting")),
     completed: () => completed,
@@ -831,6 +833,42 @@ for (const late of ["encrypting", "registered", "reply"] as const) {
     await t.cleanup();
   });
 }
+
+for (const late of [undefined, "encrypting", "reply"] as const) {
+  void test(`unpair ends a running pairing and discards its result (${late})`, async () => {
+    const t = await setupPairing();
+    const { running, child } = await t.pair();
+    if (late === "encrypting") child.emitPairingState({ state: "syncing", phase: "encrypting" });
+    child.exitOnSigterm = late !== "reply";
+    const unpaired = t.send("unpair");
+    while (late === "reply" && child.killSignals.length === 0) await sleep(1);
+    if (late === "reply") {
+      child.replyOk(lastSentId(child), undefined);
+      child.emit("exit", 0, null);
+    }
+    await Promise.all([running, unpaired]);
+    assert.deepEqual(child.killSignals, ["SIGTERM"]);
+    assert.equal(t.completed(), 0);
+    assert.deepEqual(await t.dirs(), []);
+    assert.equal(await t.logins.getDefaultLogin("@alice:x"), undefined);
+    assert.deepEqual(
+      t.texts().filter((text) => /removed|failed|stopped|successful/.test(text)),
+      ["✅ Threema session removed. You can pair again with `pair`."]
+    );
+    await t.cleanup();
+  });
+}
+
+void test("shutdown ends a running pairing and keeps the old profile", async () => {
+  const t = await setupPairing();
+  const { running, child } = await t.pair();
+  await t.stopAll();
+  assert.deepEqual(child.killSignals, ["SIGTERM"]);
+  assert.deepEqual(await t.dirs(), [t.profile]);
+  assert.equal(await t.key(), "old");
+  await running;
+  await t.cleanup();
+});
 
 void test("a pairing that is not completed in time tells the user what to do next", async () => {
   const t = await setupPairing(20);

@@ -9,8 +9,9 @@ export interface ThreemaBridgeClient {
   /**
    * Stops the running pairing of this login, which then rejects with {@link PairingStoppedError}. Resolves
    * once that is done; false if there is nothing to stop, or if the pairing is already being completed.
+   * With `discard`, a pairing that is being completed is stopped too, and its result is thrown away.
    */
-  stopPairing?(): Promise<boolean>;
+  stopPairing?(discard?: boolean): Promise<boolean>;
   sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage>;
   sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage>;
   /** Apply or withdraw an emoji reaction on an existing Threema message. */
