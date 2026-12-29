@@ -413,6 +413,41 @@
 
     const BACKFILL_MEDIA_TYPES = ["file", "image", "video", "audio"];
 
+    // For a stop: resolves once all tasks (messages, edits, deletions, ...) are done, or if that is not possible
+    // in time. The next start does not send the rest.
+    function createSendingTracker(manager) {
+      const { taskManager } = manager._services;
+      let open = 0;
+      let onIdle = () => {};
+      const schedule = taskManager.schedule.bind(taskManager);
+      taskManager.schedule = (task) => {
+        const result = schedule(task);
+        open += 1;
+        const done = () => {
+          open -= 1;
+          if (open === 0) onIdle();
+        };
+        result.then(done, done);
+        return result;
+      };
+
+      return async function finishSending(limitMs = 10_000) {
+        if (open === 0) return;
+        let timer;
+        let unsubscribe = () => {};
+        await new Promise((resolve) => {
+          onIdle = resolve;
+          timer = setTimeout(resolve, limitMs);
+          unsubscribe = manager.state.subscribe((state) => {
+            if (state !== 3) resolve(); // not CONNECTED
+          });
+        });
+        clearTimeout(timer);
+        unsubscribe();
+        if (open > 0) hlog("warn", `[headless] stopping with ${open} task(s) that Threema has not confirmed`);
+      };
+    }
+
     // List the inbound messages received after sinceMs across ALL conversations, oldest first. Only
     // ids: contents are fetched one by one (fetchBackfillMessage), so neither the number of messages
     // nor their media size needs a cap. `complete` is false if something could not be read, so that
@@ -1222,6 +1257,13 @@
         }
       }
 
+      let finishSending;
+      try {
+        if (capturedHandle) finishSending = createSendingTracker(capturedHandle.connectionManager);
+      } catch (err) {
+        hlog("warn", "[headless] a stop cannot wait for outgoing messages:", err?.message ?? err);
+      }
+
       async function sendTextMessage(recipientIdentity, text, quotedMessageId) {
         if (!capturedHandle) {
           throw new Error("Backend handle not captured - cannot send messages");
@@ -1476,7 +1518,7 @@
       }
 
       const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, ownThreemaIdentity };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, finishSending, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

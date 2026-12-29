@@ -25,8 +25,8 @@ services:
     # (docs/DEPLOYMENT.md, "Running as a different user"):
     # user: "991:991"
     restart: unless-stopped
-    # Docker's default of 10s can be too short: at shutdown the bridge finishes a running
-    # catch-up send (up to 5s) and then stops the per-login workers one after another.
+    # Docker's default of 10s can be too short: at shutdown the bridge finishes the events from
+    # Matrix (up to 5s), waits until Threema has them (up to 10s) and stops the workers.
     stop_grace_period: 30s
     environment:
       - BRIDGE_CONFIG=/data/config/config.yaml

@@ -305,9 +305,12 @@ it forks the compiled `dist/worker/worker.js`.
   phase, a stop is refused, because Threema has linked the device by then. `!threema unpair` ends a
   running pairing in any phase and discards its result. A shutdown ends it like `stop-pairing`,
   so it does not wait for a pairing that Threema is just completing: the user then has to pair again.
-- **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
-  graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
-  (preserving the COR-07 ordering at the parent level).
+- **Shutdown:** the parent closes the Matrix listener, gives the events that are left up to 5 s (see "Order" below),
+  cancels pending reconnects, stops all children at the same time, and closes the database. Before a child
+  disconnects, it waits up to 10 s until Threema has what is queued (`finishSending`), because that queue is only in
+  memory: messages, reactions, edits and deletions. It does not wait if nothing is queued or if there is no
+  connection. A child that hangs is ended with SIGTERM, then SIGKILL. All this takes less than 30 s in the worst case,
+  so `stop_grace_period` should be 30 s. Only this shutdown waits: `unpair`, a pairing and a reconnect do not.
 - **Loss of the parent:** if the parent is killed, crashes or ends itself after an unexpected error, the IPC
   channel closes, and each child, also a loading or pairing one, logs that and exits. Otherwise the open
   connection to Threema would keep it running next to the new child after a restart. A child that is already

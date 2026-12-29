@@ -133,6 +133,7 @@ export class HeadlessBackendRuntimeLoader {
       waitForBacklogProcessed?: () => Promise<void>;
       listBackfillCandidates?: LoadedThreemaIdentity["listBackfillCandidates"];
       fetchBackfillMessage?: LoadedThreemaIdentity["fetchBackfillMessage"];
+      finishSending?: () => Promise<void>;
       disconnect?: () => Promise<void>;
       ownThreemaIdentity?: string;
     };
@@ -151,7 +152,8 @@ export class HeadlessBackendRuntimeLoader {
       markConversationRead: result.markConversationRead,
       waitForBacklogProcessed: result.waitForBacklogProcessed,
       listBackfillCandidates: result.listBackfillCandidates,
-      fetchBackfillMessage: result.fetchBackfillMessage
+      fetchBackfillMessage: result.fetchBackfillMessage,
+      finishSending: result.finishSending
     };
   }
 

@@ -101,6 +101,12 @@ export interface FetchBackfillCommand {
   readonly messageId: string;
 }
 
+export interface FinishSendingCommand {
+  readonly kind: "command";
+  readonly type: "finishSending";
+  readonly id: string;
+}
+
 export interface DisconnectCommand {
   readonly kind: "command";
   readonly type: "disconnect";
@@ -126,6 +132,7 @@ export type ParentToChildMessage =
   | WaitForBacklogCommand
   | ListBackfillCommand
   | FetchBackfillCommand
+  | FinishSendingCommand
   | DisconnectCommand
   | StartPairingCommand;
 
@@ -145,6 +152,7 @@ export type CommandResultMap = {
   waitForBacklog: void;
   listBackfill: BackfillCandidateList;
   fetchBackfill: BackfillFetchResult;
+  finishSending: void;
   disconnect: void;
   startPairing: void;
 };

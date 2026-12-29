@@ -332,6 +332,10 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     return await fetchFn(conversationTag, messageId);
   }
 
+  public async finishSending(): Promise<void> {
+    await this.#loadedIdentity?.finishSending?.();
+  }
+
   public async disconnect(): Promise<void> {
     await this.#loadedIdentity?.disconnect?.();
     this.#loadedIdentity = undefined;

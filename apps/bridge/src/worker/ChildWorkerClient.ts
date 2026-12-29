@@ -43,6 +43,7 @@ import type {
   DisconnectCommand,
   EditMessageCommand,
   FetchBackfillCommand,
+  FinishSendingCommand,
   ListBackfillCommand,
   MarkReadCommand,
   ParentToChildMessage,
@@ -139,6 +140,8 @@ function defaultSpawnChild(params: SpawnChildParams): ChildHandle {
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 // Pairing is interactive (scan a QR, confirm an emoji), so it gets a generous bound.
 const DEFAULT_PAIRING_TIMEOUT_MS = 300_000;
+// The worker itself stops waiting after 10 s.
+const DEFAULT_FINISH_SENDING_TIMEOUT_MS = 11_000;
 // How long to wait for the graceful `disconnect` round-trip before killing.
 const DEFAULT_DISCONNECT_TIMEOUT_MS = 3_000;
 // How long to wait after SIGTERM before escalating to SIGKILL.
@@ -166,6 +169,8 @@ export interface ChildWorkerClientOptions {
   readonly logger?: pino.Logger;
   readonly startupTimeoutMs?: number;
   readonly pairingTimeoutMs?: number;
+  /** In case the child hangs, see {@link ThreemaBridgeClient.finishSending}. */
+  readonly finishSendingTimeoutMs?: number;
   /** Bound on the graceful disconnect round-trip before the child is killed. */
   readonly disconnectTimeoutMs?: number;
   /** Grace period after SIGTERM before escalating to SIGKILL. */
@@ -242,6 +247,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #logger: pino.Logger | undefined;
   readonly #startupTimeoutMs: number;
   readonly #pairingTimeoutMs: number;
+  readonly #finishSendingTimeoutMs: number;
   readonly #disconnectTimeoutMs: number;
   readonly #killGraceMs: number;
   readonly #spawnChild: (params: SpawnChildParams) => ChildHandle;
@@ -277,6 +283,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#logger = options.logger;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.#pairingTimeoutMs = options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS;
+    this.#finishSendingTimeoutMs = options.finishSendingTimeoutMs ?? DEFAULT_FINISH_SENDING_TIMEOUT_MS;
     this.#disconnectTimeoutMs = options.disconnectTimeoutMs ?? DEFAULT_DISCONNECT_TIMEOUT_MS;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.#spawnChild = options.spawnChild ?? defaultSpawnChild;
@@ -572,6 +579,20 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       return Promise.reject(this.#notLoadedError());
     }
     return endpoint.request<FetchBackfillCommand>({ type: "fetchBackfill", conversationTag, messageId });
+  }
+
+  // ---------------------------------------------------------------------------
+  // finishSending
+  // ---------------------------------------------------------------------------
+
+  public async finishSending(): Promise<void> {
+    if (!this.#ready || this.#endpoint === undefined) return;
+    try {
+      const finished = this.#endpoint.request<FinishSendingCommand>({ type: "finishSending" });
+      await withTimeout(finished, this.#finishSendingTimeoutMs, "the worker did not answer in time");
+    } catch (err) {
+      this.#logger?.warn({ err, loginId: this.#loginId }, "Could not wait until Threema has all messages");
+    }
   }
 
   // ---------------------------------------------------------------------------

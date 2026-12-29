@@ -6,6 +6,7 @@ import type {
   DisconnectCommand,
   EditMessageCommand,
   FetchBackfillCommand,
+  FinishSendingCommand,
   HasIdentityCommand,
   ListBackfillCommand,
   LoadCommand,
@@ -127,6 +128,11 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result });
   }
 
+  async function handleFinishSending(command: FinishSendingCommand): Promise<void> {
+    await client.finishSending?.();
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
   async function handleDisconnect(command: DisconnectCommand): Promise<void> {
     await client.disconnect();
     // Do NOT exit here — the parent kills the child. Just respond.
@@ -179,6 +185,9 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
             break;
           case "fetchBackfill":
             await handleFetchBackfill(command);
+            break;
+          case "finishSending":
+            await handleFinishSending(command);
             break;
           case "disconnect":
             await handleDisconnect(command);
