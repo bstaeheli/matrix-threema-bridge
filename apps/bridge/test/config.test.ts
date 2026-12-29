@@ -9,9 +9,14 @@ import { createAllowedUserMatcher, DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS, loadC
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
 
+/** The example config with the placeholder tokens replaced, as an operator has to do it. */
+async function readExample(): Promise<string> {
+  return (await readFile(exampleConfigPath, "utf8")).replaceAll("REPLACE_WITH_RANDOM_TOKEN", "test-token");
+}
+
 /** Load the example config with extra YAML appended (for config-variant tests). */
-async function loadExampleWithExtra(extraYaml: string) {
-  const base = await readFile(exampleConfigPath, "utf8");
+async function loadExampleWithExtra(extraYaml = "") {
+  const base = await readExample();
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-config-"));
   try {
     const configPath = path.join(tempDir, "config.yaml");
@@ -23,14 +28,14 @@ async function loadExampleWithExtra(extraYaml: string) {
 }
 
 void test("loads the development example config", async () => {
-  const config = await loadConfig(path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example"));
+  const config = await loadExampleWithExtra();
 
   assert.equal(config.homeserver.domain, "localhost");
   assert.equal(config.database.type, "postgres");
   assert.equal(config.threema.environment, "sandbox");
   assert.equal(config.logging.format, "json");
-  assert.equal(config.appservice.as_token, "REPLACE_WITH_RANDOM_TOKEN");
-  assert.equal(config.appservice.hs_token, "REPLACE_WITH_RANDOM_TOKEN");
+  assert.equal(config.appservice.as_token, "test-token");
+  assert.equal(config.appservice.hs_token, "test-token");
   assert.equal(config.appservice.sender_localpart, "threemabot");
   assert.equal(config.appservice.id, "matrix-threema-bridge");
   assert.deepEqual(config.bridge.allowed_users, ["@*:localhost"]);
@@ -52,7 +57,7 @@ void test("double_puppet enabled without as_token is rejected", async () => {
 
 /** Load the example config with extra keys inserted into the `threema:` block. */
 async function loadExampleWithThreemaKeys(threemaYaml: string) {
-  const base = await readFile(exampleConfigPath, "utf8");
+  const base = await readExample();
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-config-"));
   try {
     const configPath = path.join(tempDir, "config.yaml");
@@ -68,7 +73,7 @@ void test("worker startup timeout defaults, is configurable, and can be overridd
   const previous = process.env[envKey];
   delete process.env[envKey];
   try {
-    const defaults = await loadConfig(exampleConfigPath);
+    const defaults = await loadExampleWithExtra();
     assert.equal(defaults.threema.worker_startup_timeout_seconds, DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS);
 
     const configured = await loadExampleWithThreemaKeys("  worker_startup_timeout_seconds: 900");
@@ -80,15 +85,15 @@ void test("worker startup timeout defaults, is configurable, and can be overridd
     assert.equal(maxed.threema.worker_startup_timeout_seconds, 2147483);
 
     process.env[envKey] = "1200";
-    assert.equal((await loadConfig(exampleConfigPath)).threema.worker_startup_timeout_seconds, 1200);
+    assert.equal((await loadExampleWithExtra()).threema.worker_startup_timeout_seconds, 1200);
 
     process.env[envKey] = "2147483";
-    assert.equal((await loadConfig(exampleConfigPath)).threema.worker_startup_timeout_seconds, 2147483);
+    assert.equal((await loadExampleWithExtra()).threema.worker_startup_timeout_seconds, 2147483);
     process.env[envKey] = "2147484";
-    await assert.rejects(loadConfig(exampleConfigPath), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
+    await assert.rejects(loadExampleWithExtra(), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
 
     process.env[envKey] = "soon";
-    await assert.rejects(loadConfig(exampleConfigPath), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
+    await assert.rejects(loadExampleWithExtra(), /BRIDGE_WORKER_STARTUP_TIMEOUT_SECONDS/);
   } finally {
     if (previous === undefined) {
       delete process.env[envKey];

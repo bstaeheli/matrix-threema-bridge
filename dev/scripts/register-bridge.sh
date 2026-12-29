@@ -31,11 +31,18 @@ if [ ! -f "$REGISTRATION_SOURCE" ]; then
   exit 1
 fi
 
+if [ ! -r "$REGISTRATION_SOURCE" ]; then
+  echo "ERROR: No permission to read $REGISTRATION_SOURCE."
+  echo "The bridge in the dev container runs as root: sudo chown \"\$USER\" \"$REGISTRATION_SOURCE\""
+  exit 1
+fi
+
 echo "=== Registering bridge AppService with Synapse ==="
 echo ""
 
 echo "[1/3] Copying registration.yaml to Synapse appservices directory..."
-cp "$REGISTRATION_SOURCE" "$REGISTRATION_DEST"
+# The bridge writes the file for its own user only, but Synapse runs as another one (dev tokens only).
+install -m 644 "$REGISTRATION_SOURCE" "$REGISTRATION_DEST"
 echo "      Written: $REGISTRATION_DEST"
 
 # Optional double-puppet registration (never overwrites; token is not echoed).

@@ -4,7 +4,14 @@ import { writeFile } from "node:fs/promises";
 import { ZodError } from "zod";
 import { createAllowedUserMatcher, loadConfig } from "./config.js";
 import { createLogger } from "./logging.js";
-import { workspaceRoot, BRIDGE_VERSION, resolveConfigPath, hasArgument, openDatabase } from "./bootstrap.js";
+import {
+  workspaceRoot,
+  BRIDGE_VERSION,
+  resolveConfigPath,
+  missingConfigHint,
+  hasArgument,
+  openDatabase
+} from "./bootstrap.js";
 import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
 import {
   isBridgeGhostUser,
@@ -45,7 +52,7 @@ import {
 } from "./startup/backfill.js";
 
 async function main(): Promise<void> {
-  const configPath = await resolveConfigPath();
+  const configPath = resolveConfigPath();
   const bootstrapLogger = createLogger();
 
   try {
@@ -65,7 +72,8 @@ async function main(): Promise<void> {
         pushEphemeral: config.bridge.features.read_receipts
       });
       const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
-      await writeFile(registrationPath, registrationYaml, "utf8");
+      // It contains both tokens. The mode applies only to a new file; an existing one keeps its own.
+      await writeFile(registrationPath, registrationYaml, { encoding: "utf8", mode: 0o600 });
       logger.info({ registrationPath }, "AppService registration file written");
       return;
     }
@@ -488,11 +496,9 @@ async function main(): Promise<void> {
 
     logger.info("Matrix-Threema bridge is running");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      bootstrapLogger.error(
-        { configPath },
-        "Bridge config file not found. Copy dev/config/bridge.dev.yaml.example to dev/config/bridge.dev.yaml first."
-      );
+    const { code, path: errorPath } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" && errorPath === configPath) {
+      bootstrapLogger.error({ configPath }, `Bridge config file not found. ${missingConfigHint()}`);
       process.exitCode = 1;
       return;
     }
@@ -504,9 +510,7 @@ async function main(): Promise<void> {
     }
 
     const hint =
-      (error as NodeJS.ErrnoException).code === "EACCES"
-        ? `: no permission${describeProcessUser()}, check the owner of the path in the error`
-        : "";
+      code === "EACCES" ? `: no permission${describeProcessUser()}, check the owner of the path in the error` : "";
     bootstrapLogger.error({ err: error }, `Bridge startup failed${hint}`);
     process.exitCode = 1;
   }

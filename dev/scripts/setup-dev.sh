@@ -39,8 +39,11 @@ mkdir -p \
 touch dev/synapse/appservices/.gitkeep
 
 if [ ! -f dev/config/bridge.dev.yaml ]; then
-  cp dev/config/bridge.dev.yaml.example dev/config/bridge.dev.yaml
-  echo "      Created dev/config/bridge.dev.yaml from the example."
+  random_token() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+  sed -e "s/^  as_token: REPLACE_WITH_RANDOM_TOKEN$/  as_token: $(random_token)/" \
+    -e "s/^  hs_token: REPLACE_WITH_RANDOM_TOKEN$/  hs_token: $(random_token)/" \
+    dev/config/bridge.dev.yaml.example > dev/config/bridge.dev.yaml
+  echo "      Created dev/config/bridge.dev.yaml from the example, with new tokens."
 fi
 
 git -C vendor/threema-desktop sparse-checkout add \

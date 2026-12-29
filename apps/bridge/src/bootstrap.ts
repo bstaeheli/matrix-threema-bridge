@@ -1,4 +1,3 @@
-import { access } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -10,28 +9,21 @@ import type { SqlExecutor } from "./storage/sql.js";
 
 export const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
-export const exampleConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml.example");
 
 // Bridge release version, injected at image build time via the BRIDGE_VERSION
 // build-arg/env. Falls back to "dev" for local runs. This is the bridge's own
 // version and is intentionally separate from the Threema client BUILD_VERSION.
 export const BRIDGE_VERSION = process.env.BRIDGE_VERSION ?? "dev";
 
-export async function resolveConfigPath(): Promise<string> {
-  if (process.env.BRIDGE_CONFIG !== undefined) {
-    return process.env.BRIDGE_CONFIG;
-  }
+export function resolveConfigPath(): string {
+  return process.env.BRIDGE_CONFIG ?? defaultConfigPath;
+}
 
-  try {
-    await access(defaultConfigPath);
-    return defaultConfigPath;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-  }
-
-  return exampleConfigPath;
+/** Tells how to create the missing config file, in the container image or when running from source. */
+export function missingConfigHint(): string {
+  return process.env.BRIDGE_PREBUILT_RUNTIME === "1"
+    ? "Create it from docker/config.production.yaml.example, see docs/DEPLOYMENT.md, Step 2."
+    : "Copy dev/config/bridge.dev.yaml.example to dev/config/bridge.dev.yaml, or set BRIDGE_CONFIG to your file.";
 }
 
 export function hasArgument(name: string): boolean {

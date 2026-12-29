@@ -92,7 +92,8 @@ matrix-threema-bridge/            ← run all docker compose commands here
 
 Generate the secrets (`openssl rand -hex 32` each) and set them:
 
-- `appservice.as_token` and `appservice.hs_token` in `config/config.yaml`.
+- `appservice.as_token` and `appservice.hs_token` in `config/config.yaml`. The bridge does not start
+  with the placeholder `GENERATE_ME`.
 - `THREEMA_KEY_STORAGE_PASSWORD` in `.env` — encrypts the Threema key storage; never
   change it after users have paired.
 - `POSTGRES_PASSWORD` in `.env` — **must be identical** to the password inside
@@ -144,10 +145,16 @@ The bridge and your homeserver must reach each other. Pick whichever matches you
 
   Then use container names in the config — e.g. `homeserver.address: http://synapse:8008`
   and `appservice.address: http://matrix-threema-bridge:9000`.
-- **Homeserver runs on the host (not in Docker).** Use host-reachable URLs — e.g.
-  `homeserver.address: http://<host-ip>:8008`, and expose the bridge's port `9000` (the
-  compose file already publishes it) so the homeserver can reach
-  `appservice.address: http://<host-ip>:9000`.
+- **Homeserver runs on the same host, not in Docker.** The compose file publishes the bridge's port on
+  `127.0.0.1`, so use `appservice.address: http://127.0.0.1:9000`. For `homeserver.address` use a
+  host-reachable URL, e.g. `http://<host-ip>:8008`, because inside the bridge container `127.0.0.1`
+  is the container itself.
+- **Homeserver runs on another host, or in a container without a shared network.** Set
+  `BRIDGE_BIND_ADDRESS` in `.env` to the address of this host that the homeserver can reach: its private
+  address, or the gateway address of the homeserver's Docker network. Then use
+  `appservice.address: http://<that address>:9000` and a `homeserver.address` that the bridge can reach.
+  Avoid `0.0.0.0`, and restrict access with a firewall. Ports published by Docker commonly bypass front
+  ends such as `ufw`, so check the result from another machine.
 
 ## Step 4: Start the bridge (registration is auto-generated)
 
@@ -171,8 +178,13 @@ If it is missing after a few seconds, see [Troubleshooting](#troubleshooting).
 Make the generated `config/registration.yaml` known to your homeserver and reload it. For
 **Synapse**:
 
-1. Copy `config/registration.yaml` to the Synapse host. Only the user that runs Synapse needs to be
-   able to read the copy.
+1. Give Synapse its own copy, owned by the user that runs Synapse (uid 991 by default in the official
+   image). It cannot read the original if it runs as another user than the bridge:
+
+   ```bash
+   sudo install -m 600 -o 991 config/registration.yaml /path/to/registration.yaml
+   ```
+
 2. Add it to `homeserver.yaml`:
 
    ```yaml
@@ -188,18 +200,19 @@ registration procedure with the same `registration.yaml`.
 The bridge fills `registration.yaml` from your `config.yaml`, but only when it creates the file. If you
 later change `homeserver.domain`, `bridge.features.read_receipts` or, under `appservice`, `address`,
 `as_token`, `hs_token`, `id` or `sender_localpart`, delete `config/registration.yaml`, restart the
-bridge, restrict the mode of the new file (see below) and register it with your homeserver again.
+bridge and register the new file with your homeserver again (for Synapse: replace the copy).
 
 > `registration.yaml` contains full impersonation credentials for the bridge — keep it
-> readable only by the bridge and your homeserver, never world-readable. The bridge creates it with
-> the default mode, so restrict it: `sudo chmod 600 config/registration.yaml`. If your homeserver
-> reads this file directly instead of a copy, use mode 640 and a group that the homeserver is in.
+> readable only by the bridge and your homeserver, never world-readable. From v0.7.2 on the bridge
+> creates it with mode 600, and it never changes the mode of an existing file. If your homeserver reads
+> this file directly instead of a copy, use mode 640 and a group that the homeserver is in.
 
 ## Step 6: Verify
 
 ```bash
 # Bridge is up (unauthenticated liveness probe; intentionally no version):
-curl -s http://localhost:9000/health      # → {"ok":true}
+# (with BRIDGE_BIND_ADDRESS, use that address instead of 127.0.0.1)
+curl -s http://127.0.0.1:9000/health      # → OK
 
 # Follow logs:
 docker compose -f docker-compose.production.yml logs -f bridge
@@ -273,6 +286,28 @@ available, so use v0.7.0 or later.
 
 Change the `image:` line of the `bridge` service in your compose file before you pull. Volumes,
 config and registration are unaffected by the move.
+
+### Upgrading to v0.7.2 or later: port 9000 on loopback only
+
+`docker-compose.production.yml` now publishes port 9000 on `127.0.0.1` instead of all interfaces. This
+affects you once you take over the new compose file, and only if your homeserver reaches the bridge
+through an address of the host (`appservice.address: http://<host-ip>:9000`). Nothing changes if both
+share a Docker network. Before you restart, do one of these:
+
+- Set `BRIDGE_BIND_ADDRESS=<host-ip>` in `.env`. Nothing else changes.
+- If the homeserver runs on the same host, not in Docker: change the address to `http://127.0.0.1:9000`
+  in `config.yaml` (`appservice.address`) **and** in every copy of `registration.yaml` (`url`), because
+  the bridge does not update an existing file. Then restart the homeserver and the bridge.
+
+### Upgrading to v0.7.2 or later: tokens and registration file
+
+- The bridge no longer starts if `appservice.as_token` or `hs_token` is still the placeholder
+  `GENERATE_ME`. Anyone can know that token, so replace it: set new tokens, then delete
+  `config/registration.yaml`, start the bridge and register the new file (Step 5).
+- A new `registration.yaml` gets mode 600. An existing file keeps its mode, so nothing changes until you
+  delete it to have it created again. If your homeserver runs as another user and reads the file directly,
+  it then needs its own copy or suitable rights (Step 5), otherwise it may not start. If your existing
+  file is world-readable, restrict it now, but check first that your homeserver can still read it.
 
 ### Running as a different user
 
@@ -358,8 +393,8 @@ two volume lines and run `up -d`. Everything since the copy is then missing.
 | -------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- |
 | "Cannot connect to homeserver"         | `homeserver.address` unreachable       | Check Step 3 networking; from the bridge container, the URL must resolve and respond.        |
 | Homeserver can't reach the bridge      | `appservice.address` wrong/unreachable | It must be reachable **from the homeserver**; on shared Docker networks use the container name. |
-| `config/registration.yaml` is missing  | `config/` not writable, or `config.yaml` missing or invalid | Check `docker logs matrix-threema-bridge`. `EACCES`: set the owner (end of Step 2). "Bridge config file not found": the file must be `config/config.yaml` next to the compose file. Then `docker restart matrix-threema-bridge`. |
-| "Registration not found" / not loaded  | Homeserver doesn't see the file        | Re-check Step 5 and reload/restart your homeserver.                                           |
+| `config/registration.yaml` is missing  | `config/` not writable, or `config.yaml` missing or invalid | Check `docker logs matrix-threema-bridge`. `EACCES`: set the owner (end of Step 2). "Bridge config file not found": the file must be `config/config.yaml` next to the compose file. "Bridge config validation failed": fix the named field. Then `docker restart matrix-threema-bridge`. |
+| "Registration not found" / not loaded  | Homeserver doesn't see the file or may not read it | Re-check Step 5, including the owner of the copy, and reload/restart your homeserver. |
 | Ghost users can't join rooms           | Token mismatch                         | `as_token`/`hs_token` must match in `config.yaml` and `registration.yaml`.                   |
 | Threema session lost after restart     | Profiles not persisted                 | Ensure the `bridge-profiles` volume is intact (see Persistence).                             |
 | "No access to the Threema profile" | `/data` belongs to another uid | See [Running as a different user](#running-as-a-different-user). |
