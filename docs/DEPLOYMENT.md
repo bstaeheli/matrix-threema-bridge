@@ -329,11 +329,11 @@ If the bridge has run before, copy the existing data. `-a` keeps the owners and 
 project=matrix-threema-bridge   # your prefix from `docker volume ls`
 for name in profiles postgres; do
   src=$(docker volume inspect -f '{{.Mountpoint}}' "${project}_bridge-$name") &&
-    sudo cp -a "$src/." "$name/"
+    sudo cp -a "$src/." "$name/" || { echo "FAILED: $name"; break; }
 done
 ```
 
-Then change the volume lines of the two services in the compose file and start again with `up -d`:
+Continue only if this shows no error. Change the volume lines of the two services in the compose file, then start again with `up -d`:
 
 ```yaml
 - ./profiles:/data/profiles # bridge, was bridge-profiles:/data/profiles
