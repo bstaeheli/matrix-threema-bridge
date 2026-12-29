@@ -319,7 +319,10 @@
         answered = true;
         return "downloading";
       }
-      return await waitForBlobAndFetch(messageStore, 5000);
+      // Upstream deactivates the model of a deleted message, so its download fails, but the direct one would work.
+      if (!controller.lifetimeGuard.active.get()) return undefined;
+      const media = await waitForBlobAndFetch(messageStore, 5000);
+      return controller.lifetimeGuard.active.get() ? media : undefined;
     }
 
     // The text message a notification is about. Undefined for outbound messages, which must not go back to
@@ -496,6 +499,9 @@
       const media = await fetchMedia(msgStore, 10000);
       if (media === "downloading") return { status: "downloading" };
       if (media) return { status: "ok", message: { ...message, media } };
+      if (!msg.controller.lifetimeGuard.active.get()) {
+        return { status: "failed", reason: "message was deleted during the download" };
+      }
       if (msgStore.get().view.state === "failed") {
         return { status: "media-gone", message: { ...message, body: msg.view.caption }, mediaType: msg.type };
       }
