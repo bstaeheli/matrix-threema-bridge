@@ -346,8 +346,11 @@ export class UserBridgeSession {
     this.#status = "starting";
     this.#lastError = undefined;
     try {
-      if (await this.#client.hasIdentity()) {
+      const hasIdentity = await this.#client.hasIdentity();
+      this.#assertNotStopped(); // there was no worker yet that a stop could have ended
+      if (hasIdentity) {
         const loaded = await this.#client.loadExistingIdentity({ keyStoragePassword });
+        this.#assertNotStopped(); // the worker got ready while it was being ended
         this.#ownThreemaIdentity = loaded.ownThreemaIdentity;
         this.#status = "running";
         return;
@@ -359,6 +362,10 @@ export class UserBridgeSession {
       this.#lastError ??= error instanceof Error ? error.message : String(error); // keep what fail() reported
       throw error;
     }
+  }
+
+  #assertNotStopped(): void {
+    if (this.stopRequested) throw new Error("The session was stopped during its start");
   }
 
   public fail(reason: string): void {

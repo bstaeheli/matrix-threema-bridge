@@ -52,7 +52,14 @@ class FakeWorker extends EventEmitter implements ChildHandle {
 async function setup(
   t: TestContext,
   starts: Record<string, Start[]>,
-  { maxAttempts = 3, exitMs = 0, startupTimeoutMs = 60, startWaitMs = 5_000, lost = [] as string[] } = {}
+  {
+    maxAttempts = 3,
+    exitMs = 0,
+    startupTimeoutMs = 60,
+    startWaitMs = 5_000,
+    lost = [] as string[],
+    prepareMs = () => 0
+  } = {}
 ) {
   const profileRoot = await mkdtemp(path.join(tmpdir(), "failed-start-"));
   const logins = new InMemoryUserLoginStore({ profileRoot });
@@ -96,6 +103,14 @@ async function setup(
     logins,
     logger,
     startWaitMs,
+    onSessionStarting: async () => {
+      events.push("prepare");
+      await sleep(prepareMs());
+      return () => {
+        events.push("attach");
+        return async () => {};
+      };
+    },
     clientFactory: ({ ownerMatrixUserId, loginId, profileDir }) =>
       new ChildWorkerClient({
         loginId,
@@ -163,7 +178,7 @@ for (const failure of ["crash", "killed", "hang", "spawn error", { fatal: "no sp
     assert.equal(s.workers.alice!.length, 3);
     assert.equal((await s.status("alice"))?.sessionStatus, "running");
     assert.equal(s.overlaps(), 0, "never two workers with the same profile");
-    assert.deepEqual(new Set(s.events), new Set(["fork alice"]), "a failed start is not reported as a lost connection");
+    assert.ok(!s.events.includes("connection error alice"), "a failed start is not a lost connection");
     assert.deepEqual(s.notices, []);
     assert.match(s.logged.join(""), /Failed to restore Threema session/);
   });
@@ -234,7 +249,10 @@ void test("a login that hangs does not hold up the next one, and nothing is acce
 void test("logins start one after the other as long as none is slow", async (t) => {
   const s = await setup(t, { first: ["crash"], second: ["ready"] }, { maxAttempts: 0 });
   await s.manager.startStoredSessions();
-  assert.deepEqual(s.events, ["fork first", "fork second"]);
+  assert.deepEqual(
+    s.events.filter((event) => event.startsWith("fork")),
+    ["fork first", "fork second"]
+  );
 });
 
 for (const how of ["stopSession", "stopAllSessions", "unpairUser"] as const) {
@@ -250,3 +268,41 @@ for (const how of ["stopSession", "stopAllSessions", "unpairUser"] as const) {
     assert.doesNotMatch(s.logged.join(""), /Scheduling Threema session reconnect/);
   });
 }
+
+for (const how of ["completePairing", "stopSession", "unpairUser", "stopAllSessions"] as const) {
+  void test(`a retry that has no worker yet is ended by ${how}`, async (t) => {
+    let prepareMs = 0;
+    const s = await setup(t, { alice: ["crash", "ready"] }, { prepareMs: () => prepareMs });
+    await s.manager.startStoredSessions();
+    prepareMs = 80;
+    await s.until(() => s.events.filter((event) => event === "prepare").length === 2);
+    prepareMs = 0;
+    const target = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+    if (how === "completePairing") {
+      await s.supervisor.startInstead(target, () => s.manager.completePairing(target.ownerMatrixUserId));
+    } else {
+      s.supervisor.cancel("alice");
+      await s.manager[how](target.ownerMatrixUserId);
+    }
+    await sleep(150);
+    const wanted = how === "completePairing" ? 1 : 0;
+    assert.equal(s.workers.alice!.length, 1 + wanted, "the retry starts no worker");
+    assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, wanted);
+    assert.equal(s.overlaps(), 0);
+    assert.deepEqual(s.notices, []);
+    if (wanted) assert.equal((await s.status("alice"))?.sessionStatus, "running");
+  });
+}
+
+void test("a worker that gets ready while it is being stopped is not used", async (t) => {
+  const s = await setup(t, { alice: ["hang"] }, { startupTimeoutMs: 5_000, exitMs: 20 });
+  const starting = s.manager.startStoredSessions();
+  await s.until(() => s.workers.alice!.length === 1);
+  const stopping = s.manager.stopSession("@alice:localhost");
+  await sleep(5);
+  s.workers.alice![0]!.emit("message", { kind: "event", type: "ready" });
+  assert.equal((await starting)[0]?.sessionStatus, "error");
+  await stopping;
+  assert.ok(!s.events.includes("attach"));
+  assert.equal((await s.status("alice"))?.sessionStatus, "stopped");
+});
