@@ -530,6 +530,11 @@ export interface MatrixAppServiceIntent {
   /** Content of an event; fails if it cannot be read, and is empty if the event was redacted. */
   getEventContent?(roomId: string, eventId: string): Promise<MatrixEventContent>;
   redactEvent?(roomId: string, eventId: string): Promise<void>;
+  /** All `m.replace` events of an event. */
+  getEdits?(
+    roomId: string,
+    eventId: string
+  ): Promise<readonly { readonly event_id: string; readonly sender: string }[]>;
   sendReadReceipt?(roomId: string, eventId: string): Promise<void>;
   /** Send a state event with an arbitrary state key (e.g. for m.space.child / m.space.parent). */
   sendRoomState?(roomId: string, eventType: string, stateKey: string, content: MatrixEventContent): Promise<void>;
@@ -878,6 +883,12 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       throw new Error("Matrix AppService intent does not support event redaction");
     }
     await intent.redactEvent(options.roomId, options.eventId);
+  }
+
+  public async getEditsAsGhost(options: RedactEventAsGhostOptions): Promise<readonly string[]> {
+    const intent = this.#intents.getIntent(options.ghostMatrixUserId);
+    const edits = (await intent.getEdits?.(options.roomId, options.eventId)) ?? [];
+    return edits.filter(({ sender }) => sender === options.ghostMatrixUserId).map(({ event_id: eventId }) => eventId);
   }
 
   public async sendReadReceiptAsGhost(options: SendReadReceiptAsGhostOptions): Promise<void> {

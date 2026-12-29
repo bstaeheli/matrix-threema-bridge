@@ -258,6 +258,11 @@ it forks the compiled `dist/worker/worker.js`.
   Not repeated: contacts' reactions, edits, deletions and read receipts that arrive while the homeserver
   is away.
 
+  If a contact deletes a message, the bridge redacts its edits too, then the original event (#130). The
+  edits are not in the database, so it asks the homeserver for them first; Synapse does not return them
+  any more once the original is redacted. What fails is tried once more after 2 s, then only logged, so an
+  edit can stay readable if the homeserver has a problem at that moment.
+
   The message-store observer skips messages received more than 10 s before the child started; those are
   the first pass's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
   per Threema message id, so it is sent once. Messages from the first pass can appear below newer live ones.
