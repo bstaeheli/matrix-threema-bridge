@@ -55,6 +55,7 @@ import type {
   StartPairingCommand,
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
+import { ConnectionTracker, type ThreemaConnectionStatus } from "../session/ConnectionTracker.js";
 import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
 import { PairingInProgressError, PairingStoppedError, PairingTimeoutError } from "../threema/ThreemaBridgeClient.js";
 import { UserFacingError } from "../userMessage.js";
@@ -259,6 +260,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   #endpoint: RpcEndpoint | undefined = undefined;
   /** True once the child has loaded the session. Until then it can only be ended. */
   #ready = false;
+  /** Of the current child. */
+  #connection = new ConnectionTracker();
   // True once we have initiated a deliberate disconnect, so the child `exit`
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
@@ -289,6 +292,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#disconnectTimeoutMs = options.disconnectTimeoutMs ?? DEFAULT_DISCONNECT_TIMEOUT_MS;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.#spawnChild = options.spawnChild ?? defaultSpawnChild;
+  }
+
+  public get connectionStatus(): ThreemaConnectionStatus | undefined {
+    return this.#connection.status;
   }
 
   // ---------------------------------------------------------------------------
@@ -342,6 +349,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     const { modulePath } = resolveWorkerForkTarget(import.meta.url);
     const child = this.#spawnChild({ modulePath, env: childEnv });
     this.#child = child;
+    this.#connection = new ConnectionTracker();
 
     return new Promise<LoadedThreemaIdentity>((resolve, reject) => {
       let settled = false;
@@ -441,6 +449,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               else if (!this.#stopping && !failed) this.#onConnectionError?.(err);
               break;
             }
+
+            case "connectionState":
+              this.#connection.update(event.state);
+              break;
 
             case "pairingState":
               // Not expected in a load-mode worker; ignore.

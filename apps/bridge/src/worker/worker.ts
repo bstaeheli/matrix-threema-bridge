@@ -363,6 +363,9 @@ async function bootstrap(): Promise<void> {
     },
     onConnectionError: (err) => {
       send({ kind: "event", type: "connectionError", error: { message: err.message, name: err.name } });
+    },
+    onConnectionState: (state) => {
+      send({ kind: "event", type: "connectionState", state });
     }
   });
 

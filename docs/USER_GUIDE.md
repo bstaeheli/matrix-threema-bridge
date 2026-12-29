@@ -89,6 +89,11 @@ message is a command only with the prefix. In a portal room, a message without i
   after an interruption. Nothing was sent. Send it again once `!threema status` says "Connected".
 - **"Your Threema session is not active"**: the bridge is not connected to Threema for you, and nothing was sent.
   Send `!threema status`. It says what you have to do.
+- **"The connection keeps failing"** in `!threema status`: the bridge reaches Threema, but each connection ends again
+  soon, for example because one message can never be sent. Until this ends, messages can be missing in both
+  directions. If it takes longer than a few minutes, ask your administrator to restart the bridge.
+- **`!threema status` says "Connected", but nothing arrives**: the bridge may not have noticed yet that the connection
+  was cut, or the upload of a file hangs. Try `!threema status` again after a few minutes.
 - **"Threema session stopped" or "Threema session ended"**: the bridge does not try again by itself. The message
   says whether you have to link your account again with `!threema pair`, or whether your administrator has to act.
   Your rooms and messages stay.

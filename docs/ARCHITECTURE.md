@@ -172,7 +172,8 @@ changes across the seam — they keep talking to a `ThreemaBridgeClient`.
   each `command` to its `response` by id.
   - Commands (parent→child): `load`, `hasIdentity`, `sendText`, `sendMedia`,
     `waitForBacklog`, `listBackfill`, `fetchBackfill`, `disconnect`, `startPairing`.
-  - Events (child→parent): `ready`, `incomingMessage`, `connectionError`, `pairingState`, `fatal`.
+  - Events (child→parent): `ready`, `incomingMessage`, `connectionError`, `connectionState`,
+    `pairingState`, `fatal`.
 - The non-serializable `onPairingState` callback is reconstructed in the parent from `pairingState`
   events.
 
@@ -200,6 +201,11 @@ it forks the compiled `dist/worker/worker.js`.
   When the cap is reached, the user gets one message in the management room. A session whose start fails
   (`onStartFailed`), also at the bridge start, is handled in the same way. A new child is forked only after
   the failed one has exited, so that two never use the same profile.
+- **Connection status:** in a running child, Threema's own code reconnects every 5 s and reports no error. The child
+  sends each change of the state (`connectionState`), and `ConnectionTracker`
+  (`apps/bridge/src/session/ConnectionTracker.ts`) turns it into what `status` shows. Five connections in a row that
+  reached the server and ended within a minute count as failing, for example because of one message that can never be
+  sent. This is only shown; nothing is restarted.
 - **Refusal** (`apps/bridge/src/session/sessionRefusal.ts`): if Threema refuses a session for good (for
   example because the device was removed in the app), it is not reconnected. The worker stops, the user
   gets one message in the management room, and the login gets the status `error`, so it does not start

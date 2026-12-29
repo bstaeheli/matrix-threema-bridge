@@ -332,6 +332,7 @@ async function main(): Promise<void> {
         return {
           loginStatus: status.loginStatus,
           sessionStatus: status.sessionStatus,
+          connection: status.connection,
           endReason: status.endReason,
           reconnecting: reconnectSupervisor.isReconnecting(status.loginId),
           doublePuppet: await doublePuppet.stateFor(matrixUserId)

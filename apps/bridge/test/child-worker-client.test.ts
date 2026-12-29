@@ -1014,3 +1014,38 @@ void test("between two attempts to start, a message is answered like during one"
   reconnecting = false;
   await assert.rejects(send(), /not active\. Send `!threema status` to see why/);
 });
+
+void test("the connection status comes from the current worker only", async () => {
+  const children: FakeChild[] = [];
+  const { client } = makeClient({
+    spawnChild: () => {
+      const child = new FakeChild();
+      child.exitOnSigterm = true;
+      children.push(child);
+      return child;
+    }
+  });
+  const start = async () => {
+    const loaded = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    const child = children.at(-1)!;
+    child.emitReady();
+    await loaded;
+    return (...states: number[]) => {
+      for (const state of states) child.emit("message", { kind: "event", type: "connectionState", state });
+    };
+  };
+
+  const first = await start();
+  assert.equal(client.connectionStatus, undefined);
+  first(0, 1, 2, 3);
+  assert.equal(client.connectionStatus, "connected");
+  for (let i = 0; i < 5; i++) first(4, 0, 1);
+  assert.equal(client.connectionStatus, "failing");
+
+  await client.disconnect();
+  const second = await start();
+  assert.equal(client.connectionStatus, undefined, "a new worker starts with a clean state");
+  second(4, 0, 1, 4);
+  assert.equal(client.connectionStatus, "interrupted");
+  await client.disconnect();
+});

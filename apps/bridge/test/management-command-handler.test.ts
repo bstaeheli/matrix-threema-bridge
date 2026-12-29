@@ -151,6 +151,7 @@ void test("handles help, status, and stop-pairing management commands", async ()
       return Promise.resolve({
         loginStatus: "paired",
         sessionStatus: "running",
+        connection: "connected",
         doublePuppet: "enabled"
       });
     },
@@ -220,7 +221,21 @@ for (const [doublePuppet, line] of [
 }
 
 for (const [state, line] of [
-  [{ loginStatus: "paired", sessionStatus: "running" }, "Connected."],
+  [{ loginStatus: "paired", sessionStatus: "running", connection: "connected" }, "Connected."],
+  [
+    { loginStatus: "paired", sessionStatus: "running", connection: "interrupted" },
+    "Interrupted, the bridge is reconnecting. You do not have to do anything."
+  ],
+  [
+    { loginStatus: "paired", sessionStatus: "running", connection: "failing" },
+    "The connection keeps failing, so messages can be missing in both directions. If this does not end within a few " +
+      "minutes, ask your bridge administrator to restart the bridge. After that, a notice in the chat names the " +
+      "messages from Matrix that Threema never confirmed."
+  ],
+  [
+    { loginStatus: "paired", sessionStatus: "running" },
+    "The session is running, but the bridge does not know the state of the connection. Try again in a moment."
+  ],
   [{ loginStatus: "paired", sessionStatus: "starting" }, "Connecting, please wait a moment."],
   [
     { loginStatus: "paired", sessionStatus: "error", reconnecting: true },

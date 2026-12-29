@@ -75,6 +75,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
    */
   readonly #pendingMessageEchoes = new Map<string, number>();
   readonly #onConnectionError: ((error: Error) => void) | undefined;
+  readonly #onConnectionState: ((state: number) => void) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
 
   public constructor(options: ThreemaDesktopAdapterOptions) {
@@ -90,6 +91,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     this.#onOwnReadReceipt = options.onOwnReadReceipt;
     this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
+    this.#onConnectionState = options.onConnectionState;
   }
 
   public async hasIdentity(): Promise<boolean> {
@@ -118,7 +120,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       onIncomingReadReceipt: this.#onIncomingReadReceipt,
       onOwnReadReceipt: this.#onOwnReadReceipt,
       onOwnMessage: (message) => this.#handleOwnMessage(message),
-      onConnectionError: this.#onConnectionError
+      onConnectionError: this.#onConnectionError,
+      onConnectionState: this.#onConnectionState
     });
     this.#loadedIdentity = identity;
     return identity;

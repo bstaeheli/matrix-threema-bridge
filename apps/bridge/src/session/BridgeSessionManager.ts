@@ -6,6 +6,7 @@ import { UserFacingError } from "../userMessage.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { assertProfileReplaceable, profileDirs } from "../threema/profileDirectory.js";
+import type { ThreemaConnectionStatus } from "./ConnectionTracker.js";
 import type { ReconnectTarget } from "./ReconnectSupervisor.js";
 import { SessionRefusedError } from "./sessionRefusal.js";
 
@@ -20,6 +21,8 @@ export interface UserBridgeSessionSnapshot {
   readonly profileDir: string;
   readonly loginStatus: UserLogin["status"];
   readonly sessionStatus: UserBridgeSessionStatus;
+  /** Of a running session. Undefined if it is not known. */
+  readonly connection?: ThreemaConnectionStatus | undefined;
   readonly lastError?: string;
   /** Why the session ended for good, written for the user. Every other error is only for the log. */
   readonly endReason?: string;
@@ -417,6 +420,7 @@ export class UserBridgeSession {
       profileDir: this.#login.profileDir,
       loginStatus: this.#login.status,
       sessionStatus: this.#status,
+      connection: this.#client.connectionStatus,
       lastError: this.#lastError,
       endReason: this.#endReason
     };

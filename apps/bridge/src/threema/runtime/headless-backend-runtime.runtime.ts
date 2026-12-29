@@ -1284,6 +1284,11 @@
           hlog("warn", "[headless] failed to track the reflection backlog:", err?.message ?? err);
         }
         try {
+          capturedHandle.connectionManager.state.subscribe((state) => options.onConnectionState?.(state));
+        } catch (err) {
+          hlog("warn", "[headless] failed to follow the connection state:", err?.message ?? err);
+        }
+        try {
           stopInboundObserver = startInboundMessageObserver(capturedHandle, options, Date.now());
         } catch (err) {
           hlog("warn", "[headless] failed to start inbound message observer:", err?.message ?? err);
