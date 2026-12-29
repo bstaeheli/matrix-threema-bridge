@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
+import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { SessionRefusedError } from "../src/session/sessionRefusal.js";
+import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
 import type {
   IncomingThreemaMessageEvent,
@@ -713,6 +716,133 @@ void test("startPairing: a timeout escalates to SIGKILL and blocks until the chi
   await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), /already running/);
   fakeChild.emit("exit", null, "SIGKILL");
   await assert.rejects(pairPromise, /timed out/);
+});
+
+/** A user with an old profile and a running re-pairing, wired like in main.ts. */
+async function setupPairing(pairingTimeoutMs = 60_000) {
+  const root = await mkdtemp(path.join(tmpdir(), "bridge-profiles-"));
+  const children: FakeChild[] = [];
+  const logins = new InMemoryUserLoginStore({ profileRoot: root });
+  const manager = new BridgeSessionManager({
+    logins,
+    clientFactory: (login) =>
+      makeClient({
+        profileDir: login.profileDir,
+        loginId: login.loginId,
+        pairingTimeoutMs,
+        spawnChild: () => {
+          const child = new FakeChild();
+          child.exitOnSigterm = true;
+          children.push(child);
+          return child;
+        }
+      }).client
+  });
+  const notices: string[] = [];
+  let completed = 0;
+  const handler = new ManagementCommandHandler({
+    commandPrefix: "!bridge",
+    clientForUser: async (user) => await manager.getClient(user, (await manager.getOrCreateDefaultLogin(user)).loginId),
+    messenger: {
+      sendNotice: (_room, body) => Promise.resolve(void notices.push(body)),
+      sendImage: () => Promise.resolve()
+    },
+    stopPairingForUser: (user) => manager.stopPairing(user),
+    onPairingComplete: () => Promise.resolve(void completed++)
+  });
+  const send = (command: string, sender = "@alice:x") =>
+    handler.handle({ roomId: "!r:x", sender, body: `!bridge ${command}` });
+  const { profileDir } = await manager.getOrCreateDefaultLogin("@alice:x");
+  await mkdir(profileDir, { recursive: true });
+  await writeFile(path.join(profileDir, "key"), "old");
+  const pair = async () => {
+    const running = send("pair");
+    await sleep(5);
+    await mkdir(`${profileDir}.pairing`, { recursive: true });
+    await writeFile(path.join(`${profileDir}.pairing`, "key"), "new");
+    return { running, child: children.at(-1)! };
+  };
+  const createSession = async (user: string) =>
+    await manager.getClient(user, (await manager.getOrCreateDefaultLogin(user)).loginId);
+  return {
+    pair,
+    send,
+    logins,
+    createSession,
+    /** Everything the user has read since the start of the pairing. */
+    texts: () => notices.filter((n) => !n.startsWith("Starting")),
+    completed: () => completed,
+    key: () => readFile(path.join(profileDir, "key"), "utf8"),
+    dirs: () => readdir(root),
+    profile: path.basename(profileDir),
+    cleanup: () => rm(root, { recursive: true, force: true })
+  };
+}
+
+void test("stop-pairing ends the user's own pairing, keeps the old profile, and is reported once", async () => {
+  const t = await setupPairing();
+  const first = await t.pair();
+  await t.send("stop-pairing", "@mallory:x");
+  assert.deepEqual(first.child.killSignals, []);
+  assert.match(t.texts().pop()!, /No Threema pairing is running/);
+  assert.equal(await t.logins.getDefaultLogin("@mallory:x"), undefined, "asking does not create a login");
+  await t.createSession("@mallory:x");
+  await t.send("stop-pairing", "@mallory:x");
+  assert.deepEqual(first.child.killSignals, []);
+  assert.match(t.texts().pop()!, /No Threema pairing is running/);
+
+  await t.send("stop-pairing");
+  await first.running;
+  assert.deepEqual(first.child.killSignals, ["SIGTERM"]);
+  assert.deepEqual(t.texts().slice(2), ["Threema pairing was stopped."]);
+  assert.equal(await t.key(), "old");
+  assert.deepEqual(await t.dirs(), [t.profile]);
+
+  const second = await t.pair();
+  second.child.replyOk(lastSentId(second.child), undefined);
+  second.child.emit("exit", 0, null);
+  await second.running;
+  assert.match(t.texts().at(-1)!, /successful/);
+  assert.equal(await t.key(), "new");
+
+  await t.send("stop-pairing");
+  assert.match(t.texts().at(-1)!, /No Threema pairing is running/);
+  await t.cleanup();
+});
+
+for (const late of ["encrypting", "registered", "reply"] as const) {
+  void test(`stop-pairing does not damage a pairing that is just succeeding (${late})`, async () => {
+    const t = await setupPairing();
+    const { running, child } = await t.pair();
+    if (late === "encrypting") child.emitPairingState({ state: "syncing", phase: "encrypting" });
+    if (late === "registered") child.emitPairingState({ state: "registered" });
+    const stopped = t.send("stop-pairing");
+    // "reply": the worker has succeeded, but its answer arrives after the stop.
+    while (late === "reply" && child.killSignals.length === 0) await Promise.resolve();
+    child.replyOk(lastSentId(child), undefined);
+    if (late !== "reply") child.emit("exit", 0, null);
+    await Promise.all([running, stopped]);
+    assert.deepEqual(child.killSignals, late === "reply" ? ["SIGTERM"] : []);
+    assert.equal(await t.key(), "new");
+    assert.deepEqual(await t.dirs(), [t.profile]);
+    assert.equal(t.completed(), 1);
+    assert.ok(t.texts().some((text) => text.includes("successful")));
+    assert.ok(!t.texts().some((text) => /was stopped|failed/.test(text)));
+    await t.cleanup();
+  });
+}
+
+void test("a pairing that is not completed in time tells the user what to do next", async () => {
+  const t = await setupPairing(20);
+  const { running, child } = await t.pair();
+  await sleep(20);
+  child.emitPairingState({ state: "error", type: { kind: "connection-error" }, message: "closed" } as PairingState);
+  await running;
+  assert.deepEqual(t.texts(), [
+    "❌ The Threema pairing was not completed in time. Send `!bridge pair` to start a new one."
+  ]);
+  assert.equal(await t.key(), "old");
+  await t.cleanup();
 });
 
 void test("startPairing: an error event ends the pairing only when the child is gone", async () => {

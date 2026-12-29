@@ -57,6 +57,13 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return session.client;
   }
 
+  /** Stops a running pairing of this user. False if there is none that can still be stopped. */
+  public async stopPairing(ownerMatrixUserId: string): Promise<boolean> {
+    const login = await this.#logins.getDefaultLogin(ownerMatrixUserId);
+    const session = login === undefined ? undefined : this.#sessions.get(login.loginId);
+    return (await session?.client.stopPairing?.()) ?? false;
+  }
+
   public async startSession(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot> {
     const login =
       loginId === undefined

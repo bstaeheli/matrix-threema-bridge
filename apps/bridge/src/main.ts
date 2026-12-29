@@ -264,6 +264,7 @@ async function main(): Promise<void> {
           doublePuppetEnabled: doublePuppet.isEnabled()
         };
       },
+      stopPairingForUser: (matrixUserId) => sessionManager.stopPairing(matrixUserId),
       onPairingComplete: async (matrixUserId) => {
         const { loginId } = await sessionManager.getOrCreateDefaultLogin(matrixUserId);
         await reconnectSupervisor.startInstead({ ownerMatrixUserId: matrixUserId, loginId }, () =>

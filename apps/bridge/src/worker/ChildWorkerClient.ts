@@ -53,7 +53,7 @@ import type {
   WaitForBacklogCommand
 } from "./ipc-protocol.js";
 import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
-import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
+import { PairingInProgressError, PairingStoppedError, PairingTimeoutError } from "../threema/ThreemaBridgeClient.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -217,8 +217,9 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   /**
    * Profiles being paired, across all clients: a reconnect uses a new client and must not load the old
    * profile while it is about to be replaced. A second pairing would write to the same directory.
+   * The value stops the pairing.
    */
-  static readonly #pairingProfiles = new Set<string>();
+  static readonly #pairings = new Map<string, () => Promise<boolean>>();
 
   readonly #loginId: string;
   readonly #profileDir: string;
@@ -280,7 +281,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   public async hasIdentity(): Promise<boolean> {
     await this.#refusedChildExit;
-    if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
+    if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
     await recoverProfile(this.#profileDir, this.#logger);
@@ -308,7 +309,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       );
     }
 
-    if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
+    if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       return Promise.reject(new PairingInProgressError(this.#loginId));
     }
 
@@ -645,9 +646,11 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         new Error(`ChildWorkerClient: cannot pair while a session child is running for loginId=${this.#loginId}.`)
       );
     }
-    if (ChildWorkerClient.#pairingProfiles.has(this.#profileDir)) {
+    if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       return Promise.reject(
-        new Error("A pairing is already running. Scan its QR code, or try again after it has ended (within 5 minutes).")
+        new Error(
+          `A pairing is already running. Scan its QR code, or stop it with \`${this.#commandPrefix} stop-pairing\`.`
+        )
       );
     }
 
@@ -664,19 +667,22 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     const { modulePath } = resolveWorkerForkTarget(import.meta.url);
     const child = this.#spawnChild({ modulePath, env: childEnv });
 
-    ChildWorkerClient.#pairingProfiles.add(this.#profileDir);
-
     const states: PairingState[] = [];
     let fatalError: Error | undefined;
+    /** The key storage is being written and Threema links the device: too late to stop. */
+    let completing = false;
 
     const endpoint = new RpcEndpoint({
       send: (msg) => child.send(msg as ParentToChildMessage),
       onEvent: (event: ChildEvent) => {
         if (event.type === "pairingState") {
+          if (fatalError !== undefined) return; // already ended: nothing more to tell the user
+          const { state } = event;
+          completing ||= state.state === "registered" || (state.state === "syncing" && state.phase === "encrypting");
           states.push(event.state);
           void options.onPairingState?.(event.state);
         } else if (event.type === "fatal") {
-          fatalError = new Error(`Pairing worker fatal error: ${event.error.message}`);
+          fatalError ??= new Error(`Pairing worker fatal error: ${event.error.message}`);
         }
       }
     });
@@ -697,11 +703,22 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       });
     });
 
-    return (async (): Promise<PairingResult> => {
+    ChildWorkerClient.#pairings.set(this.#profileDir, async () => {
+      if (completing || fatalError !== undefined) return false;
+      fatalError = new PairingStoppedError();
+      this.#logger?.info({ loginId: this.#loginId }, "Stopping the Threema pairing");
+      void this.#terminateChild(child);
+      // The pairing can still win, if the child succeeded before the signal reached it.
+      return await result.then(
+        () => false,
+        (err: unknown) => err instanceof PairingStoppedError
+      );
+    });
+
+    const result = (async (): Promise<PairingResult> => {
       const timeout = setTimeout(() => {
-        fatalError = new Error(
-          `ChildWorkerClient: pairing for loginId=${this.#loginId} timed out after ${this.#pairingTimeoutMs}ms`
-        );
+        this.#logger?.warn({ loginId: this.#loginId, timeoutMs: this.#pairingTimeoutMs }, "Threema pairing timed out");
+        fatalError ??= new PairingTimeoutError();
         void this.#terminateChild(child);
       }, this.#pairingTimeoutMs);
 
@@ -724,10 +741,15 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
         return { profileDir: this.#profileDir, states };
       } finally {
-        ChildWorkerClient.#pairingProfiles.delete(this.#profileDir);
+        ChildWorkerClient.#pairings.delete(this.#profileDir);
         clearTimeout(timeout);
       }
     })();
+    return result;
+  }
+
+  public async stopPairing(): Promise<boolean> {
+    return (await ChildWorkerClient.#pairings.get(this.#profileDir)?.()) ?? false;
   }
 
   // ---------------------------------------------------------------------------

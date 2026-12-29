@@ -219,7 +219,7 @@ void test("status shows double puppeting disabled and omits the line when unset"
   assert.doesNotMatch(messenger2.notices[0]?.body ?? "", /Double puppeting/);
 });
 
-void test("reports missing status and absent cancellable pairing attempts", async () => {
+void test("reports missing status and that no pairing is running", async () => {
   const messenger = new RecordingMessenger();
   const handler = new ManagementCommandHandler({
     clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
@@ -239,7 +239,7 @@ void test("reports missing status and absent cancellable pairing attempts", asyn
   });
 
   assert.equal(messenger.notices[0]?.body, "No Threema login exists for your Matrix user yet.");
-  assert.equal(messenger.notices[1]?.body, "No active cancellable Threema pairing attempt is running.");
+  assert.equal(messenger.notices[1]?.body, "No Threema pairing is running, or it is already being completed.");
 });
 
 void test("repairs portal rooms and reports the repaired count", async () => {

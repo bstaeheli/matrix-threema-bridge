@@ -1,4 +1,9 @@
-import type { PairingState, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import {
+  PairingStoppedError,
+  PairingTimeoutError,
+  type PairingState,
+  type ThreemaBridgeClient
+} from "../threema/ThreemaBridgeClient.js";
 
 export interface ManagementCommandEvent {
   readonly roomId: string;
@@ -132,7 +137,7 @@ export class ManagementCommandHandler {
         `${this.#commandPrefix} status - show your login/session status`,
         `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
         `${this.#commandPrefix} unpair - remove Threema session and login`,
-        `${this.#commandPrefix} stop-pairing - cancel an active pairing attempt when supported`,
+        `${this.#commandPrefix} stop-pairing - stop your running pairing`,
         `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`,
         `${this.#commandPrefix} reset-portal - (run inside a portal room) drop it so the next message opens a fresh room`
       ].join("\n")
@@ -171,7 +176,7 @@ export class ManagementCommandHandler {
       return;
     }
 
-    await this.#messenger.sendNotice(event.roomId, "No active cancellable Threema pairing attempt is running.");
+    await this.#messenger.sendNotice(event.roomId, "No Threema pairing is running, or it is already being completed.");
   }
 
   async #unpair(event: ManagementCommandEvent): Promise<void> {
@@ -224,8 +229,14 @@ export class ManagementCommandHandler {
       await this.#onPairingComplete(event.sender);
       await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
     } catch (error) {
+      if (error instanceof PairingStoppedError) return; // reported by stop-pairing
       const message = error instanceof Error ? error.message : String(error);
-      await this.#messenger.sendNotice(event.roomId, `❌ Threema pairing failed: ${message}`);
+      await this.#messenger.sendNotice(
+        event.roomId,
+        error instanceof PairingTimeoutError
+          ? `❌ The Threema pairing was not completed in time. Send \`${this.#commandPrefix} pair\` to start a new one.`
+          : `❌ Threema pairing failed: ${message}`
+      );
     }
   }
 
