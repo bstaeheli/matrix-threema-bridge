@@ -32,6 +32,8 @@ class FakeHomeserver {
   public joinIsCached = false;
   public sendOutcomes: ("lost" | "forbidden")[] = [];
   public joinedRoomsDown = false;
+  /** What reading the state of a room throws instead of an answer. */
+  public stateError: unknown;
   public uploads = 0;
 
   public roomService(): MatrixAppServiceRoomService {
@@ -84,6 +86,8 @@ class FakeHomeserver {
             return [...this.rooms.keys()];
           },
           getRoomStateEvent: async (roomId: string, type: string, key: string) => {
+            // eslint-disable-next-line @typescript-eslint/only-throw-error -- like the library
+            if (this.stateError !== undefined) throw this.stateError;
             const room = this.rooms.get(roomId)!;
             if (type === "m.room.create") return room.creation;
             if (type === "m.room.member" && room.members.has(key)) return { membership: "invite" };
@@ -190,6 +194,33 @@ void test("a room that the homeserver is still creating is waited for", async (t
   const sent = await router.routeIncomingText(text);
   assert.equal(hs.rooms.size, 1);
   assert.equal(sent?.portal.matrixRoomId, "!room-1:localhost");
+});
+
+void test("a room is not created again because a proxy answers while it is looked for", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  for (const statusCode of [404, 502]) {
+    hs.stateError = { statusCode }; // the library throws the response itself if it has no Matrix error code
+    await assert.rejects(router.routeIncomingText(text), (err) => err === hs.stateError);
+  }
+  hs.stateError = undefined;
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-1:localhost");
+  assert.equal(hs.rooms.size, 1);
+});
+
+void test("a room that the homeserver does not know is created again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  hs.stateError = Object.assign(new Error("M_NOT_FOUND"), { errcode: "M_NOT_FOUND", statusCode: 404 });
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-2:localhost");
 });
 
 void test("without a connection there is no room to wait for", async () => {
