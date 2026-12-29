@@ -46,20 +46,24 @@ You don't need to clone the repository for this option.
 
 ### Option B — Build locally
 
-Uncomment the `build:` block of the `bridge` service in
-[`docker-compose.production.yml`](../docker-compose.production.yml), then:
+Clone the repository:
 
 ```bash
 git clone --recursive https://github.com/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
+```
+
+Do Step 2 in the clone, because Compose needs the values in `.env` for the build too. Then uncomment
+the `build:` block of the `bridge` service in
+[`docker-compose.production.yml`](../docker-compose.production.yml) and build:
+
+```bash
 docker compose -f docker-compose.production.yml build \
   --build-arg BRIDGE_VERSION="$(git describe --tags --always)"
 ```
 
 This tags the locally built image with the same name the compose file runs, so
 `docker compose up` uses your build instead of pulling.
-
-Compose needs both values in `.env` for the build too, so create `.env` first (Step 2).
 
 ## Step 2: Configure
 
@@ -74,7 +78,7 @@ curl -fsSL "$base/.env.example" -o .env
 curl -fsSL "$base/docker/config.production.yaml.example" -o config/config.yaml
 ```
 
-If you built the image from a clone, you can work there instead: create `config/`, then copy
+For Option B, skip the download and work in the clone: create `config/`, then copy
 `docker/config.production.yaml.example` to `config/config.yaml` and `.env.example` to `.env`.
 
 ```text
@@ -107,10 +111,13 @@ Then adjust in `config/config.yaml`, at minimum:
 
 Finally, give `config/` to the user of the container (uid 1000, or see
 [Running as a different user](#running-as-a-different-user)). Otherwise the bridge cannot write
-`registration.yaml` and restarts in a loop:
+`registration.yaml` and restarts in a loop. `config.yaml` and `.env` contain secrets, so restrict their
+mode too (from then on, edit `config.yaml` with `sudo`):
 
 ```bash
 sudo chown -R 1000:1000 config
+sudo chmod 600 config/config.yaml
+chmod 600 .env
 ```
 
 ## Step 3: Networking — connect the bridge and your homeserver
@@ -178,9 +185,10 @@ Make the generated `config/registration.yaml` known to your homeserver and reloa
 For **Conduit / Continuwuity / Tuwunel** and other homeservers, follow their own appservice
 registration procedure with the same `registration.yaml`.
 
-The bridge copies `as_token`, `hs_token` and `appservice.address` from your `config.yaml` into
-`registration.yaml`, but only when it creates the file. If you change one of them later, delete
-`config/registration.yaml`, restart the bridge, and register the new file with your homeserver again.
+The bridge fills `registration.yaml` from your `config.yaml`, but only when it creates the file. If you
+later change `homeserver.domain`, `bridge.features.read_receipts` or, under `appservice`, `address`,
+`as_token`, `hs_token`, `id` or `sender_localpart`, delete `config/registration.yaml`, restart the
+bridge, restrict the mode of the new file (see below) and register it with your homeserver again.
 
 > `registration.yaml` contains full impersonation credentials for the bridge — keep it
 > readable only by the bridge and your homeserver, never world-readable. The bridge creates it with
@@ -319,8 +327,9 @@ To keep the data next to the compose file, stop the containers and create the di
 
 ```bash
 docker compose -f docker-compose.production.yml down   # without -v
+docker ps --filter name=matrix-threema-bridge          # must list no containers
 sudo mkdir profiles postgres
-sudo chown 1000:1000 profiles                          # Postgres sets the owner of its own directory
+sudo chown 1000:1000 profiles   # or the uid from `user:`; Postgres sets the owner of its directory
 ```
 
 If the bridge has run before, copy the existing data. `-a` keeps the owners and modes:
@@ -328,19 +337,25 @@ If the bridge has run before, copy the existing data. `-a` keeps the owners and 
 ```bash
 project=matrix-threema-bridge   # your prefix from `docker volume ls`
 for name in profiles postgres; do
-  src=$(docker volume inspect -f '{{.Mountpoint}}' "${project}_bridge-$name") &&
-    sudo cp -a "$src/." "$name/" || { echo "FAILED: $name"; break; }
+  src=$(docker volume inspect -f '{{.Mountpoint}}' "${project}_bridge-$name") && [ -n "$src" ] &&
+    [ -d "$name" ] && old=$(sudo ls -A "$name") && [ -z "$old" ] &&
+    sudo cp -a "$src/." "$name/" && echo "copied: $name" || { echo "FAILED: $name"; break; }
 done
 ```
 
-Continue only if this shows no error. Change the volume lines of the two services in the compose file, then start again with `up -d`:
+Continue only if it shows `copied:` for both. **If the bridge has already run from these directories,
+they hold your live data: do not delete them and do not copy again.** Otherwise fix the cause, delete
+the two new directories (never the volumes), create them again and repeat the copy.
+
+Then change the volume lines of the two services in the compose file and start again with `up -d`:
 
 ```yaml
 - ./profiles:/data/profiles # bridge, was bridge-profiles:/data/profiles
 - ./postgres:/var/lib/postgresql/data # postgres, was bridge-postgres:/var/lib/postgresql/data
 ```
 
-Keep the old volumes until you have checked that everything works.
+Keep the old volumes until you have checked that everything works. To go back, run `down`, restore the
+two volume lines and run `up -d`. Everything since the copy is then missing.
 
 ## Troubleshooting
 
