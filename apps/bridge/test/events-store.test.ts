@@ -130,6 +130,34 @@ for (const impl of implementations) {
     }
   });
 
+  void test(`${impl.name}: an event that was mirrored from Threema cannot be claimed for sending`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" };
+      const mirrored = {
+        ...login,
+        direction: "threema-to-matrix",
+        matrixEventId: "$evt-1",
+        threemaMessageId: "1"
+      } as const;
+      const claim = { ...login, direction: "matrix-to-threema", matrixEventId: "$evt-1" } as const;
+      assert.deepEqual(await store.recordEvent(mirrored), { inserted: true });
+      assert.deepEqual(await store.recordEvent(claim), { inserted: false });
+      assert.deepEqual(await store.recordEvent({ ...claim, matrixEventId: "$evt-2" }), { inserted: true });
+      assert.deepEqual(await store.recordEvent({ ...claim, loginId: "other-login" }), { inserted: true });
+
+      // The other way round, the mapping is stored next to the claim, and it survives its release.
+      assert.deepEqual(await store.recordEvent({ ...mirrored, matrixEventId: "$evt-2", threemaMessageId: "2" }), {
+        inserted: true
+      });
+      await store.releaseEvent("@alice:localhost", "alice-login", { matrixEventId: "$evt-2" });
+      assert.equal(await store.hasEventForMatrixMessage("@alice:localhost", "alice-login", "$evt-2"), false);
+      assert.equal(await store.getMatrixEventIdForThreemaMessage("@alice:localhost", "alice-login", "2"), "$evt-2");
+    } finally {
+      await close();
+    }
+  });
+
   void test(`${impl.name}: releaseEvent by threemaMessageId deletes the matching claim`, async () => {
     const { store, close } = await impl.make();
     try {

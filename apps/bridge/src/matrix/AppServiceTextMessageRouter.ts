@@ -253,19 +253,9 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
-    // Own messages that an older bridge version mirrored carry no marker (see acceptMirrored). The claim
-    // below is per direction and would not find them, so check for a mapping in either direction.
-    const alreadyBridged = await this.#events.getThreemaMessageIdForMatrixEvent(
-      portal.ownerMatrixUserId,
-      portal.loginId,
-      event.eventId
-    );
-    if (alreadyBridged !== undefined) {
-      return { portal, deduplicated: true };
-    }
-
     // Atomically claim this Matrix event before sending. If the claim is not inserted, a prior
-    // delivery already owns it (homeserver redelivery): skip to avoid duplicate Threema sends.
+    // delivery already owns it (homeserver redelivery), or the event was mirrored from Threema (by an
+    // older bridge version, without the marker for acceptMirrored): skip to avoid duplicate Threema sends.
     const { inserted } = await this.#events.recordEvent({
       ownerMatrixUserId: portal.ownerMatrixUserId,
       loginId: portal.loginId,

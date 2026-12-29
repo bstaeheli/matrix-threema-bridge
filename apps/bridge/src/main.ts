@@ -252,7 +252,8 @@ async function main(): Promise<void> {
       reactions: reactionStore,
       displaynameTemplate: config.bridge.displayname_template,
       spaces: spaceManager,
-      doublePuppet
+      doublePuppet,
+      logger
     });
 
     // --- Management Commands ---

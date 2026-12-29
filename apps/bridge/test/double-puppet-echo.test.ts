@@ -118,7 +118,9 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
     if (options.answers === false) throw new Error("socket hang up");
     return answer({ event_id: event.event_id });
   };
+  const warnings: [context: unknown, message: string][] = [];
   const incoming = new ThreemaIncomingTextRouter({
+    logger: { warn: (context: unknown, message?: string) => void warnings.push([context, message ?? ""]) },
     portals,
     events,
     reactions,
@@ -137,7 +139,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
     await incoming.routeOwnMessage({ ...own, threemaMessageId, body, quotedThreemaMessageId });
     return timeline.at(-1)!;
   };
-  return { incoming, events, reactions, threema, commands, timeline, deliver, fromClient, phoneText };
+  return { incoming, warnings, events, reactions, threema, commands, timeline, deliver, fromClient, phoneText };
 }
 
 const pdf = { type: "file", mimeType: "application/pdf", fileName: "a.pdf", bytes: Buffer.from("%PDF-1.7") } as const;
@@ -226,6 +228,32 @@ void test("a reaction that was recorded before a crash gets its event when the h
   await t.deliver(event);
   assert.equal((await t.reactions.findByContent(key))?.matrixReactionEventId, "$newer");
   assert.deepEqual(t.threema, []);
+});
+
+void test("an own message that cannot be mirrored is logged, without its text", async () => {
+  const t = await setup();
+  await t.incoming.routeOwnMessage({
+    ...own,
+    threemaConversationId: "group-UNKNOWN1-1",
+    threemaMessageId: "1",
+    body: "private"
+  });
+  assert.equal(t.timeline.length, 0);
+  assert.deepEqual(t.warnings, [
+    [
+      { loginId: LOGIN, tag: "group-UNKNOWN1-1", threemaMessageId: "1" },
+      "Own Threema message not mirrored: the group has no Matrix room yet"
+    ]
+  ]);
+
+  const lost = await setup({ answers: false });
+  await lost.phoneText("1", "private");
+  assert.deepEqual(lost.warnings, [
+    [
+      { loginId: LOGIN, tag: CONVERSATION, threemaMessageId: "1" },
+      "Own Threema message not mirrored: the send as the owner failed"
+    ]
+  ]);
 });
 
 void test("a mirrored message that looks like a command is not run as one", async () => {

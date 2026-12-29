@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Logger } from "pino";
 import type { IncomingThreemaMediaContent } from "../threema/HeadlessThreemaBackendHost.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
@@ -293,6 +294,7 @@ export interface ThreemaIncomingTextRouterOptions {
   readonly spaces?: SpaceManager;
   /** Double-puppet owner attribution (#26). Omit/disabled → own-event routes are no-ops. */
   readonly doublePuppet?: OwnerPuppetService;
+  readonly logger?: Pick<Logger, "warn">;
 }
 
 /**
@@ -342,6 +344,7 @@ export class ThreemaIncomingTextRouter {
   readonly #displaynameTemplate: string;
   readonly #spaces: SpaceManager | undefined;
   readonly #doublePuppet: OwnerPuppetService | undefined;
+  readonly #logger: Pick<Logger, "warn"> | undefined;
   /**
    * Cache of the last DM room name written per portal room, to avoid redundant setRoomName calls.
    * Keyed by room, not by ghost: a ghost is shared between owners while each portal belongs to one
@@ -373,6 +376,7 @@ export class ThreemaIncomingTextRouter {
     this.#displaynameTemplate = options.displaynameTemplate ?? "{{.Name}}";
     this.#spaces = options.spaces;
     this.#doublePuppet = options.doublePuppet;
+    this.#logger = options.logger;
   }
 
   public async routeIncomingText(event: ThreemaIncomingTextEvent): Promise<RoutedThreemaTextMessage | undefined> {
@@ -808,6 +812,11 @@ export class ThreemaIncomingTextRouter {
     );
     if (alreadyBridged !== undefined) return; // bridge-sent echo (Matrix→Threema round trip)
 
+    const logContext = {
+      loginId: event.loginId,
+      tag: event.threemaConversationId,
+      threemaMessageId: event.threemaMessageId
+    };
     let portal: Portal | undefined;
     if (event.threemaConversationId.startsWith("group-")) {
       // ponytail: own-message events carry no group name/member metadata (unlike inbound), so a
@@ -820,7 +829,10 @@ export class ThreemaIncomingTextRouter {
         event.loginId,
         event.threemaConversationId
       );
-      if (portal === undefined) return;
+      if (portal === undefined) {
+        this.#logger?.warn(logContext, "Own Threema message not mirrored: the group has no Matrix room yet");
+        return;
+      }
     } else {
       // 1:1: the contact identity is parseable straight from the tag and is safe to use as the
       // ghost/portal key regardless of message direction (same as the inbound 1:1 path, where
@@ -854,7 +866,10 @@ export class ThreemaIncomingTextRouter {
             text: event.body!,
             ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
           });
-    if (sent === undefined) return; // degraded single-puppet fallback
+    if (sent === undefined) {
+      this.#logger?.warn(logContext, "Own Threema message not mirrored: the send as the owner failed");
+      return; // degraded single-puppet fallback
+    }
 
     await this.#events.recordEvent({
       ownerMatrixUserId: event.ownerMatrixUserId,
