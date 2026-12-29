@@ -642,11 +642,13 @@
                 const previous = seenEditTimestamps.get(messageId);
                 seenEditTimestamps.set(messageId, editedAt);
                 if (!isBaseline && previous !== editedAt) {
+                  const isMedia = ["file", "image", "video", "audio"].includes(m.type);
                   options.onIncomingEdit({
                     conversationTag,
                     targetMessageId: messageId,
                     senderIdentity,
-                    newText: view.text ?? ""
+                    newText: (isMedia ? view.caption : view.text) ?? "",
+                    media: isMedia ? { fileName: view.fileName } : undefined
                   });
                 }
               }

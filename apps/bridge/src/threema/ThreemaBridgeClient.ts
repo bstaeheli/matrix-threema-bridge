@@ -166,6 +166,8 @@ export interface IncomingThreemaEditEvent {
   /** Threema identity of the original message's sender. */
   readonly senderIdentity: string;
   readonly newText: string;
+  /** Set for a file, picture, video or audio message: `newText` is its caption, empty if removed. */
+  readonly media?: { readonly fileName?: string };
 }
 
 /** A remote delete-for-everyone observed on a previously bridged Threema message. */

@@ -126,6 +126,8 @@ export interface EditTextAsGhostOptions {
   /** The original event id being replaced. */
   readonly targetEventId: string;
   readonly newText: string;
+  /** Set for a media message: `newText` is its caption, empty if removed. */
+  readonly media?: { readonly fileName?: string };
 }
 
 export interface RedactEventAsGhostOptions {
@@ -193,6 +195,8 @@ export interface ThreemaIncomingEditEvent {
   /** The Threema message id being edited. */
   readonly targetThreemaMessageId: string;
   readonly newText: string;
+  /** Set for a media message: `newText` is its caption, empty if removed. */
+  readonly media?: { readonly fileName?: string };
 }
 
 /** Incoming Threema delete (delete-for-everyone) targeting a previously bridged message. */
@@ -599,33 +603,36 @@ export class ThreemaIncomingTextRouter {
    * here — the observer only emits for inbound messages. No-op when the original isn't mapped.
    */
   public async routeIncomingEdit(event: ThreemaIncomingEditEvent): Promise<void> {
-    const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.targetThreemaMessageId
-    );
-    if (targetEventId === undefined) return; // unknown original — drop
-    const portal = await this.#portals.getPortalByConversation(
-      event.ownerMatrixUserId,
-      event.loginId,
-      event.threemaConversationId
-    );
-    if (portal === undefined) return;
+    const { ownerMatrixUserId, loginId, targetThreemaMessageId } = event;
+    // One after the other per message: the last edit must win.
+    await this.#withLock(`${ownerMatrixUserId}|${loginId}|message:${targetThreemaMessageId}`, async () => {
+      const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
+        ownerMatrixUserId,
+        loginId,
+        targetThreemaMessageId
+      );
+      if (targetEventId === undefined) return; // unknown original — drop
+      const portal = await this.#portals.getPortalByConversation(
+        ownerMatrixUserId,
+        loginId,
+        event.threemaConversationId
+      );
+      if (portal === undefined) return;
 
-    const remoteUser = await this.#remoteUsers.upsertRemoteUser({
-      ownerMatrixUserId: event.ownerMatrixUserId,
-      loginId: event.loginId,
-      threemaIdentity: event.senderThreemaIdentity,
-      displayName: event.senderName
-    });
-    await this.#matrixRooms
-      .editTextAsGhost({
+      const remoteUser = await this.#remoteUsers.upsertRemoteUser({
+        ownerMatrixUserId,
+        loginId,
+        threemaIdentity: event.senderThreemaIdentity,
+        displayName: event.senderName
+      });
+      await this.#matrixRooms.editTextAsGhost({
         roomId: portal.matrixRoomId,
         ghostMatrixUserId: remoteUser.matrixUserId,
         targetEventId,
-        newText: event.newText
-      })
-      .catch(() => {});
+        newText: event.newText,
+        ...(event.media !== undefined && { media: event.media })
+      });
+    });
   }
 
   /**
