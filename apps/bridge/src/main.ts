@@ -34,6 +34,7 @@ import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
 import { sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession } from "./session/sessionRefusal.js";
+import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
 import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
@@ -46,11 +47,7 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
-import {
-  backfillPortalsIntoSpaces,
-  createOfflineBackfill,
-  ensureManagementRoomsForRunning
-} from "./startup/backfill.js";
+import { backfillPortalsIntoSpaces, ensureManagementRoomsForRunning } from "./startup/backfill.js";
 
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
@@ -130,6 +127,9 @@ async function main(): Promise<void> {
     // Messages, reactions, reads and joins as the owner, with the as_token of the
     // double-puppet appservice. Opt-in; every failure degrades to single-puppet behavior.
     const botUserId = `@${config.appservice.sender_localpart}:${config.homeserver.domain}`;
+    const notifyOwner = async (ownerMatrixUserId: string, body: string) => {
+      await messenger.sendNotice(await managementRoomManager.ensureManagementRoom({ ownerMatrixUserId }), body);
+    };
     const doublePuppet = new DoublePuppetService({
       enabled: config.double_puppet.enabled,
       botUserId,
@@ -137,9 +137,7 @@ async function main(): Promise<void> {
       homeserverUrl: config.homeserver.address,
       state: bridgeStateStore,
       logger,
-      notifyOwner: async (ownerMatrixUserId, body) => {
-        await messenger.sendNotice(await managementRoomManager.ensureManagementRoom({ ownerMatrixUserId }), body);
-      }
+      notifyOwner
     });
     void doublePuppet.removeStoredTokens();
 
@@ -158,10 +156,28 @@ async function main(): Promise<void> {
     // closure (used only at runtime); assigned right after sessionManager.
     let reconnectSupervisor: ReconnectSupervisor;
 
+    const contactMessages = new ContactMessageDelivery({
+      getIncomingText: () => incomingText,
+      eventStore,
+      bridgeState: bridgeStateStore,
+      logger,
+      notifyOwner,
+      isHomeserverUp: async () => {
+        const client = bridgeInstance?.getIntent().botSdkIntent.underlyingClient;
+        return await Promise.resolve(
+          client?.doRequest("GET", "/_matrix/client/v3/account/whoami", null, null, 10_000)
+        ).then(
+          (answer) => answer !== undefined,
+          () => false
+        );
+      }
+    });
+
     const clientFactory = createClientFactory({
       config,
       logger,
       getIncomingText: () => incomingText,
+      contactMessages,
       getReconnectSupervisor: () => reconnectSupervisor,
       onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
       onSessionRefused: (target, refusal) => {
@@ -183,12 +199,7 @@ async function main(): Promise<void> {
       clientFactory,
       logger,
       keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword),
-      onSessionStarting: createOfflineBackfill({
-        getIncomingText: () => incomingText,
-        eventStore,
-        bridgeState: bridgeStateStore,
-        logger
-      })
+      onSessionStarting: (login) => contactMessages.onSessionStarting(login)
     });
 
     reconnectSupervisor = new ReconnectSupervisor({
@@ -360,6 +371,7 @@ async function main(): Promise<void> {
       clients: sessionManager,
       events: eventStore,
       reactions: reactionStore,
+      holdReadReceipt: (login, conversationId) => contactMessages.holdReadReceipt(login, conversationId),
       ownThreemaIdentity: async (loginId) => (await userLoginStore.getUserLogin(loginId))?.ownThreemaIdentity,
       downloadMatrixContent: async (mxcUrl) => {
         if (bridgeInstance === undefined) {

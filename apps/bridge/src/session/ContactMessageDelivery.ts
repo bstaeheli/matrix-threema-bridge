@@ -1,0 +1,534 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { Logger } from "pino";
+import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
+import type { BridgeStateStore } from "../storage/bridge-state.js";
+import type { BridgeEventStore } from "../storage/events.js";
+import type { UserLogin } from "../storage/user-logins.js";
+import type {
+  BackfillCandidate,
+  BackfillFetchResult,
+  IncomingThreemaMessageEvent,
+  ThreemaBridgeClient
+} from "../threema/ThreemaBridgeClient.js";
+import { responseOf, wasRefused } from "../matrix/homeserverErrors.js";
+import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
+
+/** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
+const PENDING_ANCHOR_KEY = "offline_backfill_since";
+/** bridge_state key: IDs of the messages that were given up, separated by commas. */
+const GIVEN_UP_KEY = "given_up_messages";
+const MAX_SAVED_GIVEN_UP = 100;
+/** How far to look back for a login without any bridged event. */
+const DEFAULT_WINDOW_MS = 7 * 24 * 3600 * 1000;
+/**
+ * The anchor is the time a message was *recorded*, up to seconds after it was received and by another
+ * clock. Look back a little further so messages cut off by the shutdown are found; the ones that were
+ * bridged are deduplicated.
+ */
+const ANCHOR_OVERLAP_MS = 60_000;
+const DEFAULT_BACKLOG_TIMEOUT_MS = 60_000;
+/** Read receipts wait for the backlog for at most this many times the backlog timeout (10 min). */
+const RECEIPT_TIMEOUT_FACTOR = 10;
+/** How long stopping a session waits for the messages being sent to Matrix right now. */
+const STOP_TIMEOUT_MS = 5_000;
+/** First pause before a repeat, and the shortest time between two passes that live messages ask for. */
+const DEFAULT_RETRY_DELAY_MS = 5_000;
+/** Longest pause between two passes, in units of the first one (5 min). */
+const MAX_RETRY_FACTOR = 60;
+/** A message is given up after this many attempts that failed because of the message itself ... */
+const MAX_ATTEMPTS = 5;
+/** ... each at least this far apart, in units of the first pause (1 min), as live messages speed passes up. */
+const ATTEMPT_SPACING_FACTOR = 12;
+
+export interface ContactMessageDeliveryOptions {
+  /** Deferred: the router is created after the session manager. */
+  readonly getIncomingText: () => ThreemaIncomingTextRouter;
+  readonly eventStore: BridgeEventStore;
+  readonly bridgeState: BridgeStateStore;
+  readonly logger: Logger;
+  /** Shows the owner a text in the management room. */
+  readonly notifyOwner: (ownerMatrixUserId: string, body: string) => Promise<void>;
+  /** Asked after a send without an answer: is the homeserver away, or is it about that message? */
+  readonly isHomeserverUp: () => Promise<boolean>;
+  readonly backlogTimeoutMs?: number;
+  readonly retryDelayMs?: number;
+}
+
+type LoginKey = Pick<UserLogin, "ownerMatrixUserId" | "loginId">;
+
+/**
+ * Brings the messages of a login's contacts to Matrix, each one once. Live messages are sent directly.
+ * What was received while the worker was not running (#90), and what could not be sent (#124), is sent in
+ * a pass over Threema's message store, which is repeated until nothing is missing.
+ */
+export class ContactMessageDelivery {
+  readonly #options: ContactMessageDeliveryOptions;
+  readonly #logins = new Map<string, LoginDelivery>();
+
+  public constructor(options: ContactMessageDeliveryOptions) {
+    this.#options = options;
+  }
+
+  /**
+   * The session manager's hook: fixes the anchor before the worker can deliver anything, because every
+   * bridged message advances the newest event timestamp past older messages that are still missing.
+   */
+  public async onSessionStarting(login: LoginKey): Promise<(client: ThreemaBridgeClient) => () => Promise<void>> {
+    const delivery = this.#forLogin(login);
+    await delivery.pinAnchor();
+    return (client) => delivery.attach(client);
+  }
+
+  /** A failed send is repeated, so this only rejects if the failure itself cannot be saved. */
+  public async deliver(login: LoginKey, message: IncomingThreemaMessageEvent): Promise<void> {
+    await this.#forLogin(login).deliver(message);
+  }
+
+  /**
+   * Threema marks a whole conversation as read, so a read receipt must wait while one of its messages is
+   * not in Matrix yet. True if it waits; it is then passed on from here.
+   */
+  public holdReadReceipt(login: LoginKey, conversationId: string): boolean {
+    return this.#logins.get(loginKey(login))?.holdReadReceipt(conversationId) ?? false;
+  }
+
+  #forLogin(login: LoginKey): LoginDelivery {
+    const key = loginKey(login);
+    let delivery = this.#logins.get(key);
+    if (delivery === undefined) this.#logins.set(key, (delivery = new LoginDelivery(this.#options, login)));
+    return delivery;
+  }
+}
+
+function loginKey({ ownerMatrixUserId, loginId }: LoginKey): string {
+  return `${ownerMatrixUserId}|${loginId}`;
+}
+
+/** A message known not to be in Matrix. */
+interface MissingMessage {
+  readonly conversationTag: string;
+  readonly receivedAt: Date;
+  /** For the notice to the owner. */
+  from: string;
+  /** Failed attempts that count towards giving up. */
+  attempts: number;
+  countedAt: number;
+  /** Sending it once got no answer although the homeserver was up; the next pass continues after it. */
+  endedPass: boolean;
+}
+
+interface RunningSession {
+  readonly client: ThreemaBridgeClient;
+  stopped: boolean;
+  /** Passes may run: the backlog is processed, or takes too long. */
+  canPass: boolean;
+  backlogProcessed: boolean;
+  passing: boolean;
+  lastPassAt: number;
+  /** When the next pass is due; Infinity if none is needed. */
+  dueAt: number;
+  timer?: NodeJS.Timeout;
+}
+
+class LoginDelivery {
+  readonly #options: ContactMessageDeliveryOptions;
+  readonly #login: LoginKey;
+  readonly #logger: Logger;
+  readonly #retryDelayMs: number;
+  #session: RunningSession | undefined;
+  /** Messages received after this may be missing without being in {@link #missing}. */
+  #unlistedSince: number | undefined;
+  readonly #missing = new Map<string, MissingMessage>();
+  readonly #givenUp = new Set<string>();
+  /** Repeats since the last time nothing was missing. */
+  #repeats = 0;
+  #savedAnchor: number | undefined;
+  #saving: Promise<void> = Promise.resolve();
+  /** Must not be cut off: sends with their event record, and anchor updates. */
+  readonly #inFlight = new Set<Promise<unknown>>();
+  /** Live messages being sent, per conversation. */
+  readonly #sending = new Map<string, number>();
+  /** False until the messages received while the session was down are listed. */
+  #backlogListed = false;
+  readonly #heldReadReceipts = new Set<string>();
+
+  public constructor(options: ContactMessageDeliveryOptions, login: LoginKey) {
+    this.#options = options;
+    this.#login = login;
+    this.#logger = options.logger;
+    this.#retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  }
+
+  /** The anchor stays persisted until nothing is missing, so what is interrupted is made up for. */
+  public async pinAnchor(): Promise<void> {
+    const { eventStore, bridgeState } = this.#options;
+    const { ownerMatrixUserId, loginId } = this.#login;
+    this.#backlogListed = false;
+    const latest = await eventStore.getLatestEventTimestamp(ownerMatrixUserId, loginId);
+    const fresh = latest === undefined ? Date.now() - DEFAULT_WINDOW_MS : latest.getTime() - ANCHOR_OVERLAP_MS;
+    const pending = await bridgeState.get(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY);
+    const givenUp = await bridgeState.get(ownerMatrixUserId, loginId, GIVEN_UP_KEY);
+    for (const messageId of (givenUp ?? "").split(",")) this.#givenUp.add(messageId);
+    this.#savedAnchor = pending === undefined ? undefined : Number(pending);
+    this.#unlistedSince = Math.min(this.#savedAnchor ?? Infinity, this.#unlistedSince ?? Infinity, fresh);
+    await this.#saveAnchor();
+  }
+
+  /** The session is up. Returns what ends its work. */
+  public attach(client: ThreemaBridgeClient): () => Promise<void> {
+    const { backlogTimeoutMs = DEFAULT_BACKLOG_TIMEOUT_MS } = this.#options;
+    const { loginId } = this.#login;
+    const session: RunningSession = {
+      client,
+      stopped: false,
+      canPass: false,
+      backlogProcessed: false,
+      passing: false,
+      lastPassAt: 0,
+      dueAt: Infinity
+    };
+    this.#session = session;
+    this.#repeats = 0;
+
+    const start = () => {
+      session.canPass = true;
+      this.#schedule(session, Date.now());
+    };
+    const timeout = setTimeout(() => {
+      // The observer skips old messages, so whatever arrives from here on needs a second pass.
+      this.#logger.warn({ loginId, backlogTimeoutMs }, "Threema backlog not complete yet; backfilling what is there");
+      start();
+    }, backlogTimeoutMs);
+    // Without a complete backlog, a receipt may cover a message the owner has not seen. But not for ever.
+    const receiptTimeout = setTimeout(() => {
+      this.#backlogListed = true;
+      this.#passOnReadReceipts();
+    }, backlogTimeoutMs * RECEIPT_TIMEOUT_FACTOR);
+    receiptTimeout.unref();
+    client.waitForBacklogProcessed().then(
+      () => {
+        if (session.stopped) return;
+        clearTimeout(timeout);
+        clearTimeout(receiptTimeout);
+        session.backlogProcessed = true;
+        start();
+      },
+      (err: unknown) => {
+        if (!session.stopped) this.#logger.warn({ err, loginId }, "Waiting for the Threema backlog failed");
+      }
+    );
+
+    let stopping: Promise<unknown> | undefined;
+    return async () => {
+      session.stopped = true;
+      clearTimeout(timeout);
+      clearTimeout(receiptTimeout);
+      clearTimeout(session.timer);
+      if (this.#session === session) this.#session = undefined;
+      await (stopping ??= Promise.race([
+        Promise.allSettled(this.#inFlight),
+        delay(STOP_TIMEOUT_MS, undefined, { ref: false })
+      ]));
+    };
+  }
+
+  public async deliver(message: IncomingThreemaMessageEvent): Promise<void> {
+    await this.#uninterrupted(this.#missing.size > 0 ? this.#deliverInOrder(message) : this.#deliverNow(message));
+  }
+
+  async #deliverNow(message: IncomingThreemaMessageEvent): Promise<void> {
+    const { conversationTag, messageId } = message;
+    this.#sending.set(conversationTag, (this.#sending.get(conversationTag) ?? 0) + 1);
+    try {
+      await this.#send(message);
+    } catch (err) {
+      const { loginId } = this.#login;
+      this.#logger.error({ err, loginId, messageId }, "Sending a Threema message to Matrix failed; it is repeated");
+      const missing = this.#addMissing(message, describeSender(message));
+      if (wasRefused(err)) this.#countAttempt(missing);
+      const session = this.#session;
+      // A running pass sees at its end that this message is missing.
+      if (session?.dueAt === Infinity && !session.passing) this.#scheduleRepeat(session);
+      await this.#saveAnchor();
+    } finally {
+      const others = this.#sending.get(conversationTag)! - 1;
+      if (others > 0) this.#sending.set(conversationTag, others);
+      else this.#sending.delete(conversationTag);
+      this.#passOnReadReceipts();
+    }
+  }
+
+  /** Older messages are still missing: a pass sends them all in the order they were received. */
+  async #deliverInOrder(message: IncomingThreemaMessageEvent): Promise<void> {
+    this.#addMissing(message, describeSender(message));
+    const session = this.#session;
+    if (session !== undefined) {
+      this.#schedule(session, Math.max(Date.now(), session.lastPassAt + this.#retryDelayMs));
+    }
+    await this.#saveAnchor();
+  }
+
+  async #send(message: IncomingThreemaMessageEvent): Promise<void> {
+    await dispatchIncomingThreemaMessage({ incomingText: this.#options.getIncomingText(), ...this.#login, message });
+  }
+
+  #addMissing({ messageId, conversationTag, receivedAt }: BackfillCandidate, from?: string): MissingMessage {
+    let missing = this.#missing.get(messageId);
+    if (missing === undefined) {
+      missing = {
+        conversationTag,
+        receivedAt,
+        from: conversationTag.replace(/^contact-/, ""),
+        attempts: 0,
+        countedAt: -Infinity,
+        endedPass: false
+      };
+      this.#missing.set(messageId, missing);
+    }
+    if (from !== undefined) missing.from = from;
+    return missing;
+  }
+
+  /** Returns true if the message is to be given up. */
+  #countAttempt(missing: MissingMessage): boolean {
+    if (Date.now() - missing.countedAt >= this.#retryDelayMs * ATTEMPT_SPACING_FACTOR) {
+      missing.attempts++;
+      missing.countedAt = Date.now();
+    }
+    return missing.attempts >= MAX_ATTEMPTS;
+  }
+
+  // --- Passes ---
+
+  #scheduleRepeat(session: RunningSession): void {
+    this.#schedule(session, Date.now() + this.#retryDelayMs * Math.min(2 ** this.#repeats++, MAX_RETRY_FACTOR));
+  }
+
+  /** An earlier pass that is already due stays. */
+  #schedule(session: RunningSession, at: number): void {
+    session.dueAt = Math.min(session.dueAt, at);
+    if (session.passing || session.stopped || !session.canPass) return;
+    clearTimeout(session.timer);
+    session.timer = setTimeout(() => void this.#pass(session), Math.max(session.dueAt - Date.now(), 0));
+    session.timer.unref();
+  }
+
+  async #pass(session: RunningSession): Promise<void> {
+    session.passing = true;
+    session.lastPassAt = Date.now();
+    session.dueAt = Infinity;
+    const coversBacklog = session.backlogProcessed;
+    let repeat = true;
+    try {
+      await this.#sendMissing(session, coversBacklog);
+      repeat = this.#missing.size > 0;
+      if (!repeat) {
+        this.#repeats = 0;
+        if (coversBacklog === session.backlogProcessed) session.dueAt = Infinity;
+      }
+    } catch (err) {
+      if (session.stopped) return;
+      this.#logger.warn({ err, loginId: this.#login.loginId }, "Bringing missing messages to Matrix was interrupted");
+    }
+    session.passing = false;
+    if (repeat) this.#scheduleRepeat(session);
+    else if (session.dueAt !== Infinity) this.#schedule(session, session.dueAt);
+    this.#passOnReadReceipts();
+  }
+
+  async #sendMissing(session: RunningSession, coversBacklog: boolean): Promise<void> {
+    const since = this.#anchor();
+    if (since === undefined) return;
+    this.#unlistedSince = since; // until the end of this pass
+    const known = [...this.#missing.keys()];
+    const { candidates, complete } = await session.client.listBackfillCandidates(since);
+    assertRunning(session);
+    if (complete) {
+      const listed = new Set(candidates.map(({ messageId }) => messageId));
+      for (const messageId of known) if (!listed.has(messageId)) this.#missing.delete(messageId); // deleted in Threema
+    }
+
+    const failures: { readonly messageId: string; readonly missing: MissingMessage; readonly err: unknown }[] = [];
+    let bridged = 0;
+    let homeserverGone = false;
+    for (const candidate of candidates) {
+      const { conversationTag, messageId } = candidate;
+      if (this.#givenUp.has(messageId)) continue;
+      if (await this.#isBridged(messageId)) {
+        this.#missing.delete(messageId);
+        continue;
+      }
+      if (homeserverGone) {
+        this.#addMissing(candidate);
+        continue;
+      }
+      assertRunning(session);
+      const fetched = await session.client.fetchBackfillMessage(conversationTag, messageId);
+      assertRunning(session);
+      try {
+        if (fetched.status === "failed") throw new MessageNotReadableError(fetched.reason);
+        // The user has not seen this message yet. What they read from here on may be this one.
+        this.#heldReadReceipts.delete(conversationTag);
+        const message = fetched.status === "media-gone" ? withMediaNotice(fetched) : fetched.message;
+        await this.#uninterrupted(this.#send(message));
+        this.#missing.delete(messageId);
+        bridged++;
+      } catch (err) {
+        assertRunning(session);
+        const from = fetched.status === "failed" ? undefined : describeSender(fetched.message);
+        const missing = this.#addMissing(candidate, from);
+        failures.push({ messageId, missing, err });
+        this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Sending a missing message failed");
+        // Later messages must not overtake this one while the homeserver is away. But if only this
+        // message gets no answer (for example a file a proxy cuts off), it must not block them forever.
+        if (!gotNoAnswer(err)) continue;
+        const aboutMessage = !concernsBridge(err) && (await this.#options.isHomeserverUp());
+        homeserverGone = !aboutMessage || !missing.endedPass;
+        if (aboutMessage) missing.endedPass = true;
+      }
+    }
+
+    const givenUp: MissingMessage[] = [];
+    for (const { messageId, missing, err } of failures) {
+      if (!(wasRefused(err) || bridged > 0) || !this.#countAttempt(missing)) continue;
+      this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Giving up sending a message to Matrix");
+      this.#missing.delete(messageId);
+      this.#givenUp.add(messageId);
+      givenUp.push(missing);
+    }
+    assertRunning(session);
+    if (givenUp.length > 0) {
+      this.#reportGivenUp(givenUp);
+      await this.#uninterrupted(this.#saveGivenUp());
+    }
+    if (coversBacklog) {
+      this.#backlogListed = true;
+      if (complete) this.#unlistedSince = undefined;
+    }
+    await this.#uninterrupted(this.#saveAnchor());
+    this.#logger.info(
+      {
+        loginId: this.#login.loginId,
+        bridged,
+        missing: this.#missing.size,
+        givenUp: givenUp.length,
+        complete,
+        total: candidates.length
+      },
+      "Backfill pass complete"
+    );
+  }
+
+  /** So that a restart does not try them again. Only the newest: later passes start after the older ones. */
+  async #saveGivenUp(): Promise<void> {
+    const { ownerMatrixUserId, loginId } = this.#login;
+    const newest = [...this.#givenUp].slice(-MAX_SAVED_GIVEN_UP).join(",");
+    await this.#options.bridgeState.set(ownerMatrixUserId, loginId, GIVEN_UP_KEY, newest);
+  }
+
+  async #isBridged(messageId: string): Promise<boolean> {
+    const { ownerMatrixUserId, loginId } = this.#login;
+    return await this.#options.eventStore.hasEventForThreemaMessage(ownerMatrixUserId, loginId, messageId);
+  }
+
+  #reportGivenUp(givenUp: readonly MissingMessage[]): void {
+    const { ownerMatrixUserId, loginId } = this.#login;
+    const lines = givenUp.map(
+      ({ from, receivedAt }) => `- ${from}, ${receivedAt.toISOString().slice(0, 16).replace("T", " ")} UTC`
+    );
+    const body =
+      "⚠️ Some messages could not be brought to Matrix, even after several attempts. " +
+      `You can read them in the Threema app:\n${lines.join("\n")}`;
+    this.#options.notifyOwner(ownerMatrixUserId, body).catch((err: unknown) => {
+      this.#logger.error({ err, loginId }, "Could not report messages that were given up");
+    });
+  }
+
+  // --- Anchor ---
+
+  /** Everything received up to here is bridged or given up. */
+  #anchor(): number | undefined {
+    let anchor = this.#unlistedSince ?? Infinity;
+    for (const { receivedAt } of this.#missing.values()) anchor = Math.min(anchor, receivedAt.getTime() - 1);
+    return anchor === Infinity ? undefined : anchor;
+  }
+
+  /** One write at a time, each with the state it finds, so the last one always leaves the current anchor. */
+  #saveAnchor(): Promise<void> {
+    const { bridgeState } = this.#options;
+    const { ownerMatrixUserId, loginId } = this.#login;
+    const save = async () => {
+      const anchor = this.#anchor();
+      if (anchor === this.#savedAnchor) return;
+      if (anchor === undefined) await bridgeState.delete(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY);
+      else await bridgeState.set(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY, String(anchor));
+      this.#savedAnchor = anchor;
+    };
+    return (this.#saving = this.#saving.then(save, save));
+  }
+
+  async #uninterrupted<T>(step: Promise<T>): Promise<T> {
+    this.#inFlight.add(step);
+    try {
+      return await step;
+    } finally {
+      this.#inFlight.delete(step);
+    }
+  }
+
+  // --- Read receipts ---
+
+  public holdReadReceipt(conversationId: string): boolean {
+    if (!this.#hasUnsentMessages(conversationId)) return false;
+    this.#heldReadReceipts.add(conversationId);
+    return true;
+  }
+
+  #hasUnsentMessages(conversationId: string): boolean {
+    if (!this.#backlogListed || this.#sending.has(conversationId)) return true;
+    for (const { conversationTag } of this.#missing.values()) if (conversationTag === conversationId) return true;
+    return false;
+  }
+
+  #passOnReadReceipts(): void {
+    const client = this.#session?.client;
+    if (client === undefined) return;
+    for (const conversationId of this.#heldReadReceipts) {
+      if (this.#hasUnsentMessages(conversationId)) continue;
+      this.#heldReadReceipts.delete(conversationId);
+      client.markRead({ conversationId }).catch((err: unknown) => {
+        this.#logger.warn({ err, loginId: this.#login.loginId }, "Failed to pass on a held read receipt to Threema");
+      });
+    }
+  }
+}
+
+class MessageNotReadableError extends Error {}
+
+/** A stopped session must not touch Matrix or the anchor. */
+function assertRunning(session: RunningSession): void {
+  if (session.stopped) throw new Error("Session stopped");
+}
+
+function describeSender({ senderName, senderIdentity, groupName }: IncomingThreemaMessageEvent): string {
+  const sender = senderName ?? senderIdentity ?? "Unknown";
+  return groupName === undefined ? sender : `${sender} in ${groupName}`;
+}
+
+/** Nothing can be sent at the moment, as far as one can tell from this error. */
+function gotNoAnswer(err: unknown): boolean {
+  if (err instanceof MessageNotReadableError || wasRefused(err)) return false;
+  return responseOf(err).errcode === undefined || concernsBridge(err);
+}
+
+/** The homeserver does not accept the bridge, or limits it. */
+function concernsBridge(err: unknown): boolean {
+  const { status } = responseOf(err);
+  return status === 401 || status === 429;
+}
+
+/** Stands in for a file the server no longer has, so that the message itself is not lost silently. */
+function withMediaNotice({ message, mediaType }: Extract<BackfillFetchResult, { status: "media-gone" }>) {
+  const notice = `[Media unavailable: this ${mediaType} is no longer on the Threema server]`;
+  return { ...message, body: message.body ? `${notice}\n${message.body}` : notice };
+}

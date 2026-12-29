@@ -334,6 +334,7 @@ export class UserBridgeSession {
   public fail(reason: string): void {
     this.#status = "error";
     this.#lastError = reason;
+    void this.beforeStop?.();
   }
 
   public async stop(): Promise<void> {

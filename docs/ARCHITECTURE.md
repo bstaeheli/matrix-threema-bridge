@@ -203,28 +203,64 @@ it forks the compiled `dist/worker/worker.js`.
   again until it is paired. The profile stays. If only the protocol version is not supported, or if
   Threema detected another device with the same ID, the status stays `paired` and the next bridge start
   tries again. If the homeserver is away, sending the message is repeated for about an hour.
-- **Offline backfill** (#90, `apps/bridge/src/startup/backfill.ts`): runs for every session start
-  (boot, reconnect re-fork, after pairing), in the background and independently per login.
+- **Contacts' messages** (`apps/bridge/src/session/ContactMessageDelivery.ts`): one object per login brings
+  them to Matrix, each one once. Live messages are sent directly. What was received while the worker was
+  not running (#90), and what could not be sent (#124), is sent in a *pass* over Threema's message store.
+  Passes run in the background, one at a time per login.
   1. Before the child is forked, the parent pins the anchor: the time of the newest
      `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
-     `bridge_state` (`offline_backfill_since`) until a backfill has completed, so neither live
-     messages nor an interrupted backfill can move it past messages that are still missing.
+     `bridge_state` (`offline_backfill_since`) until nothing is missing, so neither live messages nor an
+     interrupted pass can move it past messages that are still missing.
   2. After `ready`, live messages are bridged immediately. The parent sends `waitForBacklog`; the child
      answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
      only means *transmitted*, so the child also waits for the number of messages the server announced.
-  3. The parent then bridges everything newer than the anchor that has no event mapping: `listBackfill`
+  3. The first pass then bridges everything newer than the anchor that has no event mapping: `listBackfill`
      returns the ids of all candidates across conversations, oldest first, and `fetchBackfill` one
      message with its media, so there is no cap and no oversized IPC response. If the `waitForBacklog`
-     answer takes longer than 60 s, it backfills what is there and repeats the pass when it arrives.
-  4. A message that cannot be fetched or sent does not hold up the others. The anchor moves to just
-     before the oldest failed one, which the next session start retries; it is deleted once nothing
-     failed. A file the Threema server no longer has is replaced by a "Media unavailable" notice.
-  5. Stopping a session ends its backfill first and waits up to 5 s for the message being sent, so that
-     its event is recorded before the database closes.
+     answer takes longer than 60 s, it bridges what is there and repeats the pass when it arrives.
+  4. If a message cannot be sent or fetched, live or in a pass, the anchor moves to just before the oldest
+     such message, and the pass is repeated after 5 s, 10 s and so on up to 5 min. The anchor is deleted
+     once nothing is missing. Until then, live messages are not sent directly, but start a pass (at most
+     every 5 s), so that none overtakes an older one.
+  5. A pass ends at the first message that gets no answer. If the homeserver answers the bridge otherwise
+     (`whoami`), the next pass continues after that message, so one that never gets an answer does not block
+     the others. If it answers that request, but no sends (overload), messages can therefore appear in the wrong
+     order after a few passes.
+  6. A message is given up after 5 failed attempts, each at least 1 min apart. An attempt counts only if
+     the homeserver refused this message, or if another message got through in the same pass, so never
+     during an outage. The owner gets one notice for each pass that gives up messages. The attempts are kept in memory,
+     the IDs of the last 100 messages given up in `bridge_state`, so that a restart does not try them again.
+     A file the Threema server no longer has is replaced by a "Media unavailable" notice.
+  7. Stopping a session ends its passes first and waits up to 5 s for the messages being sent, so that
+     their events, or their failure, are recorded before the database closes.
+
+  Repeating leaves no duplicates. The transaction ID of a send comes from the Threema sender and message
+  ID, so the homeserver returns the first event if only its answer was lost. Synapse keeps these IDs in
+  memory for 30 to 60 min; if it restarts between storing an event and answering, the event appears twice.
+  A portal room carries an ID in its `m.room.create` event, by which a repeated creation finds it. If it finds
+  nothing, it waits until 2 min after the failed attempt, as the homeserver may still be working on it, unless the
+  connection was not possible at all. Because of the pauses between the passes, the first message of a new chat can
+  arrive about 2.5 min late then, or up to 5 min if the attempt was a later one. A second
+  room appears only if the creation takes longer than that, or if the bridge restarts in between.
+
+  A portal room that the ghost can no longer use (403, for example because it was deleted) is replaced, but not a
+  room that has not accepted a message yet, and at most one for each message: otherwise the homeserver refuses the
+  message, and every repeat would create a room.
+
+  Threema marks a whole conversation as read, so the owner's read receipt waits until the first pass is
+  complete and no message of that conversation is missing. If a missing message was sent in the meantime,
+  the receipt is dropped, because the owner had not seen that message; reading it sends a new one. If the worker
+  never reports the backlog as processed, receipts are passed on after 10 min.
+
+  Known gap: a live message is not in the anchor while it is being sent for the first time. If that takes more
+  than 60 s, others are bridged in the meantime and the bridge then stops, it is not found at the next start.
+
+  Not repeated: contacts' reactions, edits, deletions and read receipts that arrive while the homeserver
+  is away.
 
   The message-store observer skips messages received more than 10 s before the child started; those are
-  the backfill's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
-  per Threema message id, so it is sent once. Backfilled messages can appear below newer live ones.
+  the first pass's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
+  per Threema message id, so it is sent once. Messages from the first pass can appear below newer live ones.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection

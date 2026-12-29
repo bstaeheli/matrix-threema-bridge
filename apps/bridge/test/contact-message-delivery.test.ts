@@ -1,0 +1,901 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import pino from "pino";
+import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
+import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
+import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
+import { InMemoryBridgeEventStore } from "../src/storage/events.js";
+import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
+import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
+import type { BackfillFetchResult, BackfillMessage, ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
+
+const MINUTE = 60_000;
+const logger = pino({ level: "silent" });
+
+function ago(ms: number): Date {
+  return new Date(Date.now() - ms);
+}
+
+function message(id: string, receivedAt: Date, contact = "ECHOECHO"): BackfillMessage {
+  return { conversationTag: `contact-${contact}`, senderIdentity: contact, messageId: id, body: id, receivedAt };
+}
+
+/**
+ * One login's worker as the parent sees it: a message store plus the reactive observer, which
+ * drops messages older than 10 s before its own start (GRACE_MS in the headless runtime).
+ */
+class FakeWorker {
+  public readonly client: ThreemaBridgeClient;
+  public listComplete = true;
+  /** Results other than "ok", by message id. */
+  public readonly fetchResults = new Map<string, BackfillFetchResult>();
+  /** Conversations reported as read to Threema. */
+  public readonly read: string[] = [];
+  readonly #stored: BackfillMessage[];
+  readonly #onIncomingMessage: (message: BackfillMessage) => void;
+  readonly #backlog = Promise.withResolvers<void>();
+  readonly #startedAt = Date.now();
+
+  public constructor(stored: BackfillMessage[], onIncomingMessage: (message: BackfillMessage) => void) {
+    this.#stored = stored;
+    this.#onIncomingMessage = onIncomingMessage;
+    this.#backlog.promise.catch(() => {});
+    this.client = {
+      hasIdentity: async () => true,
+      loadExistingIdentity: async () => ({ profileDir: "/fake" }),
+      waitForBacklogProcessed: () => this.#backlog.promise,
+      listBackfillCandidates: async (sinceMs: number) => {
+        const candidates = this.#stored
+          .filter((m) => m.receivedAt.getTime() > sinceMs)
+          .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+        await delay(1); // IPC round trip
+        return { candidates, complete: this.listComplete };
+      },
+      fetchBackfillMessage: async (_tag: string, messageId: string): Promise<BackfillFetchResult> => {
+        const found = this.#stored.find((m) => m.messageId === messageId)!;
+        return this.fetchResults.get(messageId) ?? { status: "ok", message: found };
+      },
+      markRead: async ({ conversationId }: { conversationId: string }) => void this.read.push(conversationId),
+      disconnect: async () => this.die()
+    } as unknown as ThreemaBridgeClient;
+  }
+
+  /** A reflected message is stored; the observer sees the addition. */
+  public deliver(...messages: BackfillMessage[]): void {
+    for (const m of messages) {
+      this.#stored.push(m);
+      if (m.receivedAt.getTime() >= this.#startedAt - 10_000) this.#onIncomingMessage(m);
+    }
+  }
+
+  public backlogProcessed(): void {
+    this.#backlog.resolve();
+  }
+
+  public die(): void {
+    this.#backlog.reject(new Error("worker gone"));
+  }
+}
+
+interface SentText {
+  readonly roomId: string;
+  readonly text: string;
+  readonly inReplyToEventId?: string;
+}
+
+class Harness {
+  public readonly logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
+  public readonly state = new InMemoryBridgeStateStore();
+  public readonly sent: SentText[] = [];
+  /** Texts the homeserver refuses. */
+  public readonly failing = new Set<string>();
+  /** Texts whose send breaks off without an answer. */
+  public readonly unanswered = new Set<string>();
+  /** The homeserver does not answer at all. */
+  public down = false;
+  /** It answers every send with 429. */
+  public limited = false;
+  public onNoAnswer?: () => void;
+  public readonly notices: string[] = [];
+  /** Number of attempts to send, including those not over yet. */
+  public started = 0;
+  /** Texts in the order of the attempts to send them. */
+  public readonly tried: string[] = [];
+  public readonly workers = new Map<string, FakeWorker>();
+  /** Each login's Threema profile database; survives worker and bridge restarts. */
+  readonly #profiles = new Map<string, BackfillMessage[]>();
+  /** Homeserver round trip: leaves the check-then-send window open. */
+  public sendMs = 2;
+  public clock: (() => Date) | undefined;
+  public readonly events = new InMemoryBridgeEventStore({ now: () => this.clock?.() ?? new Date() });
+  public delivery!: ContactMessageDelivery;
+
+  public async addLogin(name: string, lastBridgedAt?: Date): Promise<void> {
+    const ownerMatrixUserId = `@${name}:localhost`;
+    await this.logins.createUserLogin({ ownerMatrixUserId, loginId: name });
+    await this.logins.updateUserLoginStatus(name, "paired");
+    if (lastBridgedAt === undefined) return;
+    this.clock = () => lastBridgedAt;
+    await this.events.recordEvent({
+      ownerMatrixUserId,
+      loginId: name,
+      direction: "threema-to-matrix",
+      matrixEventId: `$previous-${name}`,
+      threemaMessageId: `previous-${name}`
+    });
+    this.clock = undefined;
+  }
+
+  /** Start a bridge process on top of the persisted stores. */
+  public async startBridge(backlogTimeoutMs = 5_000, retryDelayMs = 5_000): Promise<BridgeSessionManager> {
+    let roomCount = 0;
+    const matrixRooms = new Proxy(
+      {
+        ensureDirectRoom: async () => `!room-${++roomCount}:localhost`,
+        sendTextAsGhost: async ({ roomId, text, inReplyToEventId }: SentText) => {
+          this.started++;
+          await delay(this.sendMs);
+          this.tried.push(text);
+          if (this.down || this.unanswered.has(text)) {
+            this.onNoAnswer?.();
+            throw new Error("connect ECONNREFUSED");
+          }
+          if (this.limited) {
+            throw Object.assign(new Error("M_LIMIT_EXCEEDED"), { errcode: "M_LIMIT_EXCEEDED", statusCode: 429 });
+          }
+          if (this.failing.has(text)) {
+            throw Object.assign(new Error("M_TOO_LARGE"), { errcode: "M_TOO_LARGE", statusCode: 413 });
+          }
+          this.sent.push({ roomId, text, inReplyToEventId });
+          return { matrixEventId: `$${this.sent.length}` };
+        }
+      } as unknown as MatrixRoomService,
+      { get: (target, key) => (target as unknown as Record<PropertyKey, unknown>)[key] ?? (async () => undefined) }
+    );
+    const incomingText = new ThreemaIncomingTextRouter({
+      portals: new InMemoryPortalStore(),
+      remoteUsers: new InMemoryRemoteUserStore({ homeserverDomain: "localhost" }),
+      matrixRooms,
+      events: this.events
+    });
+    const delivery = new ContactMessageDelivery({
+      getIncomingText: () => incomingText,
+      eventStore: this.events,
+      bridgeState: this.state,
+      logger,
+      notifyOwner: async (_owner, body) => void this.notices.push(body),
+      isHomeserverUp: () => Promise.resolve(!this.down),
+      backlogTimeoutMs,
+      retryDelayMs
+    });
+    this.delivery = delivery;
+    const manager: BridgeSessionManager = new BridgeSessionManager({
+      logins: this.logins,
+      clientFactory: ({ ownerMatrixUserId, loginId }) => {
+        const stored = this.#profiles.get(loginId) ?? [];
+        this.#profiles.set(loginId, stored);
+        const worker = new FakeWorker(stored, (m) => {
+          void delivery.deliver({ ownerMatrixUserId, loginId }, m);
+        });
+        this.workers.set(loginId, worker);
+        return worker.client;
+      },
+      onSessionStarting: (login) => delivery.onSessionStarting(login)
+    });
+    await manager.startStoredSessions();
+    return manager;
+  }
+
+  public async anchor(name: string): Promise<string | undefined> {
+    return await this.state.get(`@${name}:localhost`, name, "offline_backfill_since");
+  }
+
+  /** One login whose backfill at the start is complete. */
+  public static async running(retryDelayMs = 20): Promise<{ h: Harness; alice: FakeWorker }> {
+    const h = new Harness();
+    await h.addLogin("alice", ago(60 * MINUTE));
+    const alice = await h.restart(retryDelayMs);
+    await until(async () => (await h.anchor("alice")) === undefined, "backfill complete");
+    return { h, alice };
+  }
+
+  /** A new bridge process, up to the end of its backfill. */
+  public async restart(retryDelayMs = 20): Promise<FakeWorker> {
+    await this.startBridge(5_000, retryDelayMs);
+    const alice = this.workers.get("alice")!;
+    alice.backlogProcessed();
+    await delay(30);
+    return alice;
+  }
+
+  /** A read receipt from the owner; the router passes it on unless it is held. */
+  public readInMatrix(worker: FakeWorker, contact = "ECHOECHO"): void {
+    const conversationId = `contact-${contact}`;
+    if (!this.delivery.holdReadReceipt({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" }, conversationId)) {
+      worker.read.push(conversationId);
+    }
+  }
+
+  public removeFromThreema(login: string, messageId: string): void {
+    const stored = this.#profiles.get(login)!;
+    stored.splice(
+      stored.findIndex((m) => m.messageId === messageId),
+      1
+    );
+  }
+
+  public texts(): string[] {
+    return this.sent.map((s) => s.text);
+  }
+}
+
+void test("bridges a backlog delivered after worker ready exactly once, in order", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+
+  await delay(20); // worker is ready, the phone's backlog is still on its way
+  const alice = h.workers.get("alice")!;
+  const reply = { ...message("m2", ago(20 * MINUTE)), quotedMessageId: "m1" };
+  alice.deliver(message("m1", ago(30 * MINUTE)), reply, message("other", ago(5000), "OTHER001"));
+  alice.backlogProcessed();
+  await until(() => h.texts().length >= 3, "all sent");
+  await delay(10);
+
+  assert.deepEqual(h.texts().sort(), ["m1", "m2", "other"]);
+  assert.ok(h.texts().indexOf("m1") < h.texts().indexOf("m2"));
+  assert.equal(new Set(h.sent.map((s) => s.roomId)).size, 2, "one room per conversation");
+  assert.ok(h.sent.find((s) => s.text === "m2")?.inReplyToEventId, "a backfilled reply keeps its quote");
+});
+
+void test("a newer live message bridged before the backfill does not hide older missed ones", async () => {
+  for (const lastBridgedAt of [ago(60 * MINUTE), undefined]) {
+    const h = new Harness();
+    await h.addLogin("alice", lastBridgedAt);
+    await h.startBridge();
+
+    const alice = h.workers.get("alice")!;
+    alice.deliver(message("live", new Date()));
+    await delay(20);
+    assert.deepEqual(h.texts(), ["live"], "live traffic does not wait for the backfill");
+    alice.deliver(message("missed", ago(30 * MINUTE)));
+    alice.backlogProcessed();
+    await delay(50);
+
+    assert.deepEqual(h.texts(), ["live", "missed"]);
+  }
+});
+
+void test("observer and backfill racing on the same message send it once", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  alice.deliver(message("contested", ago(1000)));
+  await delay(50);
+
+  assert.deepEqual(h.texts(), ["contested"]);
+});
+
+void test("backfill recovers a message received just before the last bridged one was recorded", async () => {
+  const h = new Harness();
+  const lastBridgedAt = ago(60 * MINUTE);
+  await h.addLogin("alice", lastBridgedAt);
+  await h.startBridge();
+
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("cut-off", new Date(lastBridgedAt.getTime() - 2000)));
+  alice.backlogProcessed();
+  await delay(50);
+
+  assert.deepEqual(h.texts(), ["cut-off"]);
+});
+
+void test("without a signal the backfill runs after the timeout, and again once the backlog arrives late", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(30);
+
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("early", ago(30 * MINUTE)));
+  await delay(80);
+  assert.deepEqual(h.texts(), ["early"]);
+
+  alice.deliver(message("live", new Date()), message("late", ago(20 * MINUTE)));
+  alice.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["early", "live", "late"]);
+});
+
+void test("a slow login does not delay another login", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.addLogin("bob", ago(60 * MINUTE));
+  await h.startBridge();
+
+  const bob = h.workers.get("bob")!;
+  bob.deliver(message("for-bob", ago(30 * MINUTE)));
+  bob.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["for-bob"]);
+
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("for-alice", ago(30 * MINUTE)));
+  alice.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["for-bob", "for-alice"]);
+});
+
+void test("a worker reconnect backfills what arrived while the worker was down", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge();
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(20);
+
+  await manager.reconnectSession("@alice:localhost", "alice");
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("during-downtime", ago(30_000)));
+  alice.backlogProcessed();
+  await delay(50);
+
+  assert.deepEqual(h.texts(), ["during-downtime"]);
+});
+
+void test("an unfinished or failed backfill keeps its anchor for the next start", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+
+  // First start: a live message advances the event log, then the worker dies before the backlog.
+  await h.startBridge();
+  h.workers.get("alice")!.deliver(message("live", new Date()));
+  await delay(20);
+  h.workers.get("alice")!.die();
+  await delay(20);
+
+  // Second start: the backlog arrives, but one message cannot be sent.
+  h.failing.add("flaky");
+  await h.startBridge();
+  h.workers.get("alice")!.deliver(message("missed", ago(30 * MINUTE)), message("flaky", ago(20 * MINUTE)));
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["live", "missed"]);
+
+  // Third start: only the failed message is still outstanding.
+  h.failing.clear();
+  await h.startBridge();
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["live", "missed", "flaky"]);
+});
+
+void test("a long backlog is bridged completely, and one failing message does not hold up the rest", async () => {
+  const h = new Harness();
+  h.sendMs = 0;
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  const busy = Array.from({ length: 600 }, (_, i) => message(`busy-${i}`, ago(30 * MINUTE - i), "BUSY0001"));
+  h.failing.add("busy-0");
+  alice.deliver(...busy, message("quiet", ago(20 * MINUTE)));
+  alice.backlogProcessed();
+  for (let i = 0; i < 200 && h.texts().length < 600; i++) await delay(20);
+  await delay(50);
+
+  assert.equal(new Set(h.texts()).size, 600);
+  assert.ok(h.texts().includes("quiet"));
+  assert.equal(await h.anchor("alice"), String(busy[0]!.receivedAt.getTime() - 1), "only the failed one is left");
+});
+
+void test("a message the worker cannot fetch now is retried at the next start", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const photo = message("photo", ago(30 * MINUTE));
+  h.workers.get("alice")!.fetchResults.set("photo", { status: "failed", reason: "media could not be downloaded" });
+  h.workers.get("alice")!.deliver(photo, message("text", ago(20 * MINUTE)));
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["text"]);
+
+  await h.startBridge();
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["text", "photo"]);
+  assert.equal(await h.anchor("alice"), undefined);
+});
+
+void test("media that is gone for good is replaced by one notice and does not pin the anchor", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  const photo = message("photo", ago(30 * MINUTE));
+  alice.fetchResults.set("photo", {
+    status: "media-gone",
+    mediaType: "image",
+    message: { ...photo, body: "my caption" }
+  });
+  alice.deliver(photo);
+  alice.backlogProcessed();
+  await delay(50);
+
+  assert.deepEqual(h.texts(), ["[Media unavailable: this image is no longer on the Threema server]\nmy caption"]);
+  assert.ok(await h.events.hasEventForThreemaMessage("@alice:localhost", "alice", "photo"));
+  assert.equal(await h.anchor("alice"), undefined);
+});
+
+void test("an incomplete list keeps the anchor", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const pinned = await h.anchor("alice");
+  h.workers.get("alice")!.listComplete = false;
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.ok(pinned);
+  assert.equal(await h.anchor("alice"), pinned);
+});
+
+void test("a replaced session's backfill leaves the anchor to the new session", async () => {
+  for (const restart of ["reconnectSession", "startSession"] as const) {
+    const h = new Harness();
+    h.sendMs = 30;
+    await h.addLogin("alice", ago(60 * MINUTE));
+    const manager = await h.startBridge();
+    const old = h.workers.get("alice")!;
+    old.deliver(message("m1", ago(30 * MINUTE)));
+    old.backlogProcessed();
+    await until(() => h.started === 1, "m1 is being sent");
+    if (restart === "startSession") old.client.waitForBacklogProcessed = () => new Promise(() => {});
+    await manager[restart]("@alice:localhost", "alice");
+    await delay(80);
+
+    assert.deepEqual(h.texts(), ["m1"]);
+    assert.ok(await h.anchor("alice"), `${restart}: the new session has not backfilled yet`);
+  }
+});
+
+void test("stopping waits for the message being sent and starts no other, so none is sent twice", async () => {
+  const h = new Harness();
+  h.sendMs = 30;
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge();
+  h.workers.get("alice")!.deliver(message("m1", ago(30 * MINUTE)), message("m2", ago(20 * MINUTE)));
+  h.workers.get("alice")!.backlogProcessed();
+  await until(() => h.started === 1, "m1 is being sent");
+  await manager.stopAllSessions();
+
+  assert.ok(
+    await h.events.hasEventForThreemaMessage("@alice:localhost", "alice", "m1"),
+    "recorded before stop returns"
+  );
+  await delay(80);
+  assert.deepEqual(h.texts(), ["m1"]);
+
+  await h.startBridge();
+  h.workers.get("alice")!.backlogProcessed();
+  await until(() => h.texts().length === 2, "m2");
+  assert.deepEqual(h.texts(), ["m1", "m2"]);
+});
+
+void test("an interrupted backfill covers the same time as an uninterrupted one after a long downtime", async () => {
+  const day = 24 * 60 * MINUTE;
+  const h = new Harness();
+  await h.addLogin("alice", ago(10 * day));
+  await h.startBridge();
+  h.workers.get("alice")!.deliver(message("old", ago(9 * day)));
+  h.workers.get("alice")!.die();
+  await delay(20);
+
+  await h.startBridge();
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(50);
+  assert.deepEqual(h.texts(), ["old"]);
+});
+
+// --- Messages that cannot be sent to Matrix (#124) ---
+
+async function until(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  for (let i = 0; i < 400; i++) {
+    if (await condition()) return;
+    await delay(5);
+  }
+  assert.fail(`timeout: ${what}`);
+}
+
+void test("a failed live message is sent without a restart, before the ones after it", async () => {
+  const { h, alice } = await Harness.running();
+  h.down = true;
+  alice.deliver(message("first", new Date()));
+  await delay(10);
+  alice.deliver(message("second", new Date(Date.now() + 1)), message("other", new Date(Date.now() + 2), "OTHER001"));
+  await delay(60);
+  assert.deepEqual(h.texts(), []);
+
+  h.down = false;
+  await until(() => h.texts().length === 3, "all sent");
+  assert.deepEqual(h.texts(), ["first", "second", "other"]);
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  assert.deepEqual(h.notices, [], "an outage is never a reason to give up");
+
+  alice.deliver(message("third", new Date()));
+  await until(() => h.texts().at(-1) === "third", "live again");
+});
+
+void test("a failed live message is made up for after a restart, whatever was bridged later", async () => {
+  for (const laterMs of [undefined, 30_000, 2 * MINUTE]) {
+    const { h, alice } = await Harness.running(60_000);
+    h.failing.add("refused");
+    alice.deliver(message("refused", new Date()));
+    await delay(20);
+    h.failing.clear();
+    if (laterMs !== undefined) {
+      h.clock = () => new Date(Date.now() + laterMs);
+      await h.events.recordEvent({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "alice",
+        direction: "threema-to-matrix",
+        matrixEventId: "$later",
+        threemaMessageId: "later"
+      });
+      h.clock = undefined;
+    }
+    await h.restart();
+    assert.deepEqual(h.texts(), ["refused"], `later message after ${laterMs} ms`);
+  }
+});
+
+void test("a message that fails while a pass runs is not forgotten when the pass ends", async () => {
+  const h = new Harness();
+  h.sendMs = 15;
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(5_000, 40);
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("m1", ago(30 * MINUTE)), message("m2", ago(20 * MINUTE)));
+  alice.backlogProcessed();
+  await delay(5); // m1 is being sent, the list is complete
+  h.failing.add("live");
+  const receivedAt = new Date();
+  alice.deliver(message("live", receivedAt));
+  await delay(50);
+  assert.deepEqual(h.texts(), ["m1", "m2"]);
+  assert.equal(await h.anchor("alice"), String(receivedAt.getTime() - 1));
+
+  h.failing.clear();
+  await until(() => h.texts().includes("live"), "live message sent");
+});
+
+void test("a refused message does not block others and is given up after five attempts, with one notice", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  await delay(5);
+  alice.deliver(message("good", new Date(Date.now() + 1)));
+  await until(() => h.texts().includes("good"), "good message sent");
+  await until(() => h.notices.length > 0, "notice");
+  assert.match(h.notices[0]!, /- ECHOECHO, \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
+  assert.equal(await h.anchor("alice"), undefined);
+
+  const attempts = h.tried.length;
+  assert.ok(attempts >= 6, "five attempts and the good message");
+  alice.deliver(message("next", new Date()));
+  await delay(40);
+  assert.deepEqual(h.texts(), ["good", "next"]);
+  assert.equal(h.tried.length, attempts + 1, "not tried again");
+  assert.equal(h.notices.length, 1);
+});
+
+void test("the notice about given-up messages does not depend on the database", async (t) => {
+  const { h, alice } = await Harness.running(5);
+  t.mock.method(h.state, "set", async (_owner: string, _login: string, key: string) => {
+    if (key === "given_up_messages") throw new Error("database is locked");
+  });
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  await until(() => h.notices.length === 1, "notice");
+});
+
+void test("a message that was given up stays so in later passes", async () => {
+  const { h, alice } = await Harness.running(2);
+  alice.listComplete = false; // so later passes list the message again
+  h.failing.add("refused").add("later");
+  alice.deliver(message("refused", new Date()));
+  await until(() => h.notices.length > 0, "notice");
+  const attempts = () => h.tried.filter((text) => text === "refused").length;
+  const before = attempts();
+  alice.deliver(message("later", new Date()));
+  await until(() => h.tried.filter((text) => text === "later").length > 2, "passes for the later message");
+  assert.equal(attempts(), before);
+});
+
+void test("a message that was given up is not tried again after a restart", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  await until(() => h.notices.length > 0, "notice");
+  const attempts = h.tried.length;
+  await h.restart(2);
+  await delay(40);
+  assert.equal(h.tried.length, attempts);
+  assert.equal(h.notices.length, 1);
+});
+
+void test("a rate limit is an outage, not a refusal of the message", async () => {
+  const { h, alice } = await Harness.running(1);
+  h.limited = true;
+  alice.deliver(message("missing", new Date()));
+  await delay(600);
+  assert.ok(h.tried.length > 8);
+  h.limited = false;
+  await until(() => h.texts().includes("missing"), "message sent");
+  assert.deepEqual(h.notices, []);
+});
+
+void test("a missing message that is deleted in Threema is no longer missing", async () => {
+  const { h, alice } = await Harness.running(5);
+  h.down = true;
+  alice.deliver(message("deleted", new Date()));
+  await until(() => h.tried.length > 0, "first attempt");
+  h.removeFromThreema("alice", "deleted");
+  h.down = false;
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, ["contact-ECHOECHO"]);
+  assert.deepEqual(h.texts(), []);
+});
+
+void test("read receipts do not wait for ever for a backlog that is never reported as complete", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(5, 5);
+  const alice = h.workers.get("alice")!;
+  await delay(20);
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, [], "the backlog may still be coming in");
+  await until(() => alice.read.length > 0, "receipt passed on");
+  h.readInMatrix(alice, "OTHER001");
+  assert.deepEqual(alice.read, ["contact-ECHOECHO", "contact-OTHER001"]);
+});
+
+void test("a long outage never makes the bridge give up", async () => {
+  const { h, alice } = await Harness.running(1);
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await delay(600);
+  assert.ok(h.tried.length > 8);
+  h.down = false;
+  await until(() => h.texts().includes("missing"), "message sent");
+  assert.deepEqual(h.notices, []);
+});
+
+void test("live messages do not use up the attempts of a failing one faster", async () => {
+  const { h, alice } = await Harness.running(10);
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  for (let i = 0; i < 10; i++) {
+    await delay(12);
+    alice.deliver(message(`good-${i}`, new Date()));
+  }
+  await until(() => h.texts().length === 10, "good messages sent");
+  assert.ok(h.tried.filter((text) => text === "refused").length > 5);
+  assert.deepEqual(h.notices, []);
+});
+
+void test("messages that never get an answer do not block the ones after them", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.unanswered.add("video-1").add("video-2");
+  alice.deliver(message("video-1", new Date()));
+  await delay(4);
+  alice.deliver(message("video-2", new Date(Date.now() + 1)), message("good", new Date(Date.now() + 2)));
+  await until(() => h.texts().includes("good"), "good message sent");
+});
+
+void test("a message is not overtaken if the homeserver returns right after an attempt, after a long outage", async () => {
+  const { h, alice } = await Harness.running();
+  h.down = true;
+  for (const [i, text] of ["first", "second", "third"].entries()) {
+    alice.deliver(message(text, new Date(Date.now() + i)));
+    await delay(5);
+  }
+  let failures = 0;
+  h.onNoAnswer = () => {
+    if (++failures === 3) h.down = false;
+  };
+  await until(() => h.texts().length === 3, "all sent");
+  assert.deepEqual(h.texts(), ["first", "second", "third"]);
+});
+
+void test("a pass ends at the first message without an answer, so none overtakes it", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(5_000, 30);
+  h.down = true;
+  const alice = h.workers.get("alice")!;
+  alice.deliver(...Array.from({ length: 5 }, (_, i) => message(`m${i}`, ago((30 - i) * MINUTE))));
+  alice.backlogProcessed();
+  await until(() => h.tried.length > 0, "first attempt");
+  await delay(10);
+  assert.deepEqual(h.tried, ["m0"]);
+  h.down = false;
+  await until(() => h.texts().length === 5, "all sent");
+  assert.deepEqual(h.texts(), ["m0", "m1", "m2", "m3", "m4"]);
+});
+
+void test("a chat with an unsent message is not reported as read", async () => {
+  const { h, alice } = await Harness.running(30);
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, ["contact-ECHOECHO"], "nothing is missing");
+  alice.read.length = 0;
+
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await delay(10);
+  h.readInMatrix(alice);
+  h.readInMatrix(alice, "OTHER001");
+  assert.deepEqual(alice.read, ["contact-OTHER001"], "other chats are not affected");
+  h.down = false;
+  await until(() => h.texts().includes("missing"), "message sent");
+  await delay(20);
+  assert.deepEqual(alice.read, ["contact-OTHER001"], "the user has not seen the recovered message");
+
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, ["contact-OTHER001", "contact-ECHOECHO"]);
+});
+
+void test("a read receipt during the send of a live message is passed on after it", async () => {
+  const { h, alice } = await Harness.running();
+  h.sendMs = 20;
+  alice.deliver(message("live", new Date()));
+  await delay(5);
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, []);
+  await delay(30);
+  assert.deepEqual(alice.read, ["contact-ECHOECHO"]);
+});
+
+void test("read receipts wait for the backfill at the start, and are dropped where it finds messages", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  h.readInMatrix(alice);
+  h.readInMatrix(alice, "OTHER001");
+  assert.deepEqual(alice.read, []);
+  alice.deliver(message("missed", ago(30 * MINUTE)));
+  alice.backlogProcessed();
+  await until(() => alice.read.length > 0, "receipt passed on");
+  assert.deepEqual(h.texts(), ["missed"]);
+  assert.deepEqual(alice.read, ["contact-OTHER001"]);
+});
+
+void test("stopping during a pause ends the repeats at once and keeps what is missing", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge(5_000, 30);
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  await delay(10);
+  h.down = true;
+  const receivedAt = new Date();
+  alice.deliver(message("missing", receivedAt));
+  await delay(10);
+  const before = Date.now();
+  await manager.stopAllSessions();
+  assert.ok(Date.now() - before < 20);
+  const { length } = h.tried;
+  await delay(80);
+  assert.equal(h.tried.length, length);
+  assert.equal(await h.anchor("alice"), String(receivedAt.getTime() - 1));
+});
+
+void test("stopping waits until a failing live message is noted", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  await delay(10);
+  h.sendMs = 20;
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await delay(5);
+  await manager.stopAllSessions();
+  assert.ok(await h.anchor("alice"));
+});
+
+void test("a failed session ends its repeats, the next one goes on", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge(5_000, 10);
+  h.workers.get("alice")!.backlogProcessed();
+  await delay(10);
+  h.down = true;
+  h.workers.get("alice")!.deliver(message("missing", new Date()));
+  await delay(5);
+  manager.failSession("alice", "worker gone");
+  await delay(30);
+  assert.equal(h.tried.length, 1);
+
+  h.down = false;
+  await manager.reconnectSession("@alice:localhost", "alice");
+  h.workers.get("alice")!.backlogProcessed();
+  await until(() => h.texts().includes("missing"), "message sent");
+});
+
+void test("once the backlog is reported as complete, read receipts wait for the first pass however long it takes", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(5, 5); // so the limit is 50 ms
+  h.sendMs = 10;
+  const alice = h.workers.get("alice")!;
+  alice.deliver(...Array.from({ length: 20 }, (_, i) => message(`m${i}`, ago((30 - i) * MINUTE))));
+  alice.backlogProcessed();
+  await until(() => h.texts().length >= 10, "half of the messages");
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, []);
+  await until(() => h.texts().length === 20, "all messages");
+  assert.deepEqual(alice.read, []);
+});
+
+void test("the time limit for read receipts of an ended session does not count for the next one", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const manager = await h.startBridge(20, 10); // so the limit is 200 ms
+  await delay(120);
+  await manager.reconnectSession("@alice:localhost", "alice");
+  await delay(120);
+  const alice = h.workers.get("alice")!;
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, []);
+  await until(() => alice.read.length > 0, "receipt passed on");
+});
+
+void test("an error of the worker or the database does not end the repeats", async () => {
+  const { h, alice } = await Harness.running(5);
+  const list = alice.client.listBackfillCandidates.bind(alice.client);
+  let errors = 2;
+  alice.client.listBackfillCandidates = async (sinceMs) => {
+    if (errors-- > 0) throw new Error("busy");
+    return await list(sinceMs);
+  };
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await delay(3);
+  h.down = false;
+  await until(() => h.texts().includes("missing"), "message sent");
+});
+
+void test("runtime: a live message carries its receive time, so that a failure can be saved", async () => {
+  // The headless runtime is bundled source text, not an importable module (see its file header).
+  const source = readFileSync(
+    new URL("../src/threema/runtime/headless-backend-runtime.runtime.ts", import.meta.url),
+    "utf8"
+  );
+  const match = /^ {6}async function handleNewMessage\(.*?^ {6}}$/ms.exec(source);
+  assert.ok(match);
+  const dispatched: { receivedAt?: Date }[] = [];
+  const scope: Record<string, unknown> = {
+    wantsOwnMessages: false,
+    startedAt: 0,
+    GRACE_MS: 10_000,
+    hlog: () => {},
+    options: {},
+    __dispatchInbound: (_options: unknown, payload: { receivedAt?: Date }) => void dispatched.push(payload)
+  };
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const handle = new Function(...Object.keys(scope), `${match[0]}\nreturn handleNewMessage;`)(
+    ...Object.values(scope)
+  ) as (tag: string, receiver: object, receiverType: number, message: object) => Promise<void>;
+  const receivedAt = ago(MINUTE);
+  await handle("contact-ECHOECHO", { view: { identity: "ECHOECHO" } }, 0, {
+    get: () => ({ type: "text", view: { id: 1n, direction: 0, text: "hi", createdAt: ago(5 * MINUTE), receivedAt } })
+  });
+  assert.equal(dispatched[0]?.receivedAt, receivedAt);
+});

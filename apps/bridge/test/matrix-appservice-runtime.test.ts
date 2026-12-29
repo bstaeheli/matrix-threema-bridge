@@ -332,7 +332,8 @@ void test("dispatches management commands, Matrix text, and incoming Threema tex
       invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "NEWSENDER"
+      name: "NEWSENDER",
+      creation_content: ghostIntent.createdRooms[0]?.creation_content
     }
   ]);
   assert.deepEqual(ghostIntent.sentEvents, [
@@ -428,7 +429,8 @@ void test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeCl
       invite: ["@alice:localhost", "@bridgebot:localhost"],
       is_direct: true,
       preset: "trusted_private_chat",
-      name: "NEWSENDER"
+      name: "NEWSENDER",
+      creation_content: ghostIntent.createdRooms[0]?.creation_content
     }
   ]);
   assert.deepEqual(ghostIntent.sentEvents, [
@@ -1219,11 +1221,13 @@ void test("ensureDirectRoom/ensureGroupRoom/ensureSpaceRoom trigger a best-effor
   });
 
   const directRoomId = await rooms.ensureDirectRoom({
+    portalKey: "alice|echo",
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_echoecho:localhost",
     suggestedName: "Echo Echo"
   });
   const groupRoomId = await rooms.ensureGroupRoom({
+    portalKey: "alice|echo",
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_echoecho:localhost",
     roomName: "Group Chat"
@@ -1253,6 +1257,7 @@ void test("owner auto-join is best-effort: a failing join never throws out of ro
   });
 
   const roomId = await rooms.ensureDirectRoom({
+    portalKey: "alice|echo",
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_echoecho:localhost",
     suggestedName: "Echo Echo"
@@ -1289,6 +1294,7 @@ void test("without a doublePuppet dependency, room creation and owner invites ar
   const ghost = intents.getIntent("@threema_echoecho:localhost");
 
   const roomId = await rooms.ensureDirectRoom({
+    portalKey: "alice|echo",
     ownerMatrixUserId: "@alice:localhost",
     ghostMatrixUserId: "@threema_echoecho:localhost",
     suggestedName: "Echo Echo"
