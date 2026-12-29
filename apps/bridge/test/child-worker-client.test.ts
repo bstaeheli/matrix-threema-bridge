@@ -859,7 +859,7 @@ for (const late of [undefined, "encrypting", "reply", "activating"] as const) {
     assert.equal(await t.logins.getDefaultLogin("@alice:x"), undefined);
     assert.deepEqual(
       t.texts().filter((text) => /removed|failed|stopped|successful/.test(text)),
-      ["✅ Threema session removed. You can pair again with `pair`."]
+      ["✅ Threema session removed. You can pair again with `!bridge pair`."]
     );
     await t.cleanup();
   });

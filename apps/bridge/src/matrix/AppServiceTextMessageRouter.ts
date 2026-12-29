@@ -301,6 +301,10 @@ export class AppServiceTextMessageRouter {
     }
   }
 
+  public async isPortal(roomId: string): Promise<boolean> {
+    return (await this.#portals.getPortalByMatrixRoomId(roomId)) !== undefined;
+  }
+
   public async routeMatrixEvent(event: MatrixTextMessageEvent): Promise<RoutedMatrixTextMessage> {
     const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
     if (portal === undefined) {

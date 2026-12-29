@@ -242,7 +242,7 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
-    if (this.#managementCommands.matches(body)) {
+    if (await this.#isCommand(event, body)) {
       try {
         await this.#managementCommands.handle({
           body,
@@ -290,6 +290,23 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "duplicate-event" };
     }
     return { kind: "matrix-to-threema" };
+  }
+
+  /**
+   * Only text is a command, never a caption or a file name. Without the prefix, it counts only in the
+   * management room: anywhere else it can be a message that just starts with such a word (#139).
+   */
+  async #isCommand({ roomId, sender, content }: MatrixAppServiceMessageEvent, body: string): Promise<boolean> {
+    if (content.msgtype !== "m.text") return false;
+    if (this.#managementCommands.hasPrefix(body)) return true;
+    if (!this.#managementCommands.matches(body)) return false;
+    try {
+      if (await this.#outgoingText.isPortal(roomId)) return false;
+      return (await this.#managementRooms?.isManagementRoom(roomId, sender, this.#botUserId)) ?? false;
+    } catch (err) {
+      this.#logger?.warn({ err, roomId }, "Could not tell whether this is a management room; not running a command");
+      return false;
+    }
   }
 
   async #handleReaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {

@@ -131,6 +131,11 @@ export class ManagementCommandHandler {
     return true;
   }
 
+  public hasPrefix(body: string): boolean {
+    return normalize(body).toLowerCase().startsWith(`${this.#commandPrefix.toLowerCase()} `);
+  }
+
+  /** Also true for ordinary text that starts with a command word, so the caller must check the room (#139). */
   public matches(body: string): boolean {
     return this.#parseCommand(body) !== undefined;
   }
@@ -188,7 +193,10 @@ export class ManagementCommandHandler {
 
   async #unpair(event: ManagementCommandEvent): Promise<void> {
     if (await this.#unpairUser(event.sender)) {
-      await this.#messenger.sendNotice(event.roomId, "✅ Threema session removed. You can pair again with `pair`.");
+      await this.#messenger.sendNotice(
+        event.roomId,
+        `✅ Threema session removed. You can pair again with \`${this.#commandPrefix} pair\`.`
+      );
       return;
     }
 
@@ -201,7 +209,7 @@ export class ManagementCommandHandler {
       event.roomId,
       wasReset
         ? "✅ Portal reset. This room is no longer bridged — the next message from this contact will open a fresh room."
-        : "Run `reset-portal` inside one of your own portal rooms to reset it."
+        : `Run \`${this.#commandPrefix} reset-portal\` inside one of your own portal rooms to reset it.`
     );
   }
 
@@ -276,13 +284,15 @@ export class ManagementCommandHandler {
   }
 
   #parseCommand(body: string): string | undefined {
-    const normalized = body.trim().replace(/\s+/g, " ");
-    const prefix = `${this.#commandPrefix} `;
-    if (normalized.startsWith(prefix)) {
-      return normalized.slice(prefix.length).split(" ")[0]?.toLowerCase();
+    const normalized = normalize(body);
+    if (this.hasPrefix(body)) {
+      return normalized
+        .slice(this.#commandPrefix.length + 1)
+        .split(" ")[0]
+        ?.toLowerCase();
     }
 
-    // In management rooms, allow commands without prefix
+    // Only in management rooms, see matches()
     const bare = normalized.split(" ")[0]?.toLowerCase();
     if (bare !== undefined && this.#knownCommands.has(bare)) {
       return bare;
@@ -300,4 +310,8 @@ export class ManagementCommandHandler {
     "repair-rooms",
     "reset-portal"
   ]);
+}
+
+function normalize(body: string): string {
+  return body.trim().replace(/\s+/g, " ");
 }
