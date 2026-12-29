@@ -540,17 +540,23 @@ class LoginDelivery {
       if (complete) this.#unlistedSince = undefined;
     }
     await this.#uninterrupted(this.#saveAnchor());
-    this.#logger.info(
-      {
-        loginId: this.#login.loginId,
-        bridged,
-        missing: this.#missing.size,
-        givenUp: givenUp.length,
-        complete,
-        total: candidates.length
-      },
-      "Backfill pass complete"
-    );
+    const fields = {
+      loginId: this.#login.loginId,
+      bridged,
+      missing: this.#missing.size,
+      givenUp: givenUp.length,
+      listComplete: complete,
+      total: candidates.length
+    };
+    const gaps = [
+      ...(this.#missing.size > 0 ? [`${countMessages(this.#missing.size)} still missing`] : []),
+      ...(givenUp.length > 0 ? [`gave up on ${countMessages(givenUp.length)}`] : []),
+      ...(complete ? [] : ["not all messages could be listed"])
+    ];
+    const text = gaps.length > 0 ? `Backfill pass ended, ${gaps.join(", ")}` : "Backfill pass complete";
+    // A file that is still downloading is missing too, but nothing failed.
+    const failed = failures.length > 0 || !complete || [...this.#missing.values()].some((m) => !m.downloading);
+    this.#logger[failed ? "warn" : "info"](fields, text);
   }
 
   /** So that a restart does not try them again. Only the newest: later passes start after the older ones. */
@@ -703,6 +709,10 @@ class MessageNotReadableError extends Error {}
 /** A stopped session must not touch Matrix or the anchor. */
 function assertRunning(session: RunningSession): void {
   if (session.stopped) throw new Error("Session stopped");
+}
+
+function countMessages(count: number): string {
+  return count === 1 ? "1 message" : `${count} messages`;
 }
 
 function describeSender({ senderName, senderIdentity, groupName }: IncomingThreemaMessageEvent): string {

@@ -13,6 +13,7 @@ import {
   hasArgument,
   openDatabase
 } from "./bootstrap.js";
+import { forwardLibraryLog } from "./matrix/libraryLog.js";
 import { createMatrixAppServiceRegistrationYaml, loadRegistration } from "./matrix/MatrixAppServiceRegistration.js";
 import {
   isBridgeGhostUser,
@@ -104,6 +105,9 @@ async function main(): Promise<void> {
           `Add Matrix users, for example "@*:${config.homeserver.domain}", and restart the bridge.`
       );
     }
+
+    // The workers inherit it. Not debug: the log of the Threema backend is only checked for secrets down to info.
+    process.env.BRIDGE_LOG_LEVEL ??= /^(debug|trace)$/.test(config.logging.level) ? "info" : config.logging.level;
 
     // --- Key-storage password (fail-fast) ---
     // This secret encrypts every user's Threema key storage at rest. An empty
@@ -481,6 +485,19 @@ async function main(): Promise<void> {
     // --- Start AppService Bridge ---
     const registration = await loadRegistration(path.resolve(workspaceRoot, config.appservice.registration));
 
+    let homeserverReachable = false;
+    forwardLibraryLog({
+      logger,
+      secrets: [
+        registration.getAppServiceToken(),
+        registration.getHomeserverToken(),
+        config.appservice.as_token,
+        config.appservice.hs_token,
+        config.double_puppet.as_token
+      ],
+      isHomeserverReachable: () => homeserverReachable
+    });
+
     const membershipCache = new MembershipCache();
     bridgeInstance = await runMatrixAppServiceBridge({
       registration,
@@ -521,6 +538,7 @@ async function main(): Promise<void> {
       inContainer: process.env.BRIDGE_PREBUILT_RUNTIME === "1",
       logger,
       run: async () => {
+        homeserverReachable = true;
         const check = {
           homeserverUrl: config.homeserver.address,
           homeserverDomain: config.homeserver.domain,
