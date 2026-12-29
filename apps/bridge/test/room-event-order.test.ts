@@ -156,7 +156,7 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
   const react = (target: string, key: string) =>
     deliver("m.reaction", { relatesTo: { rel_type: "m.annotation", event_id: target, key } });
   const redact = (target: string) => deliver("m.room.redaction", {}, { redacts: target });
-  return { runtime, sent, notices, threema, events, mappings, deliver, text, file, edit, react, redact };
+  return { runtime, sent, notices, messenger, threema, events, mappings, deliver, text, file, edit, react, redact };
 }
 
 type Delivered = { readonly done: Promise<unknown> };
@@ -374,6 +374,23 @@ void test("commands do not wait: not for a file, and stop-pairing not for the pa
     await all(text(`${prefix}stop-pairing`, { roomId: BOT_CHAT }), pairing);
   }
   await all(hanging);
+});
+
+void test("a stop waits for the notice about a message that failed, but not for long", async () => {
+  const { runtime, notices, messenger, file } = await setup();
+  const { sendNotice } = messenger;
+  messenger.sendNotice = async (...args) => {
+    await delay(30);
+    await sendNotice(...args);
+  };
+  file("broken", 0);
+  await runtime.finishEvents(1_000);
+  assert.equal(notices.length, 1);
+  messenger.sendNotice = () => new Promise(() => {});
+  file("broken", 0);
+  const startedAt = Date.now();
+  await runtime.finishEvents(50);
+  assert.ok(Date.now() - startedAt < 500);
 });
 
 void test("a stop waits for the messages that are waiting, but not for long", async () => {

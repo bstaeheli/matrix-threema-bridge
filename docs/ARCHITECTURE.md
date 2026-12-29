@@ -856,8 +856,8 @@ message. Rooms do not wait for each other.
 - The library's check of who sent the original of an edit is off, because later events overtook the edit meanwhile.
   `AppServiceTextMessageRouter` checks the owner of the portal instead, and Threema refuses edits of contacts' messages.
 - At a shutdown, the bridge takes no more transactions and waits up to 5 s until the workers have the events that are
-  left. An event that takes longer is lost, also after a crash. For what a worker has, but Threema does not, see
-  "Unsent messages" above.
+  left. Within this time, it also waits for the notices about events that failed. An event that takes longer is lost,
+  also after a crash. For what a worker has, but Threema does not, see "Unsent messages" above.
 
 ## Validation and Testing Strategy
 

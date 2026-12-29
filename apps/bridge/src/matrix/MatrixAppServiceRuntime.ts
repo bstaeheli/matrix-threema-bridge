@@ -6,6 +6,7 @@ import type {
   ManagementMessenger
 } from "../management/ManagementCommandHandler.js";
 import { describeCommandFailure, describeFailure, toError } from "../userMessage.js";
+import { withTimeout } from "../worker/ChildWorkerClient.js";
 import { MatrixPortalNotFoundError, type AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
 import type { ManagementRoomManager } from "./ManagementRoomManager.js";
 import type {
@@ -127,6 +128,8 @@ export class MatrixAppServiceRuntime {
   readonly #managementCommands: ManagementCommandHandler;
   readonly #outgoingText: AppServiceTextMessageRouter;
   readonly #failureMessenger: ManagementMessenger | undefined;
+  /** Being sent right now. They never reject. */
+  readonly #notices = new Set<Promise<void>>();
   readonly #features: MatrixAppServiceFeatureFlags;
   readonly #managementRooms: ManagementRoomManager | undefined;
   readonly #logger: Pick<Logger, "warn"> | undefined;
@@ -239,11 +242,16 @@ export class MatrixAppServiceRuntime {
     return await this.#queue.run(event.roomId, (release) => this.#handleInOrder(event, release));
   }
 
-  /** For the shutdown: waits for the events that are being handled, or wait for that. */
+  /** For the shutdown: waits for the events that are being handled, or wait for that, and for their failure notices. */
   public async finishEvents(timeoutMs: number): Promise<void> {
+    const end = Date.now() + timeoutMs;
     if (!(await this.#queue.finish(timeoutMs))) {
       this.#logger?.warn({}, "Some Matrix events are lost by the shutdown");
     }
+    await new Promise((resolve) => setImmediate(resolve)); // a failed event leaves the queue just before its notice
+    await withTimeout(Promise.all(this.#notices), Math.max(0, end - Date.now()), "timeout").catch(() => {
+      this.#logger?.warn({}, "Some notices about failed Matrix events are lost by the shutdown");
+    });
   }
 
   /** `release` lets the next event of the room start before this one is over. */
@@ -372,9 +380,13 @@ export class MatrixAppServiceRuntime {
 
   /** Best effort. An error that this is about is thrown by the caller, which gets its details into the log. */
   async #notify(roomId: string, body: string): Promise<void> {
-    await this.#failureMessenger?.sendNotice(roomId, body).catch((err: unknown) => {
+    const notice = this.#failureMessenger?.sendNotice(roomId, body).catch((err: unknown) => {
       this.#logger?.warn({ err: toError(err), roomId }, "Could not send a notice to a room");
     });
+    if (notice === undefined) return;
+    this.#notices.add(notice);
+    await notice;
+    this.#notices.delete(notice);
   }
 
   async #answerInUnlinkedRoom(roomId: string, body: string): Promise<MatrixAppServiceRuntimeResult> {
