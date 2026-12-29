@@ -422,13 +422,19 @@
       const startedAt = Date.now();
       const deletions = new Map(); // they wait for a connection
 
-      function isLeftOver({ ctx, type, view }) {
-        return (
-          ctx === 1 && // MessageDirection.OUTBOUND
-          type !== "deleted" &&
-          view.sentAt === undefined &&
-          view.createdAt.getTime() < startedAt // otherwise it is being sent
-        );
+      function isLeftOver({ ctx, type, view, controller }) {
+        if (
+          ctx !== 1 || // MessageDirection.OUTBOUND
+          type === "deleted" ||
+          view.sentAt !== undefined ||
+          view.createdAt.getTime() >= startedAt // it is being sent
+        ) {
+          return false;
+        }
+        const arrivedAt = view.deliveredAt ?? view.readAt;
+        if (arrivedAt === undefined) return true;
+        controller.sent(arrivedAt); // the last session ended before it saved that; edits and deletions need it
+        return false;
       }
 
       // Oldest first across all conversations.
@@ -440,15 +446,14 @@
             const conversationTag = controller.receiver().get().controller.notificationTag;
             if (!conversationTag) continue;
             for (const msgStore of controller.getAllMessages().get()) {
-              const message = msgStore.get();
-              if (!isLeftOver(message)) continue;
-              const { id, createdAt, deliveredAt, readAt } = message.view;
-              const messageId = id.toString();
-              const arrivedAt = deliveredAt ?? readAt;
-              if (arrivedAt !== undefined) {
-                message.controller.sent(arrivedAt); // the last session ended before it saved that
-              } else if (!deletions.has(messageId)) {
-                unsent.push({ conversationTag, messageId, createdAt });
+              try {
+                const message = msgStore.get();
+                if (!isLeftOver(message)) continue;
+                const { id, createdAt } = message.view;
+                const messageId = id.toString();
+                if (!deletions.has(messageId)) unsent.push({ conversationTag, messageId, createdAt });
+              } catch (err) {
+                hlog("warn", "[headless] could not look at a message for the unsent ones:", err?.message ?? err);
               }
             }
           } catch (err) {

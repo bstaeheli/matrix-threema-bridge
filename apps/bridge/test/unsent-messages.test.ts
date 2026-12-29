@@ -412,6 +412,27 @@ void describe("unsent messages in the runtime", () => {
     assert.deepEqual(steps, ["sent 1", "sent 2"], "so that it can be edited and deleted");
   });
 
+  void test("a delivery that is confirmed only after the list was made counts too", () => {
+    const { unsent, steps, stores } = setupRuntime([{ id: 1n }]);
+    assert.equal(unsent.list().length, 1);
+    const message = stores[0]!.get();
+    assert.equal(unsent.isLeftOver(message), true);
+    Object.assign(message.view, { deliveredAt: new Date() });
+    assert.equal(unsent.isLeftOver(message), false, "it can be edited");
+    assert.deepEqual(steps, ["sent 1"]);
+  });
+
+  void test("a message that cannot be read does not hide the others of its chat", () => {
+    const { unsent, stores } = setupRuntime([{ id: 1n }, { id: 2n }, { id: 3n }]);
+    stores[1]!.get = () => {
+      throw new Error("unreadable");
+    };
+    assert.deepEqual(
+      unsent.list().map(({ messageId }) => messageId),
+      ["3", "1"]
+    );
+  });
+
   void test("deletes a message that was never sent, which upstream's own deletion cannot", async () => {
     const { unsent, conversation, steps } = setupRuntime([
       { id: 1n },
