@@ -13,6 +13,7 @@ import {
   MatrixAppServiceRoomService,
   MatrixAppServiceRuntime,
   isBridgeGhostUser,
+  type MatrixAppServiceRuntimeOptions,
   type MatrixAppServiceIntent,
   type MatrixAppServiceIntentProvider,
   type MatrixCreateRoomOptions,
@@ -785,10 +786,15 @@ function registrationFromOptions() {
 
 // --- Reaction / read-receipt routing + feature gating at the runtime level ---
 
-async function makeReactionRuntime(features?: {
-  reactions: boolean;
-  readReceipts: boolean;
-}): Promise<{ runtime: MatrixAppServiceRuntime; client: FakeTextClient }> {
+async function makeReactionRuntime(
+  features?: { reactions: boolean; readReceipts: boolean },
+  logger?: MatrixAppServiceRuntimeOptions["logger"]
+): Promise<{
+  runtime: MatrixAppServiceRuntime;
+  client: FakeTextClient;
+  clients: FakeClientRegistry;
+  portals: InMemoryPortalStore;
+}> {
   const intents = new RecordingIntentProvider();
   const portals = new InMemoryPortalStore();
   const events = new InMemoryBridgeEventStore();
@@ -820,9 +826,10 @@ async function makeReactionRuntime(features?: {
       messenger
     }),
     outgoingText: new AppServiceTextMessageRouter({ clients, events, portals, reactions }),
-    ...(features !== undefined ? { features } : {})
+    ...(features !== undefined ? { features } : {}),
+    logger
   });
-  return { runtime, client };
+  return { runtime, client, clients, portals };
 }
 
 void test("runtime routes an m.reaction to Threema when reactions are enabled", async () => {
@@ -883,6 +890,131 @@ void test("runtime read receipt: owner marks read; ghost is ignored; disabled is
   });
   assert.deepEqual(disabledResult, { kind: "ignored", reason: "unsupported-event" });
   assert.equal(disabled.client.markedRead.length, 0);
+});
+
+const ALICE_RECEIPT = { roomId: "!alice-threema:localhost", sender: "@alice:localhost" };
+
+/** Lets the delayed call, which nobody awaits, run to its end. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+void test("a single read receipt leads to exactly one markRead", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { runtime, client } = await makeReactionRuntime();
+
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  assert.equal(client.markedRead.length, 1, "passed on immediately");
+
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(client.markedRead.length, 1);
+});
+
+void test("read receipts within the interval lead to exactly one more markRead at its end", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { runtime, client } = await makeReactionRuntime();
+
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  t.mock.timers.tick(500);
+  assert.deepEqual(await runtime.handleReadReceipt(ALICE_RECEIPT), { kind: "deferred" });
+  t.mock.timers.tick(500);
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  t.mock.timers.tick(499);
+  await settle();
+  assert.equal(client.markedRead.length, 1, "nothing before the end of the interval");
+
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(client.markedRead.length, 2);
+
+  // The delayed call starts an interval of its own, so there is never more than one call per interval.
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  assert.equal(client.markedRead.length, 2);
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(client.markedRead.length, 3);
+
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(client.markedRead.length, 3);
+});
+
+void test("read receipts of other rooms and senders are independent, also when delayed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { runtime, client: alice, clients, portals } = await makeReactionRuntime();
+  const bob = new FakeTextClient();
+  clients.setClient("@bob:localhost", "bob-login", bob);
+  const portal = { conversationType: "direct" } as const;
+  await portals.createPortal({
+    ...portal,
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    matrixRoomId: "!alice-second:localhost",
+    threemaConversationId: "contact-SECOND01"
+  });
+  await portals.createPortal({
+    ...portal,
+    ownerMatrixUserId: "@bob:localhost",
+    loginId: "bob-login",
+    matrixRoomId: "!bob-threema:localhost",
+    threemaConversationId: "contact-ECHOECHO"
+  });
+
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, roomId: "!alice-second:localhost" });
+  await runtime.handleReadReceipt({ roomId: "!bob-threema:localhost", sender: "@bob:localhost" });
+  await runtime.handleReadReceipt({ roomId: "!bob-threema:localhost", sender: "@bob:localhost" });
+  // Bob is in Alice's room, but does not own it.
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, sender: "@bob:localhost" });
+  await runtime.handleReadReceipt({ ...ALICE_RECEIPT, sender: "@bob:localhost" });
+  assert.deepEqual(alice.markedRead, [{ conversationId: "contact-ECHOECHO" }, { conversationId: "contact-SECOND01" }]);
+  assert.equal(bob.markedRead.length, 1);
+
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(alice.markedRead.length, 2, "Alice sent no second receipt");
+  assert.deepEqual(bob.markedRead, [{ conversationId: "contact-ECHOECHO" }, { conversationId: "contact-ECHOECHO" }]);
+});
+
+void test("a failing delayed markRead is logged and does not stop later ones", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const warnings: unknown[] = [];
+  const { runtime, client } = await makeReactionRuntime(undefined, { warn: (...args) => void warnings.push(args) });
+
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  const failure = t.mock.method(client, "markRead", () => Promise.reject(new Error("worker gone")));
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(failure.mock.callCount(), 1);
+  assert.equal(warnings.length, 1);
+
+  failure.mock.restore();
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  t.mock.timers.tick(1500);
+  await settle();
+  assert.equal(client.markedRead.length, 2);
+});
+
+void test("a delayed read receipt is cancelled on shutdown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { runtime, client } = await makeReactionRuntime();
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+
+  runtime.cancelDelayedReadReceipts();
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(client.markedRead.length, 1);
+});
+
+void test("a delayed read receipt does not keep the process alive", async () => {
+  const { runtime } = await makeReactionRuntime();
+  const activeTimers = () => process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+  const before = activeTimers();
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  await runtime.handleReadReceipt(ALICE_RECEIPT);
+  assert.equal(activeTimers(), before);
+  runtime.cancelDelayedReadReceipts();
 });
 
 void test("editTextAsGhost sends an m.replace with m.new_content from the ghost", async () => {

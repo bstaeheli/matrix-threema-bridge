@@ -388,7 +388,8 @@ async function main(): Promise<void> {
         reactions: config.bridge.features.reactions,
         readReceipts: config.bridge.features.read_receipts
       },
-      managementRooms: managementRoomManager
+      managementRooms: managementRoomManager,
+      logger
     });
 
     // --- Worker environment ---
@@ -494,6 +495,7 @@ async function main(): Promise<void> {
       logger,
       bootstrapLogger,
       getBridgeInstance: () => bridgeInstance,
+      runtime,
       database,
       sessionManager,
       reconnectSupervisor,

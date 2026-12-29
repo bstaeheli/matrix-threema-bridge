@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import process from "node:process";
 import type { Logger } from "pino";
 import type { BridgeInstance } from "../matrix/createDeferredIntentProvider.js";
+import type { MatrixAppServiceRuntime } from "../matrix/MatrixAppServiceRuntime.js";
 import type { BridgeSessionManager } from "./BridgeSessionManager.js";
 import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
 import { GracefulShutdown } from "./GracefulShutdown.js";
@@ -10,6 +11,7 @@ export function registerShutdownHandlers(deps: {
   logger: Logger;
   bootstrapLogger: Logger;
   getBridgeInstance: () => BridgeInstance | undefined;
+  runtime: Pick<MatrixAppServiceRuntime, "cancelDelayedReadReceipts">;
   database: { close(): void | Promise<void> };
   sessionManager: BridgeSessionManager;
   reconnectSupervisor: ReconnectSupervisor;
@@ -19,6 +21,7 @@ export function registerShutdownHandlers(deps: {
     logger,
     bootstrapLogger,
     getBridgeInstance,
+    runtime,
     database,
     sessionManager,
     reconnectSupervisor,
@@ -44,8 +47,9 @@ export function registerShutdownHandlers(deps: {
   shutdown.addTask({
     name: "stop-threema-sessions",
     run: async () => {
-      // Cancel pending reconnects first so none fires mid-teardown.
+      // Cancel pending reconnects and read receipts first so none fires mid-teardown.
       reconnectSupervisor.cancelAll();
+      runtime.cancelDelayedReadReceipts();
       await sessionManager.stopAllSessions();
     }
   });

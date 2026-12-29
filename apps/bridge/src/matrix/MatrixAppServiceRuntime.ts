@@ -1,3 +1,4 @@
+import type { Logger } from "pino";
 import type {
   ManagementCommandHandler,
   ManagementImageMessage,
@@ -61,6 +62,8 @@ export type MatrixAppServiceRuntimeResult =
       readonly reason: "unsupported-event" | "bridge-sender" | "ghost-sender" | "unauthorized-user" | "duplicate-event";
     }
   | { readonly kind: "management-command" }
+  /** A read receipt that is passed on at the end of the current interval. */
+  | { readonly kind: "deferred" }
   | { readonly kind: "matrix-to-threema" };
 
 export interface MatrixAppServiceFeatureFlags {
@@ -81,6 +84,7 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly features?: MatrixAppServiceFeatureFlags;
   /** Provisions/tracks bridge-owned unencrypted management rooms (#43). Omit to disable handling. */
   readonly managementRooms?: ManagementRoomManager;
+  readonly logger?: Pick<Logger, "warn">;
 }
 
 export class MatrixAppServiceRuntime {
@@ -92,8 +96,9 @@ export class MatrixAppServiceRuntime {
   readonly #failureMessenger: ManagementMessenger | undefined;
   readonly #features: MatrixAppServiceFeatureFlags;
   readonly #managementRooms: ManagementRoomManager | undefined;
-  /** Per-room debounce of outgoing read receipts (m.receipt fires frequently). */
-  readonly #lastReadReceiptAt = new Map<string, number>();
+  readonly #logger: Pick<Logger, "warn"> | undefined;
+  /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
+  readonly #readReceiptIntervals = new Map<string, { readonly timer: NodeJS.Timeout; receivedMore: boolean }>();
 
   public constructor(options: MatrixAppServiceRuntimeOptions) {
     this.#botUserId = options.botUserId;
@@ -104,6 +109,7 @@ export class MatrixAppServiceRuntime {
     this.#failureMessenger = options.failureMessenger;
     this.#features = options.features ?? { reactions: true, readReceipts: true };
     this.#managementRooms = options.managementRooms;
+    this.#logger = options.logger;
   }
 
   /**
@@ -343,7 +349,8 @@ export class MatrixAppServiceRuntime {
 
   /**
    * Handle a Matrix read receipt (from an ephemeral `m.receipt`). Marks the Threema conversation read
-   * when read receipts are enabled. Debounced per room since m.receipt fires often.
+   * when read receipts are enabled. m.receipt fires often, so per room and sender the first one is
+   * passed on immediately and all others within the interval together at its end (#114).
    */
   public async handleReadReceipt(event: MatrixAppServiceReadReceipt): Promise<MatrixAppServiceRuntimeResult> {
     if (!this.#features.readReceipts) {
@@ -357,13 +364,12 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unauthorized-user" };
     }
 
-    const now = Date.now();
-    const debounceKey = `${event.roomId}|${event.sender}`;
-    const last = this.#lastReadReceiptAt.get(debounceKey);
-    if (last !== undefined && now - last < READ_RECEIPT_DEBOUNCE_MS) {
-      return { kind: "ignored", reason: "duplicate-event" };
+    const interval = this.#readReceiptIntervals.get(readReceiptKey(event));
+    if (interval !== undefined) {
+      interval.receivedMore = true;
+      return { kind: "deferred" };
     }
-    this.#lastReadReceiptAt.set(debounceKey, now);
+    this.#startReadReceiptInterval(event);
 
     let routed;
     try {
@@ -374,9 +380,34 @@ export class MatrixAppServiceRuntime {
     }
     return routed.handled ? { kind: "matrix-to-threema" } : { kind: "ignored", reason: "unsupported-event" };
   }
+
+  /** For the shutdown: drops the read receipts that wait for the end of their interval. */
+  public cancelDelayedReadReceipts(): void {
+    for (const { timer } of this.#readReceiptIntervals.values()) clearTimeout(timer);
+    this.#readReceiptIntervals.clear();
+  }
+
+  #startReadReceiptInterval({ roomId, sender }: MatrixAppServiceReadReceipt): void {
+    const key = readReceiptKey({ roomId, sender });
+    const timer = setTimeout(() => {
+      const receivedMore = this.#readReceiptIntervals.get(key)?.receivedMore === true;
+      this.#readReceiptIntervals.delete(key);
+      if (!receivedMore) return;
+      this.#startReadReceiptInterval({ roomId, sender });
+      this.#outgoingText.routeMatrixReadReceipt({ roomId, sender }).catch((err: unknown) => {
+        this.#logger?.warn({ err, roomId }, "Failed to pass on a delayed read receipt to Threema");
+      });
+    }, READ_RECEIPT_INTERVAL_MS);
+    timer.unref();
+    this.#readReceiptIntervals.set(key, { timer, receivedMore: false });
+  }
 }
 
-const READ_RECEIPT_DEBOUNCE_MS = 1500;
+const READ_RECEIPT_INTERVAL_MS = 1500;
+
+function readReceiptKey({ roomId, sender }: MatrixAppServiceReadReceipt): string {
+  return `${roomId}|${sender}`;
+}
 
 /** Re-invite membership check is done at most once per room per this window (#51). */
 const OWNER_INVITE_CHECK_THROTTLE_MS = 60_000;
