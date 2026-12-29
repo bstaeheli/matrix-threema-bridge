@@ -361,7 +361,7 @@ void test("a worker reconnect backfills what arrived while the worker was down",
   const alice = h.workers.get("alice")!;
   alice.deliver(message("during-downtime", ago(30_000)));
   alice.backlogProcessed();
-  await delay(50);
+  await until(() => h.texts().length > 0, "backfilled");
 
   assert.deepEqual(h.texts(), ["during-downtime"]);
 });
