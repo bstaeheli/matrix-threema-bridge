@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { ZodError } from "zod";
 import { createAllowedUserMatcher, loadConfig } from "./config.js";
 import { createLogger } from "./logging.js";
+import { whenHomeserverReachable } from "./startup/homeserverCheck.js";
 import {
   workspaceRoot,
   BRIDGE_VERSION,
@@ -45,7 +46,6 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
-import { whenHomeserverReachable } from "./startup/homeserverCheck.js";
 import {
   backfillPortalsIntoSpaces,
   createOfflineBackfill,
