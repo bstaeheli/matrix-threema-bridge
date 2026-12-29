@@ -19,6 +19,7 @@ import type {
   ThreemaIncomingTextEvent,
   ThreemaIncomingTextRouter
 } from "./ThreemaIncomingTextRouter.js";
+import type { MirroredMarker } from "./DoublePuppet.js";
 
 export interface MatrixAppServiceMessageEvent {
   readonly eventId: string;
@@ -45,6 +46,8 @@ export interface MatrixAppServiceMessageEvent {
     };
     /** Replacement plain-text body from `m.new_content.body` (present on `m.replace` edits). */
     readonly newContentBody?: string;
+    /** Present if a bridge sent the event as its sender (double puppeting). */
+    readonly mirrored?: MirroredMarker;
   };
   /** Present on `m.room.redaction` events: the event id being redacted. */
   readonly redacts?: string;
@@ -207,6 +210,14 @@ export class MatrixAppServiceRuntime {
     if (!(await this.#isAllowedUser(event.sender))) {
       await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
       return { kind: "ignored", reason: "unauthorized-user" };
+    }
+
+    const { mirrored, relatesTo: relation } = event.content;
+    if (
+      mirrored?.source === this.#botUserId &&
+      (await this.#outgoingText.acceptMirrored({ ...event, mirrored, relatesTo: relation }))
+    ) {
+      return { kind: "ignored", reason: "duplicate-event" };
     }
 
     if (event.type === "m.reaction") {

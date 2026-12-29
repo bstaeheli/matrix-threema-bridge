@@ -452,10 +452,16 @@ tracks the `threemaMessageId` of every message it just sent in a short-lived pen
 (same seam as the own-reaction tracker above) and swallows the matching reflection; (2)
 `ThreemaIncomingTextRouter.routeOwnMessage` additionally checks whether the Threema message id is
 already mapped to *any* bridged event before mirroring — a restart-safe, cross-process backstop
-independent of the adapter's in-memory state. Symmetrically, `AppServiceTextMessageRouter` guards
-the other direction: an owner-token-sent message returns via the normal AppService transaction
-stream (owner-attributed events are outside the AS-namespace `suppressEcho` filter), so it checks
-for an existing bridged mapping before re-sending it to Threema.
+independent of the adapter's in-memory state. In the other direction, the homeserver delivers what
+the bridge sent as the owner to the bridge again (the AS-namespace `suppressEcho` filter does not
+cover the owner), and it can do that before it answers the send. Messages, reactions and redactions
+sent as the owner therefore carry the content key
+`io.github.bstaeheli.matrix_threema_bridge.mirrored` (like `fi.mau.double_puppet_source` of
+mautrix). `AppServiceTextMessageRouter.acceptMirrored` recognizes them by it, stores a mapping that
+is still missing (also after a restart in between), and never sends them to Threema. A Matrix client
+can copy the key into something new, for example when forwarding. The marker therefore names the
+bot, the room and the Threema message, and it only counts in this room and for the first Matrix
+event of this Threema message.
 
 Why the bridge otherwise still works without double puppeting (single-puppet mode, the default):
 

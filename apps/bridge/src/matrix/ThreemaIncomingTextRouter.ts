@@ -269,13 +269,14 @@ export interface OwnerPuppetService {
   sendMessageAsOwner(
     ownerMatrixUserId: string,
     roomId: string,
-    options: { readonly text: string; readonly inReplyToEventId?: string }
+    options: { readonly threemaMessageId: string; readonly text: string; readonly inReplyToEventId?: string }
   ): Promise<{ readonly matrixEventId: string } | undefined>;
   /** Upload and send a media message as the owner (double puppeting, WP8/#60). */
   sendMediaAsOwner(
     ownerMatrixUserId: string,
     roomId: string,
-    media: IncomingThreemaMediaContent
+    media: IncomingThreemaMediaContent,
+    threemaMessageId: string
   ): Promise<{ readonly matrixEventId: string } | undefined>;
 }
 
@@ -719,8 +720,8 @@ export class ThreemaIncomingTextRouter {
    * Mirror the owner's own Threema reaction (phone) into Matrix as an owner m.reaction via double
    * puppeting (#23). Mirrors {@link routeIncomingReaction}: deduped through the reactions store
    * keyed by the owner's own Threema identity (no collision with the MATRIX_SELF_REACTOR
-   * sentinel). Known millisecond race: the mirrored reaction's AS redelivery can arrive before
-   * setMatrixReactionEventId persists — worst case one idempotent duplicate re-apply to Threema.
+   * sentinel). The homeserver delivers the mirrored reaction to the bridge again, possibly before its
+   * event id is stored here: see {@link AppServiceTextMessageRouter.acceptMirrored}.
    */
   public async routeOwnReaction(event: ThreemaOwnReactionEvent): Promise<void> {
     const doublePuppet = this.#doublePuppet;
@@ -842,8 +843,14 @@ export class ThreemaIncomingTextRouter {
 
     const sent =
       event.media !== undefined
-        ? await doublePuppet.sendMediaAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, event.media)
+        ? await doublePuppet.sendMediaAsOwner(
+            event.ownerMatrixUserId,
+            portal.matrixRoomId,
+            event.media,
+            event.threemaMessageId
+          )
         : await doublePuppet.sendMessageAsOwner(event.ownerMatrixUserId, portal.matrixRoomId, {
+            threemaMessageId: event.threemaMessageId,
             text: event.body!,
             ...(inReplyToEventId !== undefined ? { inReplyToEventId } : {})
           });

@@ -1,3 +1,4 @@
+import type { MirroredMarker } from "./DoublePuppet.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
@@ -51,6 +52,8 @@ export interface AppServiceTextMessageRouterOptions {
   readonly events: BridgeEventStore;
   /** Reaction mapping/dedup store. Defaults to an in-memory store (suitable for tests). */
   readonly reactions?: ReactionStore;
+  /** The Threema identity of a login, to find the reactions of its owner. */
+  readonly ownThreemaIdentity?: (loginId: string) => Promise<string | undefined>;
   readonly downloadMatrixContent?: (mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>;
   /** Fetches a preview from the homeserver. Images are sent without one when absent or failing. */
   readonly downloadMatrixThumbnail?: (mxcUrl: string, timeoutMs: number) => Promise<Buffer>;
@@ -73,6 +76,16 @@ export interface MatrixReactionEvent {
   /** The Matrix event id the reaction annotates. */
   readonly targetEventId: string;
   readonly emoji: string;
+}
+
+/** An event with the marker of this bridge, see {@link AppServiceTextMessageRouter.acceptMirrored}. */
+export interface MirroredMatrixEvent {
+  readonly eventId: string;
+  readonly roomId: string;
+  readonly sender: string;
+  readonly type: string;
+  readonly mirrored: MirroredMarker;
+  readonly relatesTo?: { readonly event_id?: string; readonly key?: string };
 }
 
 export interface RoutedMatrixReaction {
@@ -159,6 +172,7 @@ export class AppServiceTextMessageRouter {
   readonly #clients: ThreemaClientRegistry;
   readonly #events: BridgeEventStore;
   readonly #reactions: ReactionStore;
+  readonly #ownThreemaIdentity: NonNullable<AppServiceTextMessageRouterOptions["ownThreemaIdentity"]>;
   readonly #downloadMatrixContent:
     ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
   readonly #downloadMatrixThumbnail: AppServiceTextMessageRouterOptions["downloadMatrixThumbnail"];
@@ -170,10 +184,63 @@ export class AppServiceTextMessageRouter {
     this.#clients = options.clients;
     this.#events = options.events;
     this.#reactions = options.reactions ?? new InMemoryReactionStore();
+    this.#ownThreemaIdentity = options.ownThreemaIdentity ?? (() => Promise.resolve(undefined));
     this.#downloadMatrixContent = options.downloadMatrixContent;
     this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
     this.#thumbnailTimeoutMs = options.thumbnailTimeoutMs ?? DEFAULT_THUMBNAIL_TIMEOUT_MS;
     this.#logger = options.logger;
+  }
+
+  /**
+   * True if the event is what the bridge itself sent as its sender (double puppeting). The homeserver can
+   * deliver it before the bridge knows its event id, or after a restart in between, so the marker in the
+   * content decides, and the mapping is stored here if it is still missing.
+   *
+   * False for a copy of the marker in something that the owner sent: a forwarded message is in another room,
+   * or its Threema message already belongs to another event.
+   */
+  public async acceptMirrored(event: MirroredMatrixEvent): Promise<boolean> {
+    const { mirrored, eventId, roomId, sender } = event;
+    const portal = mirrored.roomId === roomId ? await this.#portals.getPortalByMatrixRoomId(roomId) : undefined;
+    if (portal === undefined || portal.ownerMatrixUserId !== sender) return false;
+    const { ownerMatrixUserId, loginId } = portal;
+
+    if (event.type === "m.reaction") {
+      await this.#attachMirroredReaction(portal, event);
+      return true;
+    }
+    if (event.type === "m.room.redaction") return true;
+
+    const { threemaMessageId } = mirrored;
+    if (threemaMessageId === undefined) return false;
+    const { inserted } = await this.#events.recordEvent({
+      ownerMatrixUserId,
+      loginId,
+      direction: "threema-to-matrix",
+      matrixEventId: eventId,
+      threemaMessageId
+    });
+    return (
+      inserted ||
+      (await this.#events.getThreemaMessageIdForMatrixEvent(ownerMatrixUserId, loginId, eventId)) === threemaMessageId
+    );
+  }
+
+  async #attachMirroredReaction({ ownerMatrixUserId, loginId }: Portal, event: MirroredMatrixEvent): Promise<void> {
+    const { event_id: targetEventId, key: emoji } = event.relatesTo ?? {};
+    const senderIdentity = await this.#ownThreemaIdentity(loginId);
+    if (targetEventId === undefined || emoji === undefined || senderIdentity === undefined) return;
+    const targetThreemaMessageId = await this.#events.getThreemaMessageIdForMatrixEvent(
+      ownerMatrixUserId,
+      loginId,
+      targetEventId
+    );
+    if (targetThreemaMessageId === undefined) return;
+    const key = { ownerMatrixUserId, loginId, targetThreemaMessageId, senderIdentity, emoji };
+    const reaction = await this.#reactions.findByContent(key);
+    if (reaction !== undefined && reaction.matrixReactionEventId === undefined) {
+      await this.#reactions.setMatrixReactionEventId(key, event.eventId);
+    }
   }
 
   public async routeMatrixEvent(event: MatrixTextMessageEvent): Promise<RoutedMatrixTextMessage> {
@@ -186,17 +253,8 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
-    // Double-puppet own-message mirror (WP8/#60): the owner's own Threema message was already
-    // mirrored to this exact Matrix event id by ThreemaIncomingTextRouter.routeOwnMessage
-    // (direction="threema-to-matrix") BEFORE the homeserver replays it back through the AS
-    // transaction stream — an owner-token send is not covered by the AS-namespace suppressEcho
-    // filter, and event.sender IS portal.ownerMatrixUserId (the owner sent it as themselves), so
-    // it reaches here looking exactly like a genuine Matrix-typed message. The events idempotency
-    // index is composite on (owner, login, matrixEventId, direction) (migrations.ts
-    // events_matrix_dedup_idx), so the claim below would treat this as a brand-new
-    // matrix-to-threema event and re-send it to Threema, looping the just-arrived phone message
-    // straight back out. Guard explicitly (mirrors the reaction dedup below): any existing mapping
-    // for this matrixEventId, in either direction, means it was already bridged.
+    // Own messages that an older bridge version mirrored carry no marker (see acceptMirrored). The claim
+    // below is per direction and would not find them, so check for a mapping in either direction.
     const alreadyBridged = await this.#events.getThreemaMessageIdForMatrixEvent(
       portal.ownerMatrixUserId,
       portal.loginId,
@@ -253,11 +311,7 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
-    // Owner-token double-puppet mirrors are NOT covered by the AS suppressEcho filter (which only
-    // knows the appservice namespace): a Threema reaction the bridge just mirrored as the owner
-    // (#23) comes back through the AS transaction looking like a genuine owner reaction. If this
-    // event id is already recorded as a threema-to-matrix mirror, drop it here — otherwise it
-    // would loop straight back to Threema.
+    // A reaction that an older bridge version mirrored as the owner carries no marker (see acceptMirrored).
     const mirrored = await this.#reactions.findByMatrixReactionEventId(
       portal.ownerMatrixUserId,
       portal.loginId,

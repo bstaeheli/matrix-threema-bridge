@@ -5,6 +5,14 @@ import { DoublePuppetService, type FetchLike, type FetchResponseLike } from "../
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 
 const OWNER = "@alice:localhost";
+const BOT = "@threemabot:localhost";
+const mirrored = (threemaMessageId?: string) => ({
+  "io.github.bstaeheli.matrix_threema_bridge.mirrored": {
+    source: BOT,
+    room_id: "!room:localhost",
+    ...(threemaMessageId !== undefined && { threema_message_id: threemaMessageId })
+  }
+});
 const HOMESERVER = "http://localhost:8008";
 const AS_TOKEN = "dp-as-token-secret";
 
@@ -76,6 +84,7 @@ function createService(options: {
   const { fetchImpl, requests } = createFakeFetch(options.handler);
   const service = new DoublePuppetService({
     enabled: options.enabled ?? true,
+    botUserId: BOT,
     asToken: AS_TOKEN,
     homeserverUrl: HOMESERVER,
     state,
@@ -256,6 +265,7 @@ void test("an as_token with a line break does not end up in the log", async () =
   const { logger, warnings } = createRecordingLogger();
   const service = new DoublePuppetService({
     enabled: true,
+    botUserId: BOT,
     asToken: "secret-1\nsecret-2",
     homeserverUrl: "http://127.0.0.1:1",
     state: new InMemoryBridgeStateStore(),
@@ -353,14 +363,17 @@ void test("sendMessageAsOwner sends m.text as the owner and returns the event id
     }
   });
 
-  const sent = await service.sendMessageAsOwner(OWNER, "!room:localhost", { text: "hi from my phone" });
+  const sent = await service.sendMessageAsOwner(OWNER, "!room:localhost", {
+    threemaMessageId: "1",
+    text: "hi from my phone"
+  });
 
   assert.deepEqual(sent, { matrixEventId: "$own-msg-1" });
   const sendCall = requests.find((r) => r.url !== loginUrl);
-  assert.match(sendCall!.url, /\/_matrix\/client\/v3\/rooms\/!room%3Alocalhost\/send\/m\.room\.message\//);
+  assert.match(sendCall!.url, /\/_matrix\/client\/v3\/rooms\/!room%3Alocalhost\/send\/m\.room\.message\/threema-1$/);
   assert.equal(sendCall!.method, "PUT");
   assert.equal(sendCall!.authorization, "Bearer owner-token-1");
-  assert.deepEqual(sendCall!.body, { msgtype: "m.text", body: "hi from my phone" });
+  assert.deepEqual(sendCall!.body, { msgtype: "m.text", body: "hi from my phone", ...mirrored("1") });
 });
 
 void test("sendMessageAsOwner with a quote threads an m.in_reply_to relation", async () => {
@@ -372,6 +385,7 @@ void test("sendMessageAsOwner with a quote threads an m.in_reply_to relation", a
   });
 
   const sent = await service.sendMessageAsOwner(OWNER, "!room:localhost", {
+    threemaMessageId: "2",
     text: "replying",
     inReplyToEventId: "$orig-1"
   });
@@ -381,14 +395,18 @@ void test("sendMessageAsOwner with a quote threads an m.in_reply_to relation", a
   assert.deepEqual(sendCall!.body, {
     msgtype: "m.text",
     body: "replying",
-    "m.relates_to": { "m.in_reply_to": { event_id: "$orig-1" } }
+    "m.relates_to": { "m.in_reply_to": { event_id: "$orig-1" } },
+    ...mirrored("2")
   });
 });
 
 void test("sendMessageAsOwner returns undefined when disabled, without any fetch", async () => {
   const { service, requests } = createService({ enabled: false, handler: () => jsonResponse(200, {}) });
 
-  assert.equal(await service.sendMessageAsOwner(OWNER, "!room:localhost", { text: "hi" }), undefined);
+  assert.equal(
+    await service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" }),
+    undefined
+  );
   assert.equal(requests.length, 0);
 });
 
@@ -403,12 +421,17 @@ void test("sendMediaAsOwner uploads then sends an m.image message as the owner",
     }
   });
 
-  const sent = await service.sendMediaAsOwner(OWNER, "!room:localhost", {
-    type: "image",
-    mimeType: "image/jpeg",
-    fileName: "photo.jpg",
-    bytes: Buffer.from("fake-jpeg-bytes")
-  });
+  const sent = await service.sendMediaAsOwner(
+    OWNER,
+    "!room:localhost",
+    {
+      type: "image",
+      mimeType: "image/jpeg",
+      fileName: "photo.jpg",
+      bytes: Buffer.from("fake-jpeg-bytes")
+    },
+    "3"
+  );
 
   assert.deepEqual(sent, { matrixEventId: "$own-media-1" });
   const uploadCall = requests.find((r) => r.url.includes("/upload"));
@@ -424,7 +447,8 @@ void test("sendMediaAsOwner uploads then sends an m.image message as the owner",
     msgtype: "m.image",
     body: "photo.jpg",
     url: "mxc://localhost/abc123",
-    info: { mimetype: "image/jpeg", size: Buffer.from("fake-jpeg-bytes").length }
+    info: { mimetype: "image/jpeg", size: Buffer.from("fake-jpeg-bytes").length },
+    ...mirrored("3")
   });
 });
 
@@ -437,13 +461,18 @@ void test("sendMediaAsOwner uses the caption as body when a caption is present",
     }
   });
 
-  await service.sendMediaAsOwner(OWNER, "!room:localhost", {
-    type: "file",
-    mimeType: "application/pdf",
-    fileName: "doc.pdf",
-    caption: "check this out",
-    bytes: Buffer.from("pdf-bytes")
-  });
+  await service.sendMediaAsOwner(
+    OWNER,
+    "!room:localhost",
+    {
+      type: "file",
+      mimeType: "application/pdf",
+      fileName: "doc.pdf",
+      caption: "check this out",
+      bytes: Buffer.from("pdf-bytes")
+    },
+    "3"
+  );
 
   const sendCall = requests.find((r) => r.url.includes("/send/m.room.message/"));
   const body = sendCall!.body as { body: string; msgtype: string; filename: string };
@@ -461,11 +490,16 @@ void test("sendMediaAsOwner returns undefined when the upload fails, without att
     }
   });
 
-  const sent = await service.sendMediaAsOwner(OWNER, "!room:localhost", {
-    type: "image",
-    mimeType: "image/png",
-    bytes: Buffer.from("bytes")
-  });
+  const sent = await service.sendMediaAsOwner(
+    OWNER,
+    "!room:localhost",
+    {
+      type: "image",
+      mimeType: "image/png",
+      bytes: Buffer.from("bytes")
+    },
+    "3"
+  );
 
   assert.equal(sent, undefined);
 });
@@ -474,11 +508,16 @@ void test("sendMediaAsOwner returns undefined when disabled, without any fetch",
   const { service, requests } = createService({ enabled: false, handler: () => jsonResponse(200, {}) });
 
   assert.equal(
-    await service.sendMediaAsOwner(OWNER, "!room:localhost", {
-      type: "image",
-      mimeType: "image/png",
-      bytes: Buffer.from("bytes")
-    }),
+    await service.sendMediaAsOwner(
+      OWNER,
+      "!room:localhost",
+      {
+        type: "image",
+        mimeType: "image/png",
+        bytes: Buffer.from("bytes")
+      },
+      "3"
+    ),
     undefined
   );
   assert.equal(requests.length, 0);

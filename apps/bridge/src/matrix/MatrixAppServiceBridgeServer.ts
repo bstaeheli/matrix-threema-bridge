@@ -8,6 +8,7 @@ import {
 } from "matrix-appservice-bridge";
 
 export { MembershipCache };
+import { mirroredMarkerFrom } from "./DoublePuppet.js";
 import type {
   MatrixAppServiceReadReceipt,
   MatrixAppServiceRuntime,
@@ -184,7 +185,8 @@ export function toRuntimeEvent(event: WeakEvent): MatrixAppServiceMessageEvent |
       filename: typeof event.content["filename"] === "string" ? event.content["filename"] : undefined,
       info: isMatrixMediaInfo(event.content["info"]) ? event.content["info"] : undefined,
       relatesTo: toRelatesTo(event.content["m.relates_to"]),
-      newContentBody: newContentBodyFrom(event.content["m.new_content"])
+      newContentBody: newContentBodyFrom(event.content["m.new_content"]),
+      mirrored: mirroredMarkerFrom(event.content)
     },
     redacts: typeof event["redacts"] === "string" ? event["redacts"] : redactsFromContent(event.content["redacts"])
   };
