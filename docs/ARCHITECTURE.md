@@ -480,7 +480,12 @@ gaps that plain ghosting cannot:
   editing/deleting a phone-sent message is not yet mirrored (separate follow-up; edits/deletes of
   messages sent *through* the bridge already work today, independent of double puppeting).
 - **Owner auto-join.** Portals and the personal space are joined directly as the owner in addition
-  to being invited, since some Matrix clients hide space/group invites.
+  to being invited, since some Matrix clients hide space/group invites. For a portal, this join runs in the
+  background, so it can fail or come later than the first own event, which the homeserver then refuses
+  (403). `DoublePuppetService` therefore joins the owner once more and repeats the request, but only if the
+  owner never answered the invitation: the member event of an owner who left, was banned or was invited again
+  replaced an earlier one (`isFirstInvitation`). They stay out, and the event is not mirrored. If the join gets
+  no answer, the event is repeated like after any other outage.
 
 `DoublePuppetService` (`src/matrix/DoublePuppet.ts`) sends all of these requests. The `as_token` can act as
 any user, so `user_id` is set in one place only (`#send`), from the owner of the login that reported the

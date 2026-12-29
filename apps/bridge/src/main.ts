@@ -138,7 +138,9 @@ async function main(): Promise<void> {
       homeserverUrl: config.homeserver.address,
       state: bridgeStateStore,
       logger,
-      notifyOwner
+      notifyOwner,
+      isFirstInvitation: (ownerMatrixUserId, roomId) =>
+        deferredIntentProvider.getIntent(botUserId).isFirstInvitation(roomId, ownerMatrixUserId)
     });
     void doublePuppet.removeStoredTokens();
 

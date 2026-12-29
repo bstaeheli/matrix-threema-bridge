@@ -103,6 +103,11 @@ export interface DoublePuppetServiceOptions {
   readonly logger?: Logger;
   /** Sends a notice to the management room of the owner. A failure is only logged. */
   readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
+  /**
+   * True if the owner was invited to the room and never answered. False if they left it or were banned, also if
+   * they were invited again since then, and if it cannot be told. Fails if there is no answer.
+   */
+  readonly isFirstInvitation?: (ownerMatrixUserId: string, roomId: string) => Promise<boolean>;
   /** Injectable for tests; defaults to global fetch. */
   readonly fetchImpl?: FetchLike;
 }
@@ -152,6 +157,7 @@ export class DoublePuppetService {
   /** Owners who know that the homeserver refuses it. */
   readonly #notified = new Set<string>();
   readonly #notifyOwner: DoublePuppetServiceOptions["notifyOwner"];
+  readonly #isFirstInvitation: DoublePuppetServiceOptions["isFirstInvitation"];
   /** When the latest read receipts were sent as an owner, by `<owner>|<event ID>`, oldest first. */
   readonly #sentReadReceipts = new Map<string, number>();
 
@@ -163,6 +169,7 @@ export class DoublePuppetService {
     this.#state = options.state;
     this.#logger = options.logger;
     this.#notifyOwner = options.notifyOwner;
+    this.#isFirstInvitation = options.isFirstInvitation;
     this.#fetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
   }
 
@@ -256,7 +263,8 @@ export class DoublePuppetService {
       "POST",
       "client",
       `/rooms/${encodeURIComponent(roomId)}/receipt/m.read/${encodeURIComponent(eventId)}`,
-      { kind: "json", value: {} }
+      { kind: "json", value: {} },
+      roomId
     );
   }
 
@@ -286,7 +294,8 @@ export class DoublePuppetService {
           "m.relates_to": { rel_type: "m.annotation", event_id: targetEventId, key: emoji },
           ...markMirrored({ source: this.#botUserId, roomId })
         }
-      }
+      },
+      roomId
     );
     return result === undefined ? undefined : (matrixEventIdOf(result) ?? {});
   }
@@ -298,7 +307,8 @@ export class DoublePuppetService {
       "PUT",
       "client",
       `/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(eventId)}/${randomUUID()}`,
-      { kind: "json", value: markMirrored({ source: this.#botUserId, roomId }) }
+      { kind: "json", value: markMirrored({ source: this.#botUserId, roomId }) },
+      roomId
     );
   }
 
@@ -337,7 +347,8 @@ export class DoublePuppetService {
       "PUT",
       "client",
       `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${transactionId(threemaMessageId)}`,
-      { kind: "json", value: content }
+      { kind: "json", value: content },
+      roomId
     );
     return matrixEventIdOf(result);
   }
@@ -389,7 +400,8 @@ export class DoublePuppetService {
       "PUT",
       "client",
       `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${transactionId(threemaMessageId)}`,
-      { kind: "json", value: content }
+      { kind: "json", value: content },
+      roomId
     );
     return matrixEventIdOf(result);
   }
@@ -414,7 +426,7 @@ export class DoublePuppetService {
   }
 
   /** {@link #send} for what is not worth repeating: undefined on any failure. */
-  async #request(...request: [string, string, "client" | "media", string, RequestBody]): Promise<unknown> {
+  async #request(...request: [string, string, "client" | "media", string, RequestBody, string?]): Promise<unknown> {
     try {
       return await this.#send(...request);
     } catch (error) {
@@ -429,13 +441,15 @@ export class DoublePuppetService {
   /**
    * Request as the owner against `/_matrix/{client,media}/v3`. Returns the response JSON, or undefined if the
    * homeserver refused it (single-puppet fallback). Throws a {@link HomeserverUnavailableError} otherwise.
+   * With a `roomId`, an owner who did not get into this room yet joins it first.
    */
   async #send(
     ownerMatrixUserId: string,
     method: string,
     apiBase: "client" | "media",
     path: string,
-    body: RequestBody
+    body: RequestBody,
+    roomId?: string
   ): Promise<unknown> {
     if (!this.#enabled) return undefined;
     if (!this.#accepted.has(ownerMatrixUserId)) {
@@ -462,6 +476,9 @@ export class DoublePuppetService {
     if (!unauthorized && !wasRefused({ statusCode: status, errcode })) {
       throw new HomeserverUnavailableError(`status ${status} ${errcode ?? ""}`.trim(), retryAfterMs);
     }
+    if (status === 403 && roomId !== undefined && (await this.#joinIfNeverJoined(ownerMatrixUserId, roomId))) {
+      return await this.#send(ownerMatrixUserId, method, apiBase, path, body); // without roomId: only once
+    }
     // Status + errcode only — never echo headers or bodies (they could carry a token).
     this.#logger?.warn(
       { ownerMatrixUserId, status, errcode },
@@ -470,6 +487,22 @@ export class DoublePuppetService {
     // Only this room, or the owner altogether?
     if (status === 401 || status === 403) await this.#check(ownerMatrixUserId);
     return undefined;
+  }
+
+  /**
+   * The automatic join after the room was created can fail or take a while, and the homeserver refuses everything
+   * until then. An owner who left the room, or was banned from it, must not be pulled back in.
+   */
+  async #joinIfNeverJoined(ownerMatrixUserId: string, roomId: string): Promise<boolean> {
+    let isFirstInvitation: boolean | undefined;
+    try {
+      isFirstInvitation = await this.#isFirstInvitation?.(ownerMatrixUserId, roomId);
+    } catch (error) {
+      throw new HomeserverUnavailableError(`membership of the owner unknown, ${describeError(error).errName}`);
+    }
+    if (isFirstInvitation !== true) return false;
+    const path = `/join/${encodeURIComponent(roomId)}`;
+    return (await this.#send(ownerMatrixUserId, "POST", "client", path, { kind: "json", value: {} })) !== undefined;
   }
 
   /** The only place that acts as an owner: the as_token can act as anybody, `user_id` decides as whom. */

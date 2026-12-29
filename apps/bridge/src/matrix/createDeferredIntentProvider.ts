@@ -179,6 +179,35 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
             });
           }
         },
+        /**
+         * True if the user was invited to the room and nothing happened since then: the invitation replaced no
+         * other membership. Fails if there is no answer; false if it cannot be told for another reason.
+         */
+        async isFirstInvitation(roomId: string, userId: string): Promise<boolean> {
+          await intent.ensureRegistered();
+          try {
+            // The room can be so new that this user is not in it yet either.
+            await withJoinReason(intent, roomId, () => intent.join(roomId));
+            const path = [roomId, "state", "m.room.member", userId].map(encodeURIComponent).join("/");
+            const { content, unsigned } = (await intent.botSdkIntent.underlyingClient.doRequest(
+              "GET",
+              `/_matrix/client/v3/rooms/${path}`,
+              { format: "event" }
+            )) as {
+              readonly content?: { readonly membership?: unknown };
+              readonly unsigned?: { readonly replaces_state?: unknown; readonly prev_content?: unknown };
+            };
+            return (
+              content?.membership === "invite" &&
+              unsigned !== undefined &&
+              unsigned.replaces_state === undefined &&
+              unsigned.prev_content === undefined
+            );
+          } catch (err) {
+            if (wasRefused(err)) return false;
+            throw err;
+          }
+        },
         async getEventContent(roomId: string, eventId: string) {
           await intent.ensureRegistered();
           const event = await intent.botSdkIntent.underlyingClient.getEvent(roomId, eventId);
