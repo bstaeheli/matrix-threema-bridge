@@ -43,24 +43,41 @@ async function check(address: string, options: { inContainer?: boolean; retryMs?
 }
 
 void test("a homeserver that answers, even with an error, is reachable", async (t) => {
-  for (const status of [200, 404, 500]) {
-    const { log, runs } = await check(`http://${await listen(t, (_req, res) => res.writeHead(status).end())}`);
+  const refusal = JSON.stringify({ errcode: "M_NOT_FOUND" });
+  for (const [status, body] of [
+    [200, ""],
+    [404, refusal],
+    [500, refusal]
+  ] as const) {
+    const { log, runs } = await check(`http://${await listen(t, (_req, res) => res.writeHead(status).end(body))}`);
     assert.deepEqual(log, []);
     assert.equal(runs(), 1);
   }
 });
 
 void test("a proxy without its homeserver is not reachable, and checked again", async (t) => {
-  const statuses = [502, 503, 504, 200];
-  const address = `http://${await listen(t, (_req, res) => res.writeHead(statuses.shift() ?? 200).end())}`;
-  const { log, runs, message } = await check(address, { retryMs: 10 });
-  assert.match(message(), /: HTTP 502, probably from a proxy in front of it\. The bridge keeps trying\./);
-  assert.equal(runs(), 0);
-  while (runs() === 0) await delay(5);
-  assert.deepEqual(
-    log.map(({ level }) => level),
-    ["error", "info"]
-  );
+  for (const [status, body] of [
+    [404, "404 page not found\n"], // Traefik without a route
+    [403, "{}"],
+    [502, "<html>Bad Gateway</html>"]
+  ] as const) {
+    let isAway = true;
+    const address = await listen(t, (_req, res) =>
+      isAway ? res.writeHead(status).end(body) : res.end('{"versions":["v1.11"]}')
+    );
+    const { log, runs, message } = await check(`http://${address}`, { retryMs: 10 });
+    assert.ok(message().includes(`: HTTP ${status}, probably from a proxy in front of it. The bridge keeps trying.`));
+    await delay(50);
+    assert.equal(runs(), 0, "still away");
+    isAway = false;
+    while (runs() === 0) await delay(5);
+    await delay(50);
+    assert.equal(runs(), 1);
+    assert.deepEqual(
+      log.map(({ level }) => level),
+      ["error", "info"]
+    );
+  }
 });
 
 void test("an unreachable homeserver is reported once, with its address and the reason", async (t) => {
