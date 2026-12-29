@@ -191,7 +191,7 @@ void test("handles help, status, and stop-pairing management commands", async ()
 
 for (const [doublePuppet, line] of [
   ["enabled", "Double puppeting: enabled"],
-  ["login-failed", "Double puppeting: enabled, but the login on the homeserver failed (see the bridge log)"],
+  ["failed", "Double puppeting: enabled, but the homeserver does not let the bridge act as you (see the bridge log)"],
   [
     "disabled",
     "Double puppeting: disabled (messages, reactions and read receipts from your own phone do not appear in Matrix)"

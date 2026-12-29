@@ -53,8 +53,8 @@ sibling services (`.devcontainer/bridge-dev/`).
   doublepuppet`, `url: null`, `as_token` = `double_puppet.as_token` from `bridge.dev.yaml`, random
   `hs_token` and `sender_localpart`, `rate_limited: false`, non-exclusive users namespace
   `@.*:localhost`) listed in Synapse `app_service_config_files`. `dev/scripts/register-bridge.sh`
-  generates and wires it (never overwrites). Without it, double-puppet login fails with 401
-  `M_UNKNOWN_TOKEN` and the owner's own phone-sent messages are silently skipped.
+  generates and wires it (never overwrites). Without it, the homeserver refuses the token with 401
+  `M_UNKNOWN_TOKEN`, the owner gets a notice, and their own phone-sent messages are skipped.
 - **Real Threema pairing** requires a physical device with the Threema app. This cannot be
   emulated.
 - **Database inspection**: `docker compose exec postgres psql -U bridge -d matrix_threema_bridge`

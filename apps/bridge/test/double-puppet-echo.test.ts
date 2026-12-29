@@ -99,7 +99,8 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
   };
   const fetchImpl: FetchLike = async (url, init) => {
     const answer = (body: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve(body) });
-    if (url.endsWith("/login")) return answer({ access_token: "token" });
+    const sender = new URL(url).searchParams.get("user_id")!;
+    if (url.includes("/account/whoami")) return answer({ user_id: sender });
     if (url.includes("/upload")) return answer({ content_uri: "mxc://x/file" });
     const [, room, action, typeOrTarget] = /\/rooms\/([^/]+)\/(send|redact)\/([^/]+)\//
       .exec(url)!
@@ -109,7 +110,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
       event = {
         event_id: `$puppet-${timeline.length}`,
         room_id: room!,
-        sender: OWNER,
+        sender,
         type: action === "send" ? typeOrTarget! : "m.room.redaction",
         content: JSON.parse(init!.body as string) as Content,
         ...(action === "redact" && { redacts: typeOrTarget! })

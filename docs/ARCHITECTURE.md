@@ -408,13 +408,12 @@ stream and forwarded to the correct Threema session.
 
 ### Matrix-side double puppeting
 
-Matrix-side double puppeting means using a real Matrix user's access token so the bridge can perform
-Matrix actions as that user, instead of only as an Application Service ghost or ordinary room
-participant. This is the mautrix-style
+Matrix-side double puppeting means that the bridge can perform Matrix actions as the real Matrix user,
+instead of only as an Application Service ghost or ordinary room participant. This is the mautrix-style
 ["appservice double puppet" method](https://docs.mau.fi/bridges/general/double-puppeting.html): a
-dedicated homeserver appservice (`matrix-appservice-double-puppet` in the MDAD playbook) lets the
-bridge mint a real per-owner access token via `POST /login` with `m.login.application_service`,
-authorized by that appservice's own `as_token` (not the bridge's).
+dedicated homeserver appservice (`matrix-appservice-double-puppet` in the MDAD playbook) covers all users
+of the homeserver, and the bridge sends its requests with that appservice's `as_token` (not the bridge's)
+and the `user_id` of the owner.
 
 Double puppeting is **implemented and opt-in** (`double_puppet.enabled` in config, off by default;
 tracked in [#26](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)). It closes four
@@ -435,15 +434,26 @@ gaps that plain ghosting cannot:
 - **Owner auto-join.** Portals and the personal space are joined directly as the owner in addition
   to being invited, since some Matrix clients hide space/group invites.
 
-`DoublePuppetService` (`src/matrix/DoublePuppet.ts`) owns the whole token lifecycle: mint on demand
-at the first owner-attributed action, persist in the existing `bridge_state` table (keyed
-per-owner, no migration needed), re-mint once on `M_UNKNOWN_TOKEN`, and degrade to single-puppet
-on any failure. If the homeserver refuses the login (401/403 with `M_FORBIDDEN` or `M_UNKNOWN_TOKEN`),
-the owner gets one notice in the management room, and the login is tried again at the next start. Every
-other login failure counts as temporary: it is retried by the next action after a minute, without a
-notice. `!threema status` shows both. A misconfigured or absent double-puppet
-appservice never blocks bridging, it just falls back to today's ghost/invite-only behavior. Tokens
-are never logged; error logs of the login contain only the HTTP status, Matrix `errcode` and error name.
+`DoublePuppetService` (`src/matrix/DoublePuppet.ts`) sends all of these requests. The `as_token` can act as
+any user, so `user_id` is set in one place only (`#send`), from the owner of the login that reported the
+action. The token is sent in the `Authorization` header and never appears in a URL or a log; error logs
+contain only the HTTP status, Matrix `errcode` and error name.
+
+Before the first action of an owner, the bridge asks the homeserver with `GET /account/whoami` whether it
+may act as them. If the homeserver refuses (401 for an unknown token, 403 for a user outside of the
+namespace), the owner gets one notice in the management room. The next action asks again, so no restart of
+the bridge is needed once the registration is right. Every other failure counts as temporary and causes no
+notice. `!threema status` asks each time. A misconfigured or absent double-puppet appservice never blocks
+bridging, it just falls back to today's ghost/invite-only behavior.
+
+Up to v0.7.2, the bridge instead logged in as each owner (`m.login.application_service`) and stored the
+access token in `bridge_state`. With such a token, the message limit of the homeserver applies to the owner,
+and bursts of own messages were lost
+([#125](https://github.com/bstaeheli/matrix-threema-bridge/issues/125)). Requests with the `as_token` are not
+limited if the registration contains `rate_limited: false`. At startup, the bridge logs out the stored tokens
+and deletes them. An older version simply logs in again. Synapse remembers the transaction IDs of
+appservice requests in memory only, so a request that is repeated after a restart of Synapse creates a
+second event, unless the echo of the first one has stored the mapping by then.
 
 **Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
 itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed
@@ -473,9 +483,9 @@ Why the bridge otherwise still works without double puppeting (single-puppet mod
 
 #### Notes for future Matrix E2EE support (#8, non-blocking)
 
-`DoublePuppetService` is exactly the token machinery a future `EncryptedEventBroker` (or
-equivalent) for [#8](https://github.com/bstaeheli/matrix-threema-bridge/issues/8) would need —
-E2EE work can reuse the stored per-owner tokens or mint its own via the same `/login` flow. The
+An `EncryptedEventBroker` (or equivalent) for
+[#8](https://github.com/bstaeheli/matrix-threema-bridge/issues/8) needs a device per owner, which
+`DoublePuppetService` does not have: it acts with the `as_token` and creates no sessions. The
 service is deliberately kept free of any room-content knowledge (it only issues plain Client-Server
 API calls), and the `bridge_state` key namespace it uses leaves room for future keys (e.g. an
 `e2ee_device_id` or pickle key) without a schema change. E2EE remains parked and unimplemented; this
@@ -786,7 +796,7 @@ Critical risks and the standing mitigations:
 | Multi-user state leaks between users | High | `owner_matrix_user_id` + `login_id` in every user-specific record; ownership checks before any Threema send |
 | Upstream merge conflicts grow over time | Medium | Keep bridge code in `apps/bridge`; touch upstream only via small exports/build hooks |
 | AGPL obligations | High | Keep the whole project AGPL-compatible; preserve upstream notices |
-| Double puppeting token handling | High | Opt-in (`double_puppet.enabled`, off by default); tokens isolated in `DoublePuppetService` behind the `bridge_state` store; redacted in logging config; errors logged as status/errcode only, never headers/body |
+| Double puppeting token handling | High | Opt-in (`double_puppet.enabled`, off by default); the `as_token` is used in `DoublePuppetService` only, and `user_id` is set in one place; redacted in logging config; errors logged as status/errcode only, never headers/body |
 | Future Matrix E2EE token handling (#8) | High | Parked/unimplemented; when built, reuse the same isolation approach as double puppeting above |
 
 Accepted limitations (deliberate design decisions, not bugs; actionable follow-ups live in the
