@@ -249,9 +249,9 @@ bridges (for example mautrix), use its `as_token` and continue with step 3.
      as_token: "<random value 1>" # the as_token from doublepuppet.yaml, not the one of the bridge
    ```
 
-`!threema status` then shows "Double puppeting: enabled". This only tells that it is configured: if the
-homeserver refuses the login, the bridge logs `Double-puppet token mint failed` and works as before,
-without double puppeting. Fix the registration and restart the bridge.
+`!threema status` then shows "Double puppeting: enabled". If the homeserver refuses the login, the status
+says so, the user gets a notice in the management room, and the bridge works as before, without double
+puppeting. Fix the registration and restart the bridge.
 
 > With this `as_token`, one can log in as any user of your homeserver. Protect both files like
 > `registration.yaml`.

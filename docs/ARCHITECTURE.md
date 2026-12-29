@@ -437,9 +437,12 @@ gaps that plain ghosting cannot:
 `DoublePuppetService` (`src/matrix/DoublePuppet.ts`) owns the whole token lifecycle: mint on demand
 at the first owner-attributed action, persist in the existing `bridge_state` table (keyed
 per-owner, no migration needed), re-mint once on `M_UNKNOWN_TOKEN`, and degrade to single-puppet
-silently (with one warning log) on any failure — a misconfigured or absent double-puppet
+on any failure. If the homeserver refuses the login (401/403 with `M_FORBIDDEN` or `M_UNKNOWN_TOKEN`),
+the owner gets one notice in the management room, and the login is tried again at the next start. Every
+other login failure counts as temporary: it is retried by the next action after a minute, without a
+notice. `!threema status` shows both. A misconfigured or absent double-puppet
 appservice never blocks bridging, it just falls back to today's ghost/invite-only behavior. Tokens
-are never logged; only HTTP status and Matrix `errcode` appear in error logs.
+are never logged; error logs of the login contain only the HTTP status, Matrix `errcode` and error name.
 
 **Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
 itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed

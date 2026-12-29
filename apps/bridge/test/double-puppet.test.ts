@@ -23,10 +23,11 @@ interface RecordedRequest {
   readonly contentType: string | undefined;
   /** Parsed JSON for `application/json` bodies; raw byte length for media-upload (Buffer) bodies. */
   readonly body: unknown;
+  readonly signal?: AbortSignal;
 }
 
 /** Fake fetch that answers /login mints and owner requests from a scripted queue per URL kind. */
-function createFakeFetch(handler: (request: RecordedRequest) => FetchResponseLike): {
+function createFakeFetch(handler: (request: RecordedRequest) => FetchResponseLike | Promise<FetchResponseLike>): {
   fetchImpl: FetchLike;
   requests: RecordedRequest[];
 } {
@@ -42,10 +43,11 @@ function createFakeFetch(handler: (request: RecordedRequest) => FetchResponseLik
           ? undefined
           : typeof init.body === "string"
             ? JSON.parse(init.body)
-            : { byteLength: init.body.length }
+            : { byteLength: init.body.length },
+      signal: init?.signal
     };
     requests.push(request);
-    return Promise.resolve(handler(request));
+    return Promise.resolve().then(() => handler(request));
   };
   return { fetchImpl, requests };
 }
@@ -64,10 +66,11 @@ function createRecordingLogger(): { logger: Logger; warnings: unknown[][] } {
 }
 
 function createService(options: {
-  readonly handler: (request: RecordedRequest) => FetchResponseLike;
+  readonly handler: (request: RecordedRequest) => FetchResponseLike | Promise<FetchResponseLike>;
   readonly enabled?: boolean;
   readonly state?: InMemoryBridgeStateStore;
   readonly logger?: Logger;
+  readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
 }) {
   const state = options.state ?? new InMemoryBridgeStateStore();
   const { fetchImpl, requests } = createFakeFetch(options.handler);
@@ -77,6 +80,7 @@ function createService(options: {
     homeserverUrl: HOMESERVER,
     state,
     logger: options.logger,
+    notifyOwner: options.notifyOwner,
     fetchImpl
   });
   return { service, requests, state };
@@ -134,12 +138,12 @@ void test("drops a stale token on 401, re-mints once, and retries the request", 
   assert.equal(await state.get(OWNER, "-", "double_puppet_access_token"), "fresh-token");
 });
 
-void test("mint failure degrades to single-puppet without throwing and warns once per owner", async () => {
+void test("a refused mint degrades to single-puppet without throwing and warns once per owner", async () => {
   const { logger, warnings } = createRecordingLogger();
   const { service, requests } = createService({
     logger,
     handler: (request) => {
-      if (request.url === loginUrl) return jsonResponse(500, { errcode: "M_UNKNOWN" });
+      if (request.url === loginUrl) return jsonResponse(403, { errcode: "M_FORBIDDEN" });
       throw new Error("owner request must not be attempted without a token");
     }
   });
@@ -154,13 +158,131 @@ void test("mint failure degrades to single-puppet without throwing and warns onc
   assert.equal(degradedWarnings.length, 1);
 });
 
+void test("a refused login is reported to each owner once, and the state shows it", async () => {
+  const notices: { owner: string; body: string }[] = [];
+  const { logger, warnings } = createRecordingLogger();
+  const { service } = createService({
+    logger,
+    notifyOwner: (owner, body) => {
+      notices.push({ owner, body });
+      return Promise.reject(new Error("homeserver away"));
+    },
+    handler: (request) => {
+      assert.equal(request.url, loginUrl);
+      return jsonResponse(401, { errcode: "M_UNKNOWN_TOKEN" });
+    }
+  });
+
+  // Two actions at the same time, then more of them: a failing notice affects none.
+  await Promise.all([
+    service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍"),
+    service.joinRoomAsOwner(OWNER, "!room:localhost")
+  ]);
+  await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$event");
+  assert.equal(await service.stateFor(OWNER), "login-failed");
+  assert.deepEqual(
+    notices.map((n) => n.owner),
+    [OWNER]
+  );
+  assert.match(notices[0]!.body, /will not appear in Matrix/);
+  assert.match(notices[0]!.body, /registration.*missing.*as_token/s);
+  assert.match(notices[0]!.body, /next start of the bridge/);
+
+  assert.equal(await service.stateFor("@bob:localhost"), "login-failed");
+  assert.equal(notices.length, 2);
+  assert.ok(JSON.stringify(warnings).includes("homeserver away"));
+  assert.ok(!JSON.stringify([notices, warnings]).includes(AS_TOKEN));
+});
+
+for (const [cause, fail] of [
+  ["502", () => jsonResponse(502, {})],
+  ["403 of a proxy", () => jsonResponse(403, {})],
+  ["network error", () => Promise.reject(new TypeError("fetch failed"))]
+] as const) {
+  void test(`a temporary login failure is retried after a minute, without a notice (${cause})`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    let up = false;
+    const { service, requests } = createService({
+      notifyOwner: () => assert.fail("no notice expected"),
+      handler: (request) =>
+        up || request.url !== loginUrl ? jsonResponse(200, { access_token: "t", event_id: "$e" }) : fail()
+    });
+    const react = () => service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍");
+
+    // Actions at the same time share one login.
+    assert.deepEqual(await Promise.all([react(), react(), service.stateFor(OWNER)]), [
+      undefined,
+      undefined,
+      "login-failed"
+    ]);
+    up = true;
+    t.mock.timers.tick(59_000);
+    assert.equal(await react(), undefined);
+    assert.equal(requests.length, 1);
+
+    t.mock.timers.tick(1_000);
+    assert.equal(await service.stateFor(OWNER), "enabled");
+    assert.deepEqual(await react(), { matrixEventId: "$e" });
+  });
+}
+
+void test("a refused login is not retried", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  let notices = 0;
+  const { service, requests } = createService({
+    notifyOwner: () => Promise.resolve(void notices++),
+    handler: () => jsonResponse(403, { errcode: "M_FORBIDDEN" })
+  });
+  assert.equal(await service.stateFor(OWNER), "login-failed");
+  t.mock.timers.tick(24 * 3_600_000);
+  assert.equal(await service.stateFor(OWNER), "login-failed");
+  assert.equal(requests.length, 1);
+  assert.equal(notices, 1);
+});
+
+void test("a homeserver that never answers the login does not block the caller", async (t) => {
+  const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort(new DOMException("", "TimeoutError")));
+  const { logger, warnings } = createRecordingLogger();
+  const { service } = createService({
+    logger,
+    handler: ({ signal }) => (signal?.aborted ? Promise.reject(signal.reason as Error) : new Promise(() => {}))
+  });
+  assert.equal(await service.stateFor(OWNER), "login-failed");
+  assert.deepEqual(timeout.mock.calls[0]?.arguments, [10_000]);
+  assert.ok(JSON.stringify(warnings).includes("TimeoutError"));
+});
+
+void test("an as_token with a line break does not end up in the log", async () => {
+  const { logger, warnings } = createRecordingLogger();
+  const service = new DoublePuppetService({
+    enabled: true,
+    asToken: "secret-1\nsecret-2",
+    homeserverUrl: "http://127.0.0.1:1",
+    state: new InMemoryBridgeStateStore(),
+    logger // the real fetch: its error message quotes the header
+  });
+  assert.equal(await service.stateFor(OWNER), "login-failed");
+  assert.ok(JSON.stringify(warnings).includes("TypeError"));
+  assert.doesNotMatch(JSON.stringify(warnings), /secret-/);
+});
+
+void test("the state is enabled when the login works", async () => {
+  const { service } = createService({
+    notifyOwner: () => assert.fail("no notice expected"),
+    handler: () => jsonResponse(200, { access_token: "t" })
+  });
+  assert.equal(await service.stateFor(OWNER), "enabled");
+});
+
 void test("disabled service performs zero fetches", async () => {
   const { service, requests } = createService({
     enabled: false,
+    notifyOwner: () => assert.fail("no notice expected"),
     handler: () => jsonResponse(200, {})
   });
 
   assert.equal(service.isEnabled(), false);
+  assert.equal(await service.stateFor(OWNER), "disabled");
   assert.equal(await service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍"), undefined);
   assert.equal(await service.joinRoomAsOwner(OWNER, "!room:localhost"), false);
   await service.sendReadReceiptAsOwner(OWNER, "!room:localhost", "$event");

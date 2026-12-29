@@ -14,6 +14,10 @@ const TOKEN_STATE_KEY = "double_puppet_access_token";
  */
 const TOKEN_LOGIN_ID = "-";
 
+const LOGIN_TIMEOUT_MS = 10_000;
+/** After a temporary login failure, no new attempt for this time. */
+const LOGIN_RETRY_MS = 60_000;
+
 /** Minimal fetch surface so tests can inject a recording fake. */
 export interface FetchResponseLike {
   readonly ok: boolean;
@@ -28,6 +32,7 @@ export type FetchLike = (
     readonly headers?: Record<string, string>;
     /** JSON string for client-API calls; raw bytes for media uploads. */
     readonly body?: string | Buffer;
+    readonly signal?: AbortSignal;
   }
 ) => Promise<FetchResponseLike>;
 
@@ -44,9 +49,20 @@ export interface DoublePuppetServiceOptions {
   readonly homeserverUrl: string;
   readonly state: BridgeStateStore;
   readonly logger?: Logger;
+  /** Sends a notice to the management room of the owner. A failure is only logged. */
+  readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
   /** Injectable for tests; defaults to global fetch. */
   readonly fetchImpl?: FetchLike;
 }
+
+export type DoublePuppetState = "disabled" | "enabled" | "login-failed";
+
+const LOGIN_REFUSED_NOTICE =
+  "⚠️ Double puppeting does not work: the homeserver refuses to log the bridge in as you. Messages, " +
+  "reactions and read receipts from your own phone will not appear in Matrix. Everything else works.\n" +
+  "Likely cause: the double-puppet AppService registration is missing on the homeserver, or its as_token " +
+  "differs from the one in the bridge configuration. Please tell the administrator of the bridge. The " +
+  "login is tried again at the next start of the bridge.";
 
 /**
  * Appservice double puppeting (#26): mints a real per-owner Matrix access token via
@@ -55,9 +71,10 @@ export interface DoublePuppetServiceOptions {
  * best-effort: any failure degrades to single-puppet behavior (callers no-op on undefined).
  *
  * Token lifecycle: mint on demand at the first owner-attributed action → persist in
- * `bridge_state` → on 401 delete + re-mint once + retry once → on mint failure warn once per
- * owner and stay degraded in-process (retried on next start). Tokens are never logged; error
- * logs carry HTTP status + Matrix errcode only.
+ * `bridge_state` → on 401 delete + re-mint once + retry once → if the mint is refused, tell the
+ * owner once and stay degraded in-process (retried on next start); after any other mint failure,
+ * retry on the first action after LOGIN_RETRY_MS. Tokens are never logged; error logs of the mint
+ * carry HTTP status, Matrix errcode and error name only.
  */
 export class DoublePuppetService {
   readonly #enabled: boolean;
@@ -66,8 +83,11 @@ export class DoublePuppetService {
   readonly #state: BridgeStateStore;
   readonly #logger: Logger | undefined;
   readonly #fetch: FetchLike;
-  /** Owners whose token mint failed — warned once, single-puppet fallback until next start. */
-  readonly #degraded = new Set<string>();
+  /** Earliest time of the next login per owner after a failure: single-puppet fallback until then. */
+  readonly #nextLoginAt = new Map<string, number>();
+  /** Running logins per owner, shared by concurrent actions. */
+  readonly #logins = new Map<string, Promise<string | undefined>>();
+  readonly #notifyOwner: DoublePuppetServiceOptions["notifyOwner"];
 
   public constructor(options: DoublePuppetServiceOptions) {
     this.#enabled = options.enabled;
@@ -75,11 +95,18 @@ export class DoublePuppetService {
     this.#homeserverUrl = options.homeserverUrl.replace(/\/+$/, "");
     this.#state = options.state;
     this.#logger = options.logger;
+    this.#notifyOwner = options.notifyOwner;
     this.#fetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
   }
 
   public isEnabled(): boolean {
     return this.#enabled;
+  }
+
+  /** The real state for this owner. Logs in if that has not happened yet. */
+  public async stateFor(ownerMatrixUserId: string): Promise<DoublePuppetState> {
+    if (!this.#enabled) return "disabled";
+    return (await this.#ownerToken(ownerMatrixUserId)) === undefined ? "login-failed" : "enabled";
   }
 
   /**
@@ -291,31 +318,55 @@ export class DoublePuppetService {
   }
 
   async #ownerToken(ownerMatrixUserId: string): Promise<string | undefined> {
-    if (this.#degraded.has(ownerMatrixUserId)) return undefined;
     const stored = await this.#state.get(ownerMatrixUserId, TOKEN_LOGIN_ID, TOKEN_STATE_KEY);
-    if (stored !== undefined) return stored;
-    return await this.#mintAndPersist(ownerMatrixUserId);
+    return stored ?? (await this.#mintAndPersist(ownerMatrixUserId));
   }
 
-  async #mintAndPersist(ownerMatrixUserId: string): Promise<string | undefined> {
-    const token = await this.#mintToken(ownerMatrixUserId);
-    if (token === undefined) {
-      if (!this.#degraded.has(ownerMatrixUserId)) {
-        this.#degraded.add(ownerMatrixUserId);
-        this.#logger?.warn(
-          { ownerMatrixUserId },
-          "Double-puppet token mint failed — falling back to single-puppet for this owner (retried on next start)"
-        );
-      }
+  #mintAndPersist(ownerMatrixUserId: string): Promise<string | undefined> {
+    let login = this.#logins.get(ownerMatrixUserId);
+    if (login === undefined) {
+      login = this.#login(ownerMatrixUserId).finally(() => this.#logins.delete(ownerMatrixUserId));
+      this.#logins.set(ownerMatrixUserId, login);
+    }
+    return login;
+  }
+
+  async #login(ownerMatrixUserId: string): Promise<string | undefined> {
+    if (Date.now() < (this.#nextLoginAt.get(ownerMatrixUserId) ?? 0)) return undefined;
+    const result = await this.#mintToken(ownerMatrixUserId);
+    if (result === "refused") {
+      this.#nextLoginAt.set(ownerMatrixUserId, Infinity);
+      this.#logger?.warn(
+        { ownerMatrixUserId },
+        "Double-puppet token mint failed — falling back to single-puppet for this owner (retried on next start)"
+      );
+      void this.#notifyLoginRefused(ownerMatrixUserId);
       return undefined;
     }
-    this.#degraded.delete(ownerMatrixUserId);
-    await this.#state.set(ownerMatrixUserId, TOKEN_LOGIN_ID, TOKEN_STATE_KEY, token);
-    return token;
+    if (result === undefined) {
+      this.#nextLoginAt.set(ownerMatrixUserId, Date.now() + LOGIN_RETRY_MS);
+      return undefined;
+    }
+    await this.#state.set(ownerMatrixUserId, TOKEN_LOGIN_ID, TOKEN_STATE_KEY, result.token);
+    return result.token;
   }
 
-  /** `POST /login` with the double-puppet appservice's as_token. Returns the minted access token. */
-  async #mintToken(ownerMatrixUserId: string): Promise<string | undefined> {
+  async #notifyLoginRefused(ownerMatrixUserId: string): Promise<void> {
+    try {
+      await this.#notifyOwner?.(ownerMatrixUserId, LOGIN_REFUSED_NOTICE);
+    } catch (error) {
+      this.#logger?.warn(
+        { ownerMatrixUserId, errMessage: error instanceof Error ? error.message : String(error) },
+        "Could not tell the owner that the double-puppet login was refused"
+      );
+    }
+  }
+
+  /**
+   * `POST /login` with the double-puppet appservice's as_token. "refused" if the homeserver does not
+   * accept the as_token for this owner; undefined for every other failure, which can be temporary.
+   */
+  async #mintToken(ownerMatrixUserId: string): Promise<{ readonly token: string } | "refused" | undefined> {
     if (this.#asToken === undefined) return undefined;
     try {
       const response = await this.#fetch(`${this.#homeserverUrl}/_matrix/client/v3/login`, {
@@ -324,22 +375,27 @@ export class DoublePuppetService {
         body: JSON.stringify({
           type: APPSERVICE_LOGIN_TYPE,
           identifier: { type: "m.id.user", user: ownerMatrixUserId }
-        })
+        }),
+        signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS)
       });
       if (!response.ok) {
+        const errcode = await errcodeOf(response);
         this.#logger?.warn(
-          { ownerMatrixUserId, status: response.status, errcode: await errcodeOf(response) },
+          { ownerMatrixUserId, status: response.status, errcode },
           "Double-puppet login request rejected"
         );
-        return undefined;
+        const refused =
+          (response.status === 401 || response.status === 403) &&
+          (errcode === "M_FORBIDDEN" || errcode === "M_UNKNOWN_TOKEN");
+        return refused ? "refused" : undefined;
       }
       const body = (await response.json()) as { readonly access_token?: string };
-      return typeof body.access_token === "string" ? body.access_token : undefined;
+      return typeof body.access_token === "string" ? { token: body.access_token } : undefined;
     } catch (error) {
-      this.#logger?.warn(
-        { ownerMatrixUserId, errMessage: error instanceof Error ? error.message : String(error) },
-        "Double-puppet login request errored"
-      );
+      // Never the message: it can quote the Authorization header or the response.
+      const { name, cause } = error instanceof Error ? error : new Error();
+      const { code } = (cause ?? {}) as { readonly code?: unknown };
+      this.#logger?.warn({ ownerMatrixUserId, errName: name, errCode: code }, "Double-puppet login request errored");
       return undefined;
     }
   }

@@ -125,7 +125,10 @@ async function main(): Promise<void> {
       asToken: config.double_puppet.as_token,
       homeserverUrl: config.homeserver.address,
       state: bridgeStateStore,
-      logger
+      logger,
+      notifyOwner: async (ownerMatrixUserId, body) => {
+        await messenger.sendNotice(await managementRoomManager.ensureManagementRoom({ ownerMatrixUserId }), body);
+      }
     });
     void doublePuppet.checkLoginFlow().catch(() => {});
 
@@ -261,7 +264,7 @@ async function main(): Promise<void> {
           loginStatus: status.loginStatus,
           sessionStatus: status.sessionStatus,
           lastError: status.lastError,
-          doublePuppetEnabled: doublePuppet.isEnabled()
+          doublePuppet: await doublePuppet.stateFor(matrixUserId)
         };
       },
       stopPairingForUser: (matrixUserId) => sessionManager.stopPairing(matrixUserId),

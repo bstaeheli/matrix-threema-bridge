@@ -1,3 +1,4 @@
+import type { DoublePuppetState } from "../matrix/DoublePuppet.js";
 import {
   PairingStoppedError,
   PairingTimeoutError,
@@ -43,13 +44,19 @@ export interface ManagementCommandHandlerOptions {
   readonly resetPortalForRoom?: (matrixUserId: string, roomId: string) => Promise<boolean>;
 }
 
+const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
+  enabled: "enabled",
+  "login-failed": "enabled, but the login on the homeserver failed (see the bridge log)",
+  disabled: "disabled (messages, reactions and read receipts from your own phone do not appear in Matrix)"
+};
+
 export interface ManagementUserStatus {
   readonly loginId: string;
   readonly loginStatus: string;
   readonly sessionStatus: string;
   readonly lastError?: string;
-  /** Config-level double puppeting state (#66). Undefined = don't render the line. */
-  readonly doublePuppetEnabled?: boolean;
+  /** State of double puppeting for this user (#66, #81). Undefined = don't render the line. */
+  readonly doublePuppet?: DoublePuppetState;
 }
 
 export class ManagementCommandHandler {
@@ -158,9 +165,9 @@ export class ManagementCommandHandler {
         `Threema login: ${status.loginId}`,
         `Login status: ${status.loginStatus}`,
         `Session status: ${status.sessionStatus}`,
-        ...(status.doublePuppetEnabled === undefined
+        ...(status.doublePuppet === undefined
           ? []
-          : [`Double puppeting: ${status.doublePuppetEnabled ? "enabled" : "disabled"}`]),
+          : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`]),
         ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`]),
         // After a restart, only the login status tells that the session ended for good.
         ...(status.loginStatus === "error" && status.lastError === undefined
