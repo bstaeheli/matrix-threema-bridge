@@ -101,6 +101,7 @@ message is a command only with the prefix. In a portal room, a message without i
   keeps failing, ask your administrator: the homeserver does not give the file to the bridge.
 - **"too long for Threema" or "too large for Threema"**: nothing was sent. Threema takes files up to 100 MiB, and
   texts or captions up to about 7000 characters. Umlauts and emojis count as several characters.
+  In a caption, quotes and line breaks count twice, and the file name counts too.
 - **"Threema was just interrupted"**: your message may have arrived all the same. Look in the Threema app before
   you send it again.
 - **"Something went wrong in the bridge"**: try again. If that does not help, tell your administrator when it
