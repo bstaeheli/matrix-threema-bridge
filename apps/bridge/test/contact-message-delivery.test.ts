@@ -270,7 +270,7 @@ void test("bridges a backlog delivered after worker ready exactly once, in order
   assert.ok(h.sent.find((s) => s.text === "m2")?.inReplyToEventId, "a backfilled reply keeps its quote");
 });
 
-void test("a newer live message bridged before the backfill does not hide older missed ones", async () => {
+void test("a newer live message does not hide older missed ones, and comes after them", async () => {
   for (const lastBridgedAt of [ago(60 * MINUTE), undefined]) {
     const h = new Harness();
     await h.addLogin("alice", lastBridgedAt);
@@ -279,13 +279,27 @@ void test("a newer live message bridged before the backfill does not hide older 
     const alice = h.workers.get("alice")!;
     alice.deliver(message("live", new Date()));
     await delay(20);
-    assert.deepEqual(h.texts(), ["live"], "live traffic does not wait for the backfill");
+    assert.deepEqual(h.texts(), [], "live messages wait for the backfill");
     alice.deliver(message("missed", ago(30 * MINUTE)));
     alice.backlogProcessed();
     await delay(50);
 
-    assert.deepEqual(h.texts(), ["live", "missed"]);
+    assert.deepEqual(h.texts(), ["missed", "live"]);
   }
+});
+
+void test("after a start, new messages do not overtake the ones received before", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge();
+  const alice = h.workers.get("alice")!;
+  alice.deliver(message("old1", ago(30 * MINUTE)), message("old2", ago(20 * MINUTE)));
+  alice.deliver(message("just before the start", ago(5_000)), message("new", ago(0)));
+  alice.backlogProcessed();
+  await until(() => h.started > 0, "first pass is sending");
+  alice.deliver(message("during the first pass", new Date()));
+  await until(() => h.texts().length === 5, "all sent");
+  assert.deepEqual(h.texts(), ["old1", "old2", "just before the start", "new", "during the first pass"]);
 });
 
 void test("observer and backfill racing on the same message send it once", async () => {
@@ -328,7 +342,7 @@ void test("without a signal the backfill runs after the timeout, and again once 
   alice.deliver(message("live", new Date()), message("late", ago(20 * MINUTE)));
   alice.backlogProcessed();
   await delay(50);
-  assert.deepEqual(h.texts(), ["early", "live", "late"]);
+  assert.deepEqual(h.texts(), ["early", "late", "live"]);
 });
 
 void test("a slow login does not delay another login", async () => {
@@ -370,7 +384,7 @@ void test("an unfinished or failed backfill keeps its anchor for the next start"
   const h = new Harness();
   await h.addLogin("alice", ago(60 * MINUTE));
 
-  // First start: a live message advances the event log, then the worker dies before the backlog.
+  // First start: a live message arrives, then the worker dies before the backlog.
   await h.startBridge();
   h.workers.get("alice")!.deliver(message("live", new Date()));
   await delay(20);
@@ -383,14 +397,14 @@ void test("an unfinished or failed backfill keeps its anchor for the next start"
   h.workers.get("alice")!.deliver(message("missed", ago(30 * MINUTE)), message("flaky", ago(20 * MINUTE)));
   h.workers.get("alice")!.backlogProcessed();
   await delay(50);
-  assert.deepEqual(h.texts(), ["live", "missed"]);
+  assert.deepEqual(h.texts(), ["missed", "live"]);
 
   // Third start: only the failed message is still outstanding.
   h.failing.clear();
   await h.startBridge();
   h.workers.get("alice")!.backlogProcessed();
   await delay(50);
-  assert.deepEqual(h.texts(), ["live", "missed", "flaky"]);
+  assert.deepEqual(h.texts(), ["missed", "live", "flaky"]);
 });
 
 void test("a long backlog is bridged completely, and one failing message does not hold up the rest", async () => {
@@ -966,6 +980,62 @@ void test("before something of the owner is sent, the missing messages of that c
   await Promise.all([catchUp(h), catchUp(h)]);
   assert.deepEqual(h.texts(), ["question"]);
   assert.equal(h.tried.length, 3);
+});
+
+/** The texts in Matrix at the moment when something of the owner can be sent. */
+const textsBeforeOwn = async (h: Harness) => {
+  await catchUp(h);
+  return h.texts();
+};
+
+void test("after a start, what the owner sends waits for the messages received before", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const early: Promise<string[]>[] = [];
+  h.beforeStart = ({ client }) => {
+    client.loadExistingIdentity = async () => {
+      early.push(textsBeforeOwn(h)); // the worker can report it before it is ready
+      return { profileDir: "/fake" };
+    };
+  };
+  const manager = await h.startBridge();
+  const answers = [...early, textsBeforeOwn(h)];
+  h.workers.get("alice")!.deliver(message("question", ago(30 * MINUTE)));
+  await manager.reconnectSession("@alice:localhost", "alice");
+  await delay(20);
+  assert.deepEqual(h.texts(), []);
+  h.workers.get("alice")!.backlogProcessed();
+  const sentBefore = await Promise.race([Promise.all(answers), delay(2_000, "timeout", { ref: false })]);
+  assert.deepEqual(sentBefore, [["question"], ["question"]], "also across a restart of the worker");
+});
+
+void test("what the owner sends waits for a limited time if the backlog is never processed", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const early: Promise<string[]>[] = [];
+  h.beforeStart = ({ client }) => {
+    client.loadExistingIdentity = async () => {
+      early.push(textsBeforeOwn(h));
+      return { profileDir: "/fake" };
+    };
+  };
+  await h.startBridge(1_000);
+  h.workers.get("alice")!.deliver(message("question", ago(30 * MINUTE)));
+  assert.deepEqual(await early[0], ["question"], "after the pass that does not wait any longer");
+  await h.stop();
+});
+
+void test("what the owner sends waits only once for a session that does not start", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  h.beforeStart = ({ client }) => {
+    client.loadExistingIdentity = async () => await Promise.reject(new Error("no connection"));
+  };
+  await h.startBridge(200);
+  const startedAt = Date.now();
+  for (let i = 0; i < 10; i++) await catchUp(h);
+  const waited = Date.now() - startedAt;
+  assert.ok(waited >= 200 && waited < 1_000, `${waited} ms`);
 });
 
 void test("what the owner sends does not wait for a message that Matrix refuses, or for a session that is gone", async () => {

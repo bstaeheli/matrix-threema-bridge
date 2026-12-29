@@ -211,13 +211,16 @@ it forks the compiled `dist/worker/worker.js`.
      `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
      `bridge_state` (`offline_backfill_since`) until nothing is missing, so neither live messages nor an
      interrupted pass can move it past messages that are still missing.
-  2. After `ready`, live messages are bridged immediately, one after the other in each chat. The parent
-     sends `waitForBacklog`; the child answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
-     only means *transmitted*, so the child also waits for the number of messages the server announced.
+  2. After `ready`, the parent sends `waitForBacklog`; the child answers once the phone's reflection backlog is
+     **processed**. Upstream's `ReflectionQueueDry` only means *transmitted*, so the child also waits for the
+     number of messages the server announced. Until the backlog is listed, live messages wait for a pass, so
+     that none overtakes an older one (#161). After that, they are bridged immediately, one after the other in
+     each chat.
   3. The first pass then bridges everything newer than the anchor that has no event mapping: `listBackfill`
      returns the ids of all candidates across conversations, oldest first, and `fetchBackfill` one
      message with its media, so there is no cap and no oversized IPC response. If the `waitForBacklog`
-     answer takes longer than 60 s, it bridges what is there and repeats the pass when it arrives.
+     answer takes longer than 60 s, it bridges what is there and repeats the pass when it arrives. Until then,
+     each live message starts a pass, for up to 10 min; then they are bridged immediately.
   4. If a message cannot be sent or fetched, live or in a pass, the anchor moves to just before the oldest
      such message, and the pass is repeated after 5 s, 10 s and so on up to 5 min. The anchor is deleted
      once nothing is missing. Until then, live messages are not sent directly, but start a pass (at most
@@ -522,7 +525,8 @@ Files from the owner's phone are added to the queue once they are downloaded, ho
 that fails is only logged.
 
 A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
-`ContactMessageDelivery.catchUp` tries the missing messages of that chat. If the homeserver does not take them
+`ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 70 s, also if the session
+does not start. Then it tries the missing messages of that chat. If the homeserver does not take them
 because it is unavailable, the own event waits in its queue, within the limits above. It does not wait for a message
 that Matrix refuses: the answer is then sent without the reply link, and the reaction is not sent.
 
