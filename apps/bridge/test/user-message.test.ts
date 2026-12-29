@@ -171,3 +171,32 @@ void test("errors of the runtime without a name of their own", () => {
   const noAccess = Object.assign(new Error("No access to the Threema profile /data/x"), { name: "ProfileAccessError" });
   assert.match(describeCommandFailure(noAccess), /^The command did not work\. The bridge cannot access your Threema/);
 });
+
+void test("errors of the runtime for which another try does not help say so", () => {
+  const text = (action: "message" | "reaction" | "edit", message: string) =>
+    describeFailure(action, new Error(message));
+  for (const message of [
+    "Conversation not found for contact: ECHOECHO",
+    "Conversation view model not found for contact: ECHOECHO",
+    "Group conversation view model not found: group-ECHOECHO-1"
+  ]) {
+    assert.match(text("message", message), /^Not sent to Threema\. Threema does not find this chat any more\./);
+  }
+  assert.match(
+    text("reaction", "Message not found for reaction: contact-ECHOECHO/12"),
+    /older than your current link\./
+  );
+  assert.match(
+    text("edit", "Message not found for edit: contact-ECHOECHO/12"),
+    /^Not changed in Threema\. .*older than/
+  );
+  assert.equal(
+    text("reaction", "Invalid emoji reaction: mxc://example.com/x"),
+    "Your reaction was not sent to Threema. Threema accepts only normal emojis as reactions."
+  );
+  // The file was sent, so the user must not send it again without a look.
+  assert.equal(
+    text("message", "Sent media message could not be located for contact: ECHOECHO"),
+    "The bridge got no confirmation from Threema. Check in the Threema app whether the message was sent."
+  );
+});

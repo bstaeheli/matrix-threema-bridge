@@ -50,11 +50,8 @@ export async function isRegistrationAccepted(options: RegistrationCheckOptions):
     );
     return false;
   }
-  if (
-    errcode === "M_FORBIDDEN" ||
-    errcode === "M_EXCLUSIVE" ||
-    (answer.status === 200 && typeof userId === "string" && userId !== botUserId)
-  ) {
+  // Not M_FORBIDDEN: Conduit also answers that as long as the bot is not registered, which happens after this check.
+  if (answer.status === 200 && typeof userId === "string" && userId !== botUserId) {
     logger.error(
       `The homeserver does not let the bridge use its bot user ${botUserId}. Its copy of registration.yaml does not ` +
         `fit homeserver.domain or appservice.sender_localpart. Register the current file with it and ${REGISTER_AGAIN}`

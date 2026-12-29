@@ -25,7 +25,14 @@ function databaseProblem(code: string | undefined, message: string): string {
   if (code === "28P01" || code === "28000") return `the user name or the password is wrong (${code})`;
   if (code === "3D000") return "this database does not exist (3D000)";
   if (code !== undefined && /^E[A-Z_]+$/.test(code)) return `${describeCode(code)} (${code})`;
-  return code === undefined ? message : `${message} (${code})`;
+  if (code === undefined) return message;
+  // The text of the server can contain the name of the user or the database.
+  const known: Record<string, string> = {
+    "57P03": "it is still starting or shutting down",
+    "53300": "it has too many connections",
+    "42501": "the user has no permission for this database"
+  };
+  return `${known[code] ?? "it refused the connection"} (${code})`;
 }
 
 /** Undefined if the error is not about the port of the bridge. */

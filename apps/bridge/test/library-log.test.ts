@@ -76,5 +76,7 @@ void test("only real problems of the Matrix library get into the log of the brid
   assert.deepEqual(describeError(bug), { err: bug }, "other errors keep their stack");
 
   new LibraryLogger("bridge").warn("Rejected an edit", { room: "!room:x" });
+  new LibraryLogger("bridge").error("Failed to handle ephemeral activity", new Error("the reason"));
+  assert.match(log.pop()!.text, /^Failed to handle ephemeral activity the reason/);
   assert.deepEqual(log.at(-1), { level: "warn", module: "bridge", text: 'Rejected an edit {"room":"!room:x"}' });
 });

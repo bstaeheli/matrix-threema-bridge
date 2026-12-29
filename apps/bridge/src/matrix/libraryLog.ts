@@ -20,10 +20,20 @@ export function forwardLibraryLog({ logger, secrets, isHomeserverReachable }: Li
     decodeStrings: false,
     write: (line: string, _encoding, done) => {
       done();
-      const entry = JSON.parse(line) as { level: string; module: string; message: string; args?: unknown[] };
+      const entry = JSON.parse(line) as {
+        level: string;
+        module: string;
+        message: string;
+        error?: string;
+        args?: unknown[];
+      };
       if (entry.level !== "WARN" && entry.level !== "ERROR") return;
       // The stack only shows the inside of the library.
-      let text = [entry.message, ...(entry.args ?? []).map((arg) => JSON.stringify(arg))]
+      let text = [
+        entry.message,
+        ...(entry.error === undefined ? [] : [entry.error]),
+        ...(entry.args ?? []).map((arg) => JSON.stringify(arg))
+      ]
         .join(" ")
         .replaceAll(/\n\s+at .*/g, "");
       // Without a Matrix error code there was no answer, and whenHomeserverReachable reports that once.

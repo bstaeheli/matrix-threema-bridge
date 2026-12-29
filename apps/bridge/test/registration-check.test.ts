@@ -69,11 +69,12 @@ void test("a refused as_token is reported in one line, and nothing else is tried
   });
 });
 
-for (const answer of [
-  [403, { errcode: "M_FORBIDDEN" }],
-  [400, { errcode: "M_EXCLUSIVE" }],
-  [200, { user_id: "@otherbot:example.com" }]
-] as const) {
+void test("a homeserver that does not know the bot yet is not reported (Conduit before the first registration)", async (t) => {
+  const { accepted, errors } = await check(t, { [WHOAMI]: [[403, { errcode: "M_FORBIDDEN" }]], [PING]: [[200, {}]] });
+  assert.deepEqual([accepted, errors], [true, []]);
+});
+
+for (const answer of [[200, { user_id: "@otherbot:example.com" }]] as const) {
   void test(`a bot user that the homeserver does not grant is reported: ${JSON.stringify(answer)}`, async (t) => {
     const { accepted, errors } = await check(t, { [WHOAMI]: [answer] });
     assert.equal(accepted, false);

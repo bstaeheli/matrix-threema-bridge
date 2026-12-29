@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import pino from "pino";
+import { openDatabase } from "../src/bootstrap.js";
+import type { BridgeConfig } from "../src/config.js";
 import { databaseConnectionError, listenError } from "../src/startup/StartupError.js";
 
 const bridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -194,13 +197,31 @@ void test("a database that cannot be used is reported in one line, without the U
   });
 });
 
+void test("a database port on which something else accepts connections does not block the start for ever", async (t) => {
+  const sockets: Socket[] = [];
+  const silent = createServer((socket) => void sockets.push(socket.on("error", () => {})));
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    silent.close();
+  });
+  const uri = `postgresql://user:secret@127.0.0.1:${(silent.address() as AddressInfo).port}/db`;
+  const config = { database: { type: "postgres", uri } } as BridgeConfig;
+  await assert.rejects(openDatabase(config, pino({ level: "silent" }), 50), {
+    name: "StartupError",
+    message: /^Cannot connect to the database \(database\.uri\): no answer in time\./
+  });
+});
+
 void test("other database answers and a port that is not free name the setting", async (t) => {
   const reason = (code: string, message = "secret-host") =>
     databaseConnectionError(Object.assign(new Error(message), { code })).message;
   assert.match(reason("28P01"), /the user name or the password is wrong/);
   assert.match(reason("3D000"), /this database does not exist/);
   assert.match(reason("ENOTFOUND"), /host name not found \(ENOTFOUND\)/);
-  assert.match(reason("57P03", "the database system is starting up"), /is starting up \(57P03\)/);
+  assert.match(reason("57P03"), /it is still starting or shutting down \(57P03\)/);
+  assert.match(reason("55000"), /it refused the connection \(55000\)/);
+  for (const code of ["57P03", "53300", "42501", "55000"]) assert.doesNotMatch(reason(code), /secret/);
 
   const other = createServer();
   await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));

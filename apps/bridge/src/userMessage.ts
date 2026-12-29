@@ -32,9 +32,15 @@ const REASONS: Readonly<Record<string, string>> = {
 /** Known errors without a name of their own. These come from the runtime and from upstream. */
 const REASONS_BY_MESSAGE: readonly (readonly [RegExp, string | undefined])[] = [
   [
-    /^(Contact|Group|Group conversation|Group conversation view model|Conversation) not found: /,
+    /^(Contact|Group|(Group conversation|Conversation)( view model)?) not found(:| for contact:) /,
     "Threema does not find this chat any more. Check in the Threema app whether it still exists."
   ],
+  [
+    /^Message not found for (reaction|edit): /,
+    "The bridge cannot find this message in Threema, for example because it is older than your current link. " +
+      "Please do this in the Threema app."
+  ],
+  [/^Invalid emoji reaction: /, "Threema accepts only normal emojis as reactions."],
   // Already written for the user.
   [/^In Threema, you can edit only your own messages/, undefined],
   [/^The file could not be loaded within [\d.]+ seconds\./, undefined]
@@ -62,6 +68,9 @@ export function describeFailure(action: keyof typeof ACTIONS, error: unknown): s
   // It may have arrived, so do not ask the user to repeat it.
   if (error instanceof Error && error.name === "WorkerInterruptedError") {
     return `Threema was just interrupted. Check in the Threema app ${check}.`;
+  }
+  if (error instanceof Error && /^Sent (group )?media message could not be located/.test(error.message)) {
+    return `The bridge got no confirmation from Threema. Check in the Threema app ${check}.`;
   }
   if (error instanceof Error && error.message.includes("outgoing delete message task for an inbound message")) {
     return "Removed only in Matrix. In Threema you can delete only your own messages for everyone.";

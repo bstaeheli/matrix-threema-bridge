@@ -7,6 +7,7 @@ import { databaseConnectionError, StartupError } from "./startup/StartupError.js
 import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
 import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
 import type { SqlExecutor } from "./storage/sql.js";
+import { withTimeout } from "./worker/ChildWorkerClient.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 
 export const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -34,7 +35,8 @@ export function hasArgument(name: string): boolean {
 
 export async function openDatabase(
   config: BridgeConfig,
-  logger: Logger
+  logger: Logger,
+  timeoutMs = 30_000
 ): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
   if (config.database.type === "sqlite") {
     try {
@@ -48,7 +50,8 @@ export async function openDatabase(
   }
   try {
     const database = await PostgresBridgeDatabase.connect({ connectionString: config.database.uri, logger });
-    await database.get("SELECT 1"); // the pool connects only when it is used
+    // The pool connects only when it is used. Something that is no database may never answer.
+    await withTimeout(database.get("SELECT 1"), timeoutMs, "no answer in time");
     return database;
   } catch (error) {
     throw databaseConnectionError(error);
