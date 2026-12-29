@@ -25,6 +25,9 @@ interface FakeRoom {
   readonly version: string;
   readonly joined: Set<string>;
   readonly invited?: Set<string>;
+  /** From version 12 on: may do everything, and is not listed in the power levels. */
+  readonly additionalCreators?: readonly string[];
+  readonly refusesPowerLevels?: boolean;
   powerLevels: { users: Record<string, number> } & Record<string, unknown>;
 }
 
@@ -65,7 +68,9 @@ class FakeHomeserver {
       getRoomStateContent: async (roomId, eventType) => {
         try {
           const room = inRoom(roomId, eventType);
-          return eventType === "m.room.create" ? { room_version: room.version } : room.powerLevels;
+          return eventType === "m.room.create"
+            ? { room_version: room.version, additional_creators: room.additionalCreators }
+            : room.powerLevels;
         } catch {
           return undefined;
         }
@@ -76,7 +81,9 @@ class FakeHomeserver {
           return;
         }
         const room = inRoom(roomId, eventType);
-        const power = Number(room.version) >= 12 ? Infinity : (room.powerLevels.users[userId] ?? 0);
+        const isCreator = room.additionalCreators?.includes(userId) === true;
+        const power = isCreator ? Infinity : (room.powerLevels.users[userId] ?? 0);
+        if (eventType === "m.room.power_levels" && room.refusesPowerLevels === true) throw new Error("M_FORBIDDEN");
         const newUsers = (content as { users?: Record<string, number> }).users ?? {};
         if (power < Math.max(50, ...Object.values(newUsers))) throw new Error("M_FORBIDDEN");
         if (eventType === "m.space.parent") {
@@ -123,13 +130,14 @@ async function runBackfill(homeserver: FakeHomeserver, portals: Record<string, s
   return logLines;
 }
 
-for (const { name, version, users } of [
+for (const { name, version, users, additionalCreators } of [
   { name: "the bot is admin", version: "10", users: { [MEMBER_GHOST]: 100, [OWNER]: 100, [BOT]: 100 } },
-  { name: "room version 12", version: "12", users: {} }
+  { name: "room version 12", version: "12", users: {}, additionalCreators: [OWNER, BOT] }
 ]) {
   void test(`own group, own ghost not in the room, ${name}: nobody outside the room asks, nothing changes`, async () => {
     const homeserver = new FakeHomeserver();
-    homeserver.rooms.set(ROOM, { version, joined: new Set([BOT, OWNER, MEMBER_GHOST]), powerLevels: { users } });
+    const joined = new Set([BOT, OWNER, MEMBER_GHOST]);
+    homeserver.rooms.set(ROOM, { version, joined, powerLevels: { users }, additionalCreators });
 
     const logLines = await runBackfill(homeserver, { [OWN_GROUP]: ROOM });
 
@@ -179,6 +187,40 @@ void test("old room: a bot that is only invited joins first and then becomes adm
 
   assert.deepEqual(homeserver.refused, []);
   assert.deepEqual(homeserver.powerLevelWrites, [`${MEMBER_GHOST} ${ROOM}`]);
+  assert.deepEqual(homeserver.spaceParents, [ROOM]);
+});
+
+for (const { name, room } of [
+  {
+    name: "room version 12 that the bot is no creator of",
+    room: { version: "12", additionalCreators: [OWNER], powerLevels: { users: {} } }
+  },
+  {
+    name: "the homeserver refuses the new power levels",
+    room: { version: "10", refusesPowerLevels: true, powerLevels: { users: { [MEMBER_GHOST]: 100 } } }
+  }
+]) {
+  void test(`${name}: nothing changes, and the log says that the bot has no admin rights`, async () => {
+    const homeserver = new FakeHomeserver();
+    homeserver.rooms.set(ROOM, { ...room, joined: new Set([BOT, OWNER, MEMBER_GHOST]) });
+
+    const logLines = await runBackfill(homeserver, { "contact-MEMBER01": ROOM });
+
+    assert.equal(logLines.length, 1);
+    assert.deepEqual(homeserver.powerLevelWrites, []);
+    assert.deepEqual(homeserver.spaceChildren, [ROOM]);
+  });
+}
+
+void test("room version 12: a bot that is no creator but has power level 100 is admin", async () => {
+  const homeserver = new FakeHomeserver();
+  homeserver.rooms.set(ROOM, {
+    version: "12",
+    joined: new Set([BOT, OWNER, MEMBER_GHOST]),
+    powerLevels: { users: { [BOT]: 100 } }
+  });
+
+  assert.deepEqual(await runBackfill(homeserver, { "contact-MEMBER01": ROOM }), []);
   assert.deepEqual(homeserver.spaceParents, [ROOM]);
 });
 
