@@ -99,6 +99,7 @@ message is a command only with the prefix. In a portal room, a message without i
   Your rooms and messages stay.
 - **"The file could not be loaded from your homeserver"**: the file was not sent to Threema. Send it again. If it
   keeps failing, ask your administrator: the homeserver does not give the file to the bridge.
+- **"The file is too large for Threema"**: nothing was sent. Threema takes files up to 100 MiB.
 - **"Threema was just interrupted"**: your message may have arrived all the same. Look in the Threema app before
   you send it again.
 - **"Something went wrong in the bridge"**: try again. If that does not help, tell your administrator when it

@@ -3,7 +3,7 @@ import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
 import type { BackfillMessageMedia, SentThreemaMessage, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
-import { toError } from "../userMessage.js";
+import { toError, UserFacingError } from "../userMessage.js";
 import { withTimeout } from "../worker/ChildWorkerClient.js";
 import {
   detectHeifType,
@@ -24,6 +24,11 @@ const DEFAULT_MEDIA_TIMEOUT_MS = 2 * 60_000;
  */
 const MAX_THUMBNAIL_EDGE = 800;
 const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+/**
+ * Threema's blob server takes 100 MiB, and the encryption adds 16 bytes. Only the UI of Threema Desktop checks that.
+ * A file whose upload fails stays first in the queue of the session, and nothing else is sent or received any more.
+ */
+const MAX_FILE_BYTES = 100 * 1024 * 1024 - 16;
 
 export interface MatrixTextMessageEvent {
   readonly eventId: string;
@@ -581,11 +586,13 @@ export class AppServiceTextMessageRouter {
       throw new MatrixMediaDownloadUnavailableError();
     }
 
+    assertFileFits(event.content.info?.size ?? 0); // saves the download, but the client may not tell the size
     const downloaded = await withTimeout(
       this.#downloadMatrixContent(event.content.url),
       this.#mediaTimeoutMs,
       `The file could not be loaded within ${this.#mediaTimeoutMs / 1000} seconds. It was not sent, please send it again.`
     );
+    assertFileFits(downloaded.data.length);
     const isImage = event.content.msgtype === "m.image";
     const imageType = isImage ? detectImageType(downloaded.data) : undefined;
     if (isImage && imageType === undefined && isClearlyNotAnImage(downloaded.data)) {
@@ -650,6 +657,12 @@ export class AppServiceTextMessageRouter {
       this.#logger?.warn({ eventId, reason }, "No Matrix thumbnail available, sending image without preview");
       return undefined;
     }
+  }
+}
+
+function assertFileFits(size: number): void {
+  if (size > MAX_FILE_BYTES) {
+    throw new UserFacingError("The file is too large for Threema (at most 100 MiB). Please send a smaller file.");
   }
 }
 

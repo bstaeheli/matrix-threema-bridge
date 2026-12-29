@@ -1038,6 +1038,7 @@ async function routeImage(options: {
   const clients = new FakeClientRegistry();
   const client = new FakeTextClient();
   const warnings: unknown[][] = [];
+  let downloads = 0;
   clients.addClient("@alice:localhost", "alice-login", client);
   await portals.createPortal({
     ownerMatrixUserId: "@alice:localhost",
@@ -1052,8 +1053,10 @@ async function routeImage(options: {
     portals,
     logger: { warn: (...args: unknown[]) => void warnings.push(args), info: () => {} },
     thumbnailTimeoutMs: 20,
-    downloadMatrixContent: () =>
-      Promise.resolve({ data: options.data, contentType: options.contentType ?? "application/octet-stream" }),
+    downloadMatrixContent: () => {
+      downloads += 1;
+      return Promise.resolve({ data: options.data, contentType: options.contentType ?? "application/octet-stream" });
+    },
     ...(options.thumbnail !== undefined && { downloadMatrixThumbnail: options.thumbnail })
   });
   const send = () =>
@@ -1063,7 +1066,7 @@ async function routeImage(options: {
       sender: "@alice:localhost",
       content: { msgtype: "m.image", body: "photo.jpg", url: "mxc://localhost/photo", ...options.content }
     });
-  return { send, client, warnings, media: () => client.sentMedia[0]?.media };
+  return { send, client, warnings, media: () => client.sentMedia[0]?.media, downloads: () => downloads };
 }
 
 void test("forwards thumbnail and dimensions with a Matrix image (#92)", async () => {
@@ -1189,4 +1192,23 @@ void test("still sends HEIC unchanged and does not request a thumbnail for it (#
     fileName: "IMG_1.HEIC",
     bytes: heicBytes
   });
+});
+
+void test("refuses a file that is too large for Threema before it gets into the queue", async () => {
+  const message = "The file is too large for Threema (at most 100 MiB). Please send a smaller file.";
+  const maxSize = 100 * 1024 * 1024 - 16; // the encryption adds 16 bytes
+  const refused = await routeImage({ data: Buffer.alloc(maxSize + 1), content: { msgtype: "m.file" } });
+  await assert.rejects(refused.send(), { name: "UserFacingError", message });
+  assert.equal(refused.media(), undefined);
+
+  const info = { size: maxSize };
+  const accepted = await routeImage({ data: Buffer.alloc(maxSize), content: { msgtype: "m.file", info } });
+  await accepted.send();
+  assert.equal(accepted.media()?.bytes.length, maxSize);
+});
+
+void test("a declared size saves the download of a file that is too large", async () => {
+  const image = await routeImage({ data: Buffer.alloc(1), content: { info: { size: 200 * 1024 * 1024 } } });
+  await assert.rejects(image.send(), /too large for Threema/);
+  assert.equal(image.downloads(), 0);
 });
