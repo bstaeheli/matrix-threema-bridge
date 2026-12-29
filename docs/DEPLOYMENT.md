@@ -42,14 +42,22 @@ The CI pipeline builds and pushes images on every release tag (see
 docker pull ghcr.io/bstaeheli/matrix-threema-bridge:latest   # or a pinned :X.Y.Z
 ```
 
+You don't need to clone the repository for this option.
+
 ### Option B — Build locally
 
-Uncomment the `build:` block of the `bridge` service in
-[`docker-compose.production.yml`](../docker-compose.production.yml), then:
+Clone the repository:
 
 ```bash
 git clone --recursive https://github.com/bstaeheli/matrix-threema-bridge.git
 cd matrix-threema-bridge
+```
+
+Do Step 2 in the clone, because Compose needs the values in `.env` for the build too. Then uncomment
+the `build:` block of the `bridge` service in
+[`docker-compose.production.yml`](../docker-compose.production.yml) and build:
+
+```bash
 docker compose -f docker-compose.production.yml build \
   --build-arg BRIDGE_VERSION="$(git describe --tags --always)"
 ```
@@ -59,12 +67,27 @@ This tags the locally built image with the same name the compose file runs, so
 
 ## Step 2: Configure
 
-Copy the example config and the env file, then edit both:
+Create a directory for the deployment and download the compose file and the two templates into it
+(new setups only: this overwrites an existing `.env` and `config.yaml`):
 
 ```bash
-mkdir -p config
-cp docker/config.production.yaml.example config/config.yaml
-cp .env.example .env
+mkdir -p matrix-threema-bridge/config && cd matrix-threema-bridge
+base=https://raw.githubusercontent.com/bstaeheli/matrix-threema-bridge/v0.7.1   # the release you run
+curl -fsSL "$base/docker-compose.production.yml" -o docker-compose.production.yml
+curl -fsSL "$base/.env.example" -o .env
+curl -fsSL "$base/docker/config.production.yaml.example" -o config/config.yaml
+```
+
+For Option B, skip the download and work in the clone: create `config/`, then copy
+`docker/config.production.yaml.example` to `config/config.yaml` and `.env.example` to `.env`.
+
+```text
+matrix-threema-bridge/            ← run all docker compose commands here
+├── docker-compose.production.yml
+├── .env
+└── config/
+    ├── config.yaml
+    └── registration.yaml         ← written by the bridge on first start (Step 4)
 ```
 
 Generate the secrets (`openssl rand -hex 32` each) and set them:
@@ -85,6 +108,17 @@ Then adjust in `config/config.yaml`, at minimum:
 | `database.uri`         | Postgres connection string. Host `postgres` is the bundled Postgres — only swap in your `POSTGRES_PASSWORD`. |
 | `threema.environment`  | `live` for real Threema (`sandbox` only for testing).                    |
 | `bridge.allowed_users` | Glob(s) for who may use the bridge, e.g. `@*:example.com`.               |
+
+Finally, give `config/` to the user of the container (uid 1000, or see
+[Running as a different user](#running-as-a-different-user)). Otherwise the bridge cannot write
+`registration.yaml` and restarts in a loop. `config.yaml` and `.env` contain secrets, so restrict their
+mode too (from then on, edit `config.yaml` with `sudo`):
+
+```bash
+sudo chown -R 1000:1000 config
+sudo chmod 600 config/config.yaml
+chmod 600 .env
+```
 
 ## Step 3: Networking — connect the bridge and your homeserver
 
@@ -123,14 +157,22 @@ docker compose -f docker-compose.production.yml up -d
 
 On first start the container's [`entrypoint.sh`](../docker/entrypoint.sh) runs the bridge's
 own `--generate-registration` and writes **`config/registration.yaml`** — the AppService
-registration file. You don't generate it by hand.
+registration file. You don't generate it by hand. Check that it is there, because `up -d` reports
+success even if the bridge could not write it:
+
+```bash
+sudo ls -l config/registration.yaml
+```
+
+If it is missing after a few seconds, see [Troubleshooting](#troubleshooting).
 
 ## Step 5: Register the AppService with your homeserver
 
 Make the generated `config/registration.yaml` known to your homeserver and reload it. For
 **Synapse**:
 
-1. Copy `config/registration.yaml` to the Synapse host (somewhere Synapse can read it).
+1. Copy `config/registration.yaml` to the Synapse host. Only the user that runs Synapse needs to be
+   able to read the copy.
 2. Add it to `homeserver.yaml`:
 
    ```yaml
@@ -141,11 +183,17 @@ Make the generated `config/registration.yaml` known to your homeserver and reloa
 3. Restart Synapse.
 
 For **Conduit / Continuwuity / Tuwunel** and other homeservers, follow their own appservice
-registration procedure with the same `registration.yaml`. The `as_token`/`hs_token` inside
-it must match the ones in your `config.yaml` (they will, since the bridge generated both).
+registration procedure with the same `registration.yaml`.
+
+The bridge fills `registration.yaml` from your `config.yaml`, but only when it creates the file. If you
+later change `homeserver.domain`, `bridge.features.read_receipts` or, under `appservice`, `address`,
+`as_token`, `hs_token`, `id` or `sender_localpart`, delete `config/registration.yaml`, restart the
+bridge, restrict the mode of the new file (see below) and register it with your homeserver again.
 
 > `registration.yaml` contains full impersonation credentials for the bridge — keep it
-> readable only by the bridge and your homeserver, never world-readable.
+> readable only by the bridge and your homeserver, never world-readable. The bridge creates it with
+> the default mode, so restrict it: `sudo chmod 600 config/registration.yaml`. If your homeserver
+> reads this file directly instead of a copy, use mode 640 and a group that the homeserver is in.
 
 ## Step 6: Verify
 
@@ -266,7 +314,48 @@ With a read-only root filesystem (`read_only: true`), also mount a tmpfs on `/tm
 
 - Threema profiles (key storage, per-user SQLite, blobs) live in the `bridge-profiles`
   Docker volume. **Back this up** — losing it means re-pairing every user.
-- PostgreSQL data lives in the `bridge-postgres` volume.
+- PostgreSQL data lives in the `bridge-postgres` volume. Back this up too.
+
+Docker prefixes the volume names with the project name, by default the name of the directory with the
+compose file, e.g. `matrix-threema-bridge_bridge-profiles`. `docker volume ls` lists them, and
+`docker volume inspect <name>` shows where they are on the host. If you rename the directory, Compose
+starts with new, empty volumes. **`docker compose down -v` deletes both volumes**; without `-v` they stay.
+
+### Using directories instead of volumes
+
+To keep the data next to the compose file, stop the containers and create the directories:
+
+```bash
+docker compose -f docker-compose.production.yml down   # without -v
+docker ps --filter name=matrix-threema-bridge          # must list no containers
+sudo mkdir profiles postgres
+sudo chown 1000:1000 profiles   # or the uid from `user:`; Postgres sets the owner of its directory
+```
+
+If the bridge has run before, copy the existing data. `-a` keeps the owners and modes:
+
+```bash
+project=matrix-threema-bridge   # your prefix from `docker volume ls`
+for name in profiles postgres; do
+  src=$(docker volume inspect -f '{{.Mountpoint}}' "${project}_bridge-$name") && [ -n "$src" ] &&
+    [ -d "$name" ] && old=$(sudo ls -A "$name") && [ -z "$old" ] &&
+    sudo cp -a "$src/." "$name/" && echo "copied: $name" || { echo "FAILED: $name"; break; }
+done
+```
+
+Continue only if it shows `copied:` for both. **If the bridge has already run from these directories,
+they hold your live data: do not delete them and do not copy again.** Otherwise fix the cause, delete
+the two new directories (never the volumes), create them again and repeat the copy.
+
+Then change the volume lines of the two services in the compose file and start again with `up -d`:
+
+```yaml
+- ./profiles:/data/profiles # bridge, was bridge-profiles:/data/profiles
+- ./postgres:/var/lib/postgresql/data # postgres, was bridge-postgres:/var/lib/postgresql/data
+```
+
+Keep the old volumes until you have checked that everything works. To go back, run `down`, restore the
+two volume lines and run `up -d`. Everything since the copy is then missing.
 
 ## Troubleshooting
 
@@ -274,6 +363,7 @@ With a read-only root filesystem (`read_only: true`), also mount a tmpfs on `/tm
 | -------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- |
 | "Cannot connect to homeserver"         | `homeserver.address` unreachable       | Check Step 3 networking; from the bridge container, the URL must resolve and respond.        |
 | Homeserver can't reach the bridge      | `appservice.address` wrong/unreachable | It must be reachable **from the homeserver**; on shared Docker networks use the container name. |
+| `config/registration.yaml` is missing  | `config/` not writable, or `config.yaml` missing or invalid | Check `docker logs matrix-threema-bridge`. `EACCES`: set the owner (end of Step 2). "Bridge config file not found": the file must be `config/config.yaml` next to the compose file. Then `docker restart matrix-threema-bridge`. |
 | "Registration not found" / not loaded  | Homeserver doesn't see the file        | Re-check Step 5 and reload/restart your homeserver.                                           |
 | Ghost users can't join rooms           | Token mismatch                         | `as_token`/`hs_token` must match in `config.yaml` and `registration.yaml`.                   |
 | Threema session lost after restart     | Profiles not persisted                 | Ensure the `bridge-profiles` volume is intact (see Persistence).                             |
