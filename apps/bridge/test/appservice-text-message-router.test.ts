@@ -1030,7 +1030,7 @@ async function routeImage(options: {
     clients,
     events: new InMemoryBridgeEventStore(),
     portals,
-    logger: { warn: (...args: unknown[]) => void warnings.push(args) },
+    logger: { warn: (...args: unknown[]) => void warnings.push(args), info: () => {} },
     thumbnailTimeoutMs: 20,
     downloadMatrixContent: () =>
       Promise.resolve({ data: options.data, contentType: options.contentType ?? "application/octet-stream" }),

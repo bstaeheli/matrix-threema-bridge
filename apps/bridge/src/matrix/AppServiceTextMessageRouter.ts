@@ -58,7 +58,7 @@ export interface AppServiceTextMessageRouterOptions {
   /** Fetches a preview from the homeserver. Images are sent without one when absent or failing. */
   readonly downloadMatrixThumbnail?: (mxcUrl: string, timeoutMs: number) => Promise<Buffer>;
   readonly thumbnailTimeoutMs?: number;
-  readonly logger?: { warn(context: object, message: string): void };
+  readonly logger?: { warn(context: object, message: string): void; info(context: object, message: string): void };
 }
 
 export interface RoutedMatrixTextMessage {
@@ -220,8 +220,14 @@ export class AppServiceTextMessageRouter {
       matrixEventId: eventId,
       threemaMessageId
     });
+    if (inserted) {
+      this.#logger?.info(
+        { loginId, tag: portal.threemaConversationId, threemaMessageId },
+        "Own Threema message came back from Matrix before it was stored; stored it now"
+      );
+      return true;
+    }
     return (
-      inserted ||
       (await this.#events.getThreemaMessageIdForMatrixEvent(ownerMatrixUserId, loginId, eventId)) === threemaMessageId
     );
   }
@@ -253,7 +259,7 @@ export class AppServiceTextMessageRouter {
       throw new MatrixEventOwnershipError(event.sender, portal.ownerMatrixUserId, event.roomId);
     }
 
-    // Atomically claim this Matrix event before sending. If the claim is not inserted, a prior
+    // Claim this Matrix event before sending. If the claim is not inserted, a prior
     // delivery already owns it (homeserver redelivery), or the event was mirrored from Threema (by an
     // older bridge version, without the marker for acceptMirrored): skip to avoid duplicate Threema sends.
     const { inserted } = await this.#events.recordEvent({

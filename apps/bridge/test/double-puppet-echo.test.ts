@@ -63,6 +63,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
     deleteMessage: sent
   } as unknown as ThreemaBridgeClient;
   const commands: string[] = [];
+  const infos: unknown[] = [];
   const bridge = (botUserId: string) =>
     new MatrixAppServiceRuntime({
       botUserId,
@@ -81,6 +82,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
         reactions,
         clients: { getClient: () => Promise.resolve(client) },
         downloadMatrixContent: () => Promise.resolve({ data: Buffer.from("%PDF-1.7"), contentType: "application/pdf" }),
+        logger: { warn: () => {}, info: (...args: unknown[]) => void infos.push(args) },
         ownThreemaIdentity: (loginId) => Promise.resolve(loginId === LOGIN ? OWN_IDENTITY : undefined)
       })
     });
@@ -139,7 +141,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
     await incoming.routeOwnMessage({ ...own, threemaMessageId, body, quotedThreemaMessageId });
     return timeline.at(-1)!;
   };
-  return { incoming, warnings, events, reactions, threema, commands, timeline, deliver, fromClient, phoneText };
+  return { incoming, warnings, infos, events, reactions, threema, commands, timeline, deliver, fromClient, phoneText };
 }
 
 const pdf = { type: "file", mimeType: "application/pdf", fileName: "a.pdf", bytes: Buffer.from("%PDF-1.7") } as const;
@@ -228,6 +230,17 @@ void test("a reaction that was recorded before a crash gets its event when the h
   await t.deliver(event);
   assert.equal((await t.reactions.findByContent(key))?.matrixReactionEventId, "$newer");
   assert.deepEqual(t.threema, []);
+});
+
+void test("a mapping that is stored for a returning event is logged once, without its text", async () => {
+  const t = await setup();
+  await t.deliver(await t.phoneText("1", "private"));
+  assert.deepEqual(t.infos, [
+    [
+      { loginId: LOGIN, tag: CONVERSATION, threemaMessageId: "1" },
+      "Own Threema message came back from Matrix before it was stored; stored it now"
+    ]
+  ]);
 });
 
 void test("an own message that cannot be mirrored is logged, without its text", async () => {

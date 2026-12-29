@@ -36,7 +36,9 @@ export class SqlBridgeEventStore implements BridgeEventStore {
   public async recordEvent(input: RecordBridgeEventInput): Promise<{ readonly inserted: boolean }> {
     const insertVerb = this.#dialect === "postgres" ? "INSERT INTO events" : "INSERT OR IGNORE INTO events";
     const onConflict = this.#dialect === "postgres" ? " ON CONFLICT DO NOTHING" : "";
-    // In the same statement, because the mapping of a mirrored event can be stored at any moment.
+    // In the same statement, to leave no gap after a separate lookup. PostgreSQL still does not see a mapping
+    // that another connection stores at the same moment. That is harmless: events with the marker of this
+    // bridge are recognized before the claim (AppServiceTextMessageRouter.acceptMirrored).
     const isOutbound = input.direction === "matrix-to-threema" && input.matrixEventId !== undefined;
     const unlessMirrored = isOutbound
       ? ` WHERE NOT EXISTS (
