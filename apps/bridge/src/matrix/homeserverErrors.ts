@@ -23,9 +23,13 @@ export function wasRefused(err: unknown): boolean {
 
 /** For the log. If only the connection failed, the stack of the Matrix library says nothing more. */
 export function describeError(err: unknown): { readonly err: unknown } | { readonly reason: string } {
-  const { code, name, message } = (err ?? {}) as Partial<NodeJS.ErrnoException>;
+  const { code, name, message, errors } = (err ?? {}) as Partial<NodeJS.ErrnoException & AggregateError>;
   const { status = 0 } = responseOf(err);
-  if (typeof code === "string" && /^(E[A-Z]+|EAI_AGAIN|UND_ERR_\w+)$/.test(code)) return { reason: code };
+  if (typeof code === "string" && /^(E[A-Z]+|EAI_AGAIN|UND_ERR_\w+)$/.test(code)) {
+    // The address tells the homeserver from the database. If a name has several, only the parts have a message.
+    const text = message || (errors?.[0] as Error | undefined)?.message || code;
+    return { reason: text.includes(code) ? text : `${code}: ${text}` };
+  }
   if (name === "HomeserverUnavailableError" && message !== undefined) return { reason: message };
   if (status >= 500 || !(err instanceof Error)) return { reason: toError(err).message };
   return { err };

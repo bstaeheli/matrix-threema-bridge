@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { AppServiceRegistration, Bridge, Logger as LibraryLogger } from "matrix-appservice-bridge";
 import { describeError } from "../src/matrix/homeserverErrors.js";
 import { forwardLibraryLog } from "../src/matrix/libraryLog.js";
+import { PostgresBridgeDatabase } from "../src/storage/PostgresBridgeDatabase.js";
 
 void test("only real problems of the Matrix library get into the log of the bridge", async (t) => {
   const log: { level: string; module: string; text: string }[] = [];
@@ -71,7 +72,13 @@ void test("only real problems of the Matrix library get into the log of the brid
   const refused = await request(0, "");
   assert.match(refused, /ECONNREFUSED/);
   assert.doesNotMatch(refused, /\n\s+at /, "without the stack of the library");
-  assert.deepEqual(describeError(thrown), { reason: "ECONNREFUSED" });
+  assert.match((describeError(thrown) as { reason: string }).reason, /^connect ECONNREFUSED \S+:\d+$/);
+  const parts = [new Error("connect ECONNREFUSED ::1:5432"), new Error("connect ECONNREFUSED 127.0.0.1:5432")];
+  const both = Object.assign(new AggregateError(parts), { code: "ECONNREFUSED" });
+  assert.deepEqual(describeError(both), { reason: "connect ECONNREFUSED ::1:5432" });
+  const closed = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+  assert.deepEqual(describeError(closed), { reason: "UND_ERR_SOCKET: other side closed" });
+  assert.deepEqual(describeError({ code: "ECONNRESET" }), { reason: "ECONNRESET" });
   const bug = new TypeError("x is undefined");
   assert.deepEqual(describeError(bug), { err: bug }, "other errors keep their stack");
 
@@ -79,4 +86,15 @@ void test("only real problems of the Matrix library get into the log of the brid
   new LibraryLogger("bridge").error("Failed to handle ephemeral activity", new Error("the reason"));
   assert.match(log.pop()!.text, /^Failed to handle ephemeral activity the reason/);
   assert.deepEqual(log.at(-1), { level: "warn", module: "bridge", text: 'Rejected an edit {"room":"!room:x"}' });
+});
+
+void test("a database that is away is named by its address only", async () => {
+  for (const host of ["127.0.0.1", "localhost"]) {
+    const connectionString = `postgresql://someuser:somepassword@${host}:1/somedatabase`;
+    const database = await PostgresBridgeDatabase.connect({ connectionString });
+    const error: unknown = await database.get("SELECT 1").catch((err: unknown) => err);
+    await database.close();
+    assert.match((describeError(error) as { reason: string }).reason, /^connect ECONNREFUSED \S+:1$/);
+    assert.doesNotMatch(JSON.stringify(describeError(error)), /some/);
+  }
 });
