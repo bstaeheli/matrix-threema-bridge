@@ -243,3 +243,9 @@ void test("an event that fails is logged, and is no unhandled rejection", async 
   ]);
   assert.deepEqual(unhandled, []);
 });
+
+void test("the homeserver can ping the bridge before the gate opens, but only with the hs_token", async (t) => {
+  const { request } = await listen(t, new TransactionGate());
+  assert.equal(await request("/_matrix/app/v1/ping", { method: "POST" }), 200);
+  assert.equal(await request("/_matrix/app/v1/ping", { method: "POST", headers: { authorization: "Bearer x" } }), 403);
+});

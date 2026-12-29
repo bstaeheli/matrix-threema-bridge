@@ -43,7 +43,7 @@ export async function whenHomeserverReachable(options: HomeserverCheckOptions): 
   })();
 }
 
-/** Why there is no answer from the homeserver. Undefined if there is one, whatever its status. */
+/** Why there is no answer from the homeserver. Undefined if there is one, unless a proxy gives it instead. */
 async function connectionProblem(url: URL, timeoutMs: number): Promise<string | undefined> {
   try {
     const response = await fetch(`${url.href.replace(/\/$/, "")}/_matrix/client/versions`, {
@@ -51,7 +51,8 @@ async function connectionProblem(url: URL, timeoutMs: number): Promise<string | 
       signal: AbortSignal.timeout(timeoutMs)
     });
     await response.body?.cancel();
-    return undefined;
+    const { status } = response;
+    return status >= 502 && status <= 504 ? `HTTP ${status}, probably from a proxy in front of it` : undefined;
   } catch (error) {
     if ((error as Error).name === "TimeoutError") return "no answer in time";
     const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
@@ -61,7 +62,7 @@ async function connectionProblem(url: URL, timeoutMs: number): Promise<string | 
   }
 }
 
-function describeCode(code: string): string {
+export function describeCode(code: string): string {
   if (code === "ECONNREFUSED") return "connection refused";
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "host name not found";
   if (/TIMEDOUT|TIMEOUT/.test(code)) return "no answer in time";

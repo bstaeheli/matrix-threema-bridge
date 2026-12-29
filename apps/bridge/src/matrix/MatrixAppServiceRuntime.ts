@@ -117,6 +117,9 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly getEvent?: (roomId: string, eventId: string) => Promise<{ readonly type: string; readonly sender: string }>;
 }
 
+/** Anybody can invite the bot, so the log must not grow without limit. */
+const MAX_DECLINED_INVITERS = 1_000;
+
 export class MatrixAppServiceRuntime {
   readonly #botUserId: string;
   readonly #isAllowedUser: (matrixUserId: string) => boolean | Promise<boolean>;
@@ -129,6 +132,8 @@ export class MatrixAppServiceRuntime {
   readonly #logger: Pick<Logger, "warn"> | undefined;
   /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
   readonly #readReceiptIntervals = new Map<string, ReadReceiptInterval>();
+  /** Whose invitations were declined, to log it only once for each user. */
+  readonly #declinedInviters = new Set<string>();
   readonly #isMirroredReadReceipt: (matrixUserId: string, eventId: string) => boolean;
   readonly #getEvent: MatrixAppServiceRuntimeOptions["getEvent"];
   readonly #queue = new RoomEventQueue();
@@ -169,6 +174,10 @@ export class MatrixAppServiceRuntime {
 
     // Decline invites from users not allowed to use the bridge — never sit in their rooms.
     if (!(await this.#isAllowedUser(params.inviter))) {
+      if (!this.#declinedInviters.has(params.inviter) && this.#declinedInviters.size < MAX_DECLINED_INVITERS) {
+        this.#declinedInviters.add(params.inviter);
+        this.#logger?.warn({}, `Declined an invitation from ${params.inviter}: not in bridge.allowed_users.`);
+      }
       await mgmt.leaveRoom(params.roomId).catch(() => {});
       return;
     }

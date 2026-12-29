@@ -117,22 +117,40 @@ const configSchema = z.object({
 export type BridgeConfig = z.infer<typeof configSchema>;
 
 /** The errors and warnings of the parser quote the file, which contains tokens and passwords. */
-function parseYaml(content: string): unknown {
+export function parseYaml(content: string, file = "config file"): unknown {
   try {
     return parse(content, { logLevel: "error" });
   } catch (error) {
     const start = error instanceof YAMLParseError ? error.linePos?.[0] : undefined;
     const position = start === undefined ? "" : ` (line ${start.line}, column ${start.col})`;
     // eslint-disable-next-line preserve-caught-error -- the cause would be logged with the quote
-    throw new Error(`The config file is not valid YAML${position}.`);
+    throw new Error(`The ${file} is not valid YAML${position}.`);
   }
 }
 
-export async function loadConfig(configPath: string): Promise<BridgeConfig> {
+/** Paths of the keys in the config file that the schema does not know, for example because they are misspelled. */
+function unknownKeys(raw: object, known: object, path = ""): string[] {
+  return Object.entries(raw).flatMap(([key, value]: [string, unknown]) => {
+    if (!Object.hasOwn(known, key)) return [`${path}${key}`];
+    const knownValue = (known as Record<string, unknown>)[key];
+    return isObject(value) && isObject(knownValue) ? unknownKeys(value, knownValue, `${path}${key}.`) : [];
+  });
+}
+
+function isObject(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export async function loadConfig(
+  configPath: string,
+  onUnknownKeys: (paths: readonly string[]) => void = () => {}
+): Promise<BridgeConfig> {
   const rawConfig = await readFile(configPath, "utf8");
   const parsedConfig = parseYaml(rawConfig);
 
   const config = configSchema.parse(parsedConfig);
+  const unknown = unknownKeys(parsedConfig as object, config);
+  if (unknown.length > 0) onUnknownKeys(unknown);
 
   // Allow env vars to override specific config values (useful for Docker deployments).
   if (process.env.BRIDGE_DB_URI) {

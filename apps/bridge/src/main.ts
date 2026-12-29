@@ -13,7 +13,7 @@ import {
   hasArgument,
   openDatabase
 } from "./bootstrap.js";
-import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
+import { createMatrixAppServiceRegistrationYaml, loadRegistration } from "./matrix/MatrixAppServiceRegistration.js";
 import {
   isBridgeGhostUser,
   MatrixAppServiceMessenger,
@@ -50,6 +50,8 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
+import { checkBridgeReachable, isRegistrationAccepted } from "./startup/registrationCheck.js";
+import { listenError, StartupError } from "./startup/StartupError.js";
 import { backfillPortalsIntoSpaces, ensureManagementRoomsForRunning } from "./startup/backfill.js";
 
 async function main(): Promise<void> {
@@ -57,7 +59,11 @@ async function main(): Promise<void> {
   const bootstrapLogger = createLogger();
 
   try {
-    const config = await loadConfig(configPath);
+    const config = await loadConfig(configPath, (keys) => {
+      bootstrapLogger.warn(
+        `Unknown keys in the config, check the spelling: ${keys.join(", ")}. The bridge ignores them.`
+      );
+    });
     const logger = createLogger(config.logging.level);
 
     // --generate-registration: write AppService registration YAML and exit
@@ -91,6 +97,13 @@ async function main(): Promise<void> {
       },
       "Matrix-Threema bridge starting"
     );
+
+    if ((config.bridge.allowed_users ?? []).length === 0) {
+      logger.warn(
+        "bridge.allowed_users is missing or empty in the config, so nobody may use the bridge. " +
+          `Add Matrix users, for example "@*:${config.homeserver.domain}", and restart the bridge.`
+      );
+    }
 
     // --- Key-storage password (fail-fast) ---
     // This secret encrypts every user's Threema key storage at rest. An empty
@@ -466,11 +479,11 @@ async function main(): Promise<void> {
     });
 
     // --- Start AppService Bridge ---
-    const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
+    const registration = await loadRegistration(path.resolve(workspaceRoot, config.appservice.registration));
 
     const membershipCache = new MembershipCache();
     bridgeInstance = await runMatrixAppServiceBridge({
-      registration: registrationPath,
+      registration,
       homeserverUrl: config.homeserver.address,
       domain: config.homeserver.domain,
       runtime,
@@ -481,6 +494,8 @@ async function main(): Promise<void> {
       membershipCache,
       transactionGate,
       logger
+    }).catch((error: unknown) => {
+      throw listenError(error, config.appservice) ?? error;
     });
 
     logger.info(
@@ -506,6 +521,15 @@ async function main(): Promise<void> {
       inContainer: process.env.BRIDGE_PREBUILT_RUNTIME === "1",
       logger,
       run: async () => {
+        const check = {
+          homeserverUrl: config.homeserver.address,
+          homeserverDomain: config.homeserver.domain,
+          registration,
+          botUserId,
+          logger
+        };
+        if (!(await isRegistrationAccepted(check))) return;
+        void checkBridgeReachable(check);
         await prewarmMembershipCache({
           bridgeInstance: startedBridge,
           membershipCache,
@@ -571,6 +595,11 @@ async function main(): Promise<void> {
       bootstrapLogger.error({ issues: error.issues, configPath }, "Bridge config validation failed");
       process.exitCode = 1;
       return;
+    }
+
+    if (error instanceof StartupError) {
+      bootstrapLogger.error(error.message);
+      process.exit(1);
     }
 
     const hint =

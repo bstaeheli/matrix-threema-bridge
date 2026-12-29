@@ -173,6 +173,12 @@ export async function runMatrixAppServiceBridge(
   await bridge.run(options.port, undefined, options.hostname);
   options.transactionGate?.guard(bridge.appService); // no request can come in before this line
   bridgeRef = bridge;
+  // The homeserver calls this if the bridge asks it to, see checkBridgeReachable. A wrong hs_token gets a 403.
+  bridge.addAppServicePath({
+    method: "POST",
+    path: "/_matrix/app/v1/ping",
+    handler: (_request, response) => void response.status(200).json({})
+  });
 
   // Ensure the bot user exists in Synapse
   await bridge.getIntent().ensureRegistered();

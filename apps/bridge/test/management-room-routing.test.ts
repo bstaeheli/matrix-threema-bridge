@@ -65,15 +65,17 @@ async function setup() {
     roomName: "Threema Bridge",
     welcomeText: "Welcome."
   });
+  const warnings: string[] = [];
   const runtime = new MatrixAppServiceRuntime({
     botUserId: BOT,
     isAllowedUser: (id) => id === OWNER,
     isGhostUser: (id) => id.startsWith("@threema_"),
     managementCommands: {} as ManagementCommandHandler,
+    logger: { warn: (_fields: unknown, text?: string) => void warnings.push(text ?? "") },
     outgoingText: {} as AppServiceTextMessageRouter,
     managementRooms
   });
-  return { runtime, rooms, messenger, logins };
+  return { runtime, rooms, messenger, logins, warnings };
 }
 
 void test("bot invited to an encrypted room → declines and provisions an unencrypted room", async () => {
@@ -113,6 +115,20 @@ void test("bot invited by a non-allowed user → declines, never provisions", as
   assert.deepEqual(rooms.leaveCalls, ["!spam:localhost"]);
   assert.equal(rooms.createCalls.length, 0);
   assert.equal((await logins.getUserLogin(LOGIN))?.managementRoomId, undefined);
+});
+
+void test("a declined invitation is logged once for each user", async () => {
+  const { runtime, rooms, warnings } = await setup();
+  for (const inviter of [STRANGER, STRANGER, "@other:localhost", STRANGER]) {
+    await runtime.handleBotInvite({ roomId: "!spam:localhost", inviter, isEncryptedHint: false });
+  }
+  assert.equal(rooms.leaveCalls.length, 4);
+  assert.deepEqual(warnings, [
+    `Declined an invitation from ${STRANGER}: not in bridge.allowed_users.`,
+    "Declined an invitation from @other:localhost: not in bridge.allowed_users."
+  ]);
+  await runtime.handleBotInvite({ roomId: "!chat:localhost", inviter: OWNER, isEncryptedHint: false });
+  assert.equal(warnings.length, 2);
 });
 
 void test("encryption in a portal (has ghost members) is left untouched", async () => {

@@ -51,7 +51,7 @@ bridge:
   displayname_template: "{{.Name}} (Threema)"
   command_prefix: "!threema"
   # List of allowed Matrix user IDs (glob patterns supported).
-  # If omitted, all users on the homeserver are allowed.
+  # If omitted or empty, nobody may use the bridge.
   allowed_users:
     - "@*:localhost"
   management_room_text:
