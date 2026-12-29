@@ -72,7 +72,7 @@ Create a directory for the deployment and download the compose file and the two 
 
 ```bash
 mkdir -p matrix-threema-bridge/config && cd matrix-threema-bridge
-base=https://raw.githubusercontent.com/bstaeheli/matrix-threema-bridge/v0.7.1   # the release you run
+base=https://raw.githubusercontent.com/bstaeheli/matrix-threema-bridge/v0.7.2   # the release you run
 curl -fsSL "$base/docker-compose.production.yml" -o docker-compose.production.yml
 curl -fsSL "$base/.env.example" -o .env
 curl -fsSL "$base/docker/config.production.yaml.example" -o config/config.yaml
