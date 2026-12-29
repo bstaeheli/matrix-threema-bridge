@@ -289,13 +289,28 @@ export class ManagementCommandHandler {
       await this.#onPairingComplete(event.sender);
     } catch (error) {
       this.#logger?.error({ err: error, matrixUserId: event.sender }, "Could not start the session after the pairing");
-      await this.#messenger.sendNotice(
-        event.roomId,
-        `❌ Your Threema account is linked, but the session did not start. Send \`${this.#commandPrefix} status\` to see why.`
-      );
+      await this.#reportFailedStart(event);
       return;
     }
     await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
+  }
+
+  /** The pairing itself worked, so the user must not think that they have to repeat it. */
+  async #reportFailedStart({ roomId, sender }: ManagementCommandEvent): Promise<void> {
+    const command = `\`${this.#commandPrefix} status\``;
+    let text = `❌ Your Threema account is linked, but the session did not start. Send ${command} to see why.`;
+    try {
+      const status = await this.#statusForUser(sender);
+      if (status === undefined) return; // unpaired meanwhile
+      if (status.reconnecting === true) {
+        text =
+          "✅ Your Threema account is linked. The session did not start at the first attempt, and the bridge tries it " +
+          `again on its own. You do not have to pair again. Send ${command} to see when it is connected.`;
+      }
+    } catch (error) {
+      this.#logger?.error({ err: error, matrixUserId: sender }, "Could not read the status after the pairing");
+    }
+    await this.#messenger.sendNotice(roomId, text);
   }
 
   async #sendPairingState(roomId: string, state: PairingState): Promise<void> {

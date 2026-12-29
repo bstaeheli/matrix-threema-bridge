@@ -82,6 +82,8 @@ message is a command only with the prefix. In a portal room, a message without i
 
 ## If something does not work
 
+- **"Your Threema session is still starting"**: this message was not sent. Send it again once `!threema status` says
+  "Connected".
 - **"Your Threema session is not active"**: the bridge is not connected to Threema for you at the moment, so
   nothing was sent. Send `!threema status`. It says whether the bridge is reconnecting by itself (then wait a
   moment and send your message again), or what you have to do.

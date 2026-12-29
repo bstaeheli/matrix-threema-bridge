@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   ManagementCommandHandler,
+  type ManagementUserStatus,
   type ManagementImageMessage,
   type ManagementMessenger
 } from "../src/management/ManagementCommandHandler.js";
@@ -445,16 +446,30 @@ void test("pairing failures without a state of the pairing", async () => {
 });
 
 void test("a session that does not start after the pairing is not reported as a failed pairing", async () => {
-  const messenger = new RecordingMessenger();
-  const handler = new ManagementCommandHandler({
-    clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
-    commandPrefix: "!bridge",
-    messenger,
-    onPairingComplete: () => Promise.reject(new Error("ChildWorkerClient: worker for loginId=1 exited"))
-  });
-  await handler.handle({ body: "!bridge pair", roomId: "!admin:localhost", sender: "@alice:localhost" });
-  assert.equal(
-    messenger.notices.at(-1)?.body,
+  const noticesAfterPairing = async (statusForUser: () => Promise<ManagementUserStatus | undefined>) => {
+    const messenger = new RecordingMessenger();
+    const handler = new ManagementCommandHandler({
+      clientForUser: () => Promise.resolve(new FakeThreemaBridgeClient()),
+      commandPrefix: "!bridge",
+      messenger,
+      statusForUser,
+      onPairingComplete: () => Promise.reject(new Error("ChildWorkerClient: worker for loginId=1 exited"))
+    });
+    await handler.handle({ body: "!bridge pair", roomId: "!admin:localhost", sender: "@alice:localhost" });
+    const bodies = messenger.notices.map(({ body }) => body);
+    assert.doesNotMatch(bodies.join(), /pairing failed|successful|loginId/i);
+    return bodies.filter((body) => body.includes("linked"));
+  };
+  const stopped = { loginStatus: "paired", sessionStatus: "error" } as const;
+
+  assert.deepEqual(await noticesAfterPairing(() => Promise.resolve({ ...stopped, reconnecting: true })), [
+    "✅ Your Threema account is linked. The session did not start at the first attempt, and the bridge tries it again " +
+      "on its own. You do not have to pair again. Send `!bridge status` to see when it is connected."
+  ]);
+  const notStarted = [
     "❌ Your Threema account is linked, but the session did not start. Send `!bridge status` to see why."
-  );
+  ];
+  assert.deepEqual(await noticesAfterPairing(() => Promise.resolve(stopped)), notStarted);
+  assert.deepEqual(await noticesAfterPairing(() => Promise.reject(new Error("database gone"))), notStarted);
+  assert.deepEqual(await noticesAfterPairing(() => Promise.resolve(undefined)), [], "unpaired during the start");
 });

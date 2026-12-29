@@ -246,6 +246,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // Set when a child is running.
   #child: ChildHandle | undefined = undefined;
   #endpoint: RpcEndpoint | undefined = undefined;
+  /** True once the child has loaded the session. Until then it can only be ended. */
+  #ready = false;
   // True once we have initiated a deliberate disconnect, so the child `exit`
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
@@ -371,6 +373,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
                 ownThreemaIdentity: event.ownThreemaIdentity,
                 disconnect: () => this.disconnect()
               };
+              this.#ready = true;
               settleResolve(identity);
               break;
             }
@@ -484,7 +487,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public sendTextMessage(options: SendTextMessageOptions): Promise<SentThreemaMessage> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -496,7 +499,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public sendMediaMessage(options: SendMediaMessageOptions): Promise<SentThreemaMessage> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -508,7 +511,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public sendReaction(options: SendReactionOptions): Promise<void> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -516,7 +519,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   public editMessage(options: EditMessageOptions): Promise<void> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -524,7 +527,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   public deleteMessage(options: DeleteMessageOptions): Promise<void> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -532,7 +535,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   public markRead(options: MarkReadOptions): Promise<void> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -544,7 +547,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public waitForBacklogProcessed(): Promise<void> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -552,7 +555,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   public listBackfillCandidates(sinceMs: number): Promise<BackfillCandidateList> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -560,7 +563,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   public fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult> {
-    const endpoint = this.#endpoint;
+    const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
@@ -814,14 +817,18 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   #notLoadedError(): Error {
     // Shown to the user in the room of the message that could not be sent.
+    const status = `\`${this.#commandPrefix} status\``;
     return new UserFacingError(
-      `Your Threema session is not active. Send \`${this.#commandPrefix} status\` to see why.`
+      this.#child === undefined
+        ? `Your Threema session is not active. Send ${status} to see why.`
+        : `Your Threema session is still starting. Please try this again once ${status} says "Connected".`
     );
   }
 
   #clearChildState(): void {
     this.#child = undefined;
     this.#endpoint = undefined;
+    this.#ready = false;
   }
 
   #teardownChild(): void {

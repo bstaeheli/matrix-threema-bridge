@@ -980,3 +980,28 @@ void test("listBackfillCandidates and fetchBackfillMessage reject without a sess
   await assert.rejects(client.listBackfillCandidates(0), /session is not active/);
   await assert.rejects(client.fetchBackfillMessage("contact-ECHOECHO", "1"), /session is not active/);
 });
+
+void test("nothing is sent to a worker that is still loading, and it can be ended", async () => {
+  const { client, fakeChild } = makeClient();
+  fakeChild.exitOnSigterm = true;
+  const loaded = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  const starting = {
+    name: "UserFacingError",
+    message: 'Your Threema session is still starting. Please try this again once `!threema status` says "Connected".'
+  };
+  const conversationId = "contact-TESTID01";
+  await assert.rejects(client.sendTextMessage({ conversationId, text: "early" }), starting);
+  await assert.rejects(client.markRead({ conversationId }), starting);
+  assert.deepEqual(fakeChild.sentMessages, []);
+
+  const rejected = assert.rejects(loaded, /exited before becoming ready/);
+  const ended = client.disconnect();
+  assert.deepEqual(
+    fakeChild.sentMessages.map((message) => (message as { type?: string }).type),
+    ["disconnect"]
+  );
+  fakeChild.replyOk(lastSentId(fakeChild), undefined);
+  await ended;
+  await rejected;
+  await assert.rejects(client.sendTextMessage({ conversationId, text: "late" }), /session is not active/);
+});
