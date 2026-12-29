@@ -36,6 +36,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   readonly #onSessionStarting: BridgeSessionManagerOptions["onSessionStarting"];
   readonly #logger: BridgeSessionManagerOptions["logger"];
   readonly #sessions = new Map<string, UserBridgeSession>();
+  /** Set by {@link stopAllSessions}: no session starts any more. */
+  #stopping = false;
 
   public constructor(options: BridgeSessionManagerOptions) {
     this.#logins = options.logins;
@@ -144,7 +146,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return startedSessions;
   }
 
+  /** For the end of the bridge: also keeps {@link startStoredSessions} and others from starting more. */
   public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
+    this.#stopping = true;
     const snapshots: UserBridgeSessionSnapshot[] = [];
     // All at once, so their waiting times do not add up; stop() below then has nothing left to await.
     await Promise.all(
@@ -239,7 +243,9 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     const session = this.#getOrCreateSession(login);
     await session.beforeStop?.(); // starting a running session again replaces its work
     const onStarted = await this.#onSessionStarting?.(login);
-    await session.start(await this.#keyStoragePasswordForLogin(login));
+    const password = await this.#keyStoragePasswordForLogin(login);
+    if (this.#stopping) throw new Error("The bridge is stopping");
+    await session.start(password);
     session.beforeStop = onStarted?.(session.client);
     await this.#persistOwnIdentity(login, session).catch(() => {});
     return session.snapshot();

@@ -3,15 +3,18 @@ import process from "node:process";
 import type { Logger } from "pino";
 import type { BridgeInstance } from "../matrix/createDeferredIntentProvider.js";
 import type { MatrixAppServiceRuntime } from "../matrix/MatrixAppServiceRuntime.js";
+import type { TransactionGate } from "../matrix/TransactionGate.js";
 import type { BridgeSessionManager } from "./BridgeSessionManager.js";
 import type { OwnEventQueue } from "./OwnEventQueue.js";
 import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
 import { GracefulShutdown } from "./GracefulShutdown.js";
 
+/** Call this before the listener and the first session start. */
 export function registerShutdownHandlers(deps: {
   logger: Logger;
   bootstrapLogger: Logger;
   getBridgeInstance: () => BridgeInstance | undefined;
+  transactionGate: Pick<TransactionGate, "close">;
   runtime: Pick<MatrixAppServiceRuntime, "cancelDelayedReadReceipts">;
   database: { close(): void | Promise<void> };
   sessionManager: BridgeSessionManager;
@@ -23,6 +26,7 @@ export function registerShutdownHandlers(deps: {
     logger,
     bootstrapLogger,
     getBridgeInstance,
+    transactionGate,
     runtime,
     database,
     sessionManager,
@@ -60,6 +64,7 @@ export function registerShutdownHandlers(deps: {
   shutdown.addTask({
     name: "close-matrix-listener",
     run: async () => {
+      transactionGate.close(); // the listener waits for open requests
       await getBridgeInstance()?.close();
     }
   });

@@ -28,6 +28,7 @@ import { createDeferredIntentProvider } from "./matrix/createDeferredIntentProvi
 import type { BridgeInstance } from "./matrix/createDeferredIntentProvider.js";
 import { ManagementCommandHandler } from "./management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "./matrix/AppServiceTextMessageRouter.js";
+import { TransactionGate } from "./matrix/TransactionGate.js";
 import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
@@ -439,6 +440,22 @@ async function main(): Promise<void> {
       logger.warn({ err: error }, "Failed to prebuild runtime artifact; workers will build per-process");
     }
 
+    // --- Graceful shutdown, handling of unexpected errors ---
+    // Before the listener and the sessions, so that it also covers their start.
+    const transactionGate = new TransactionGate();
+    registerShutdownHandlers({
+      logger,
+      bootstrapLogger,
+      getBridgeInstance: () => bridgeInstance,
+      transactionGate,
+      runtime,
+      database,
+      sessionManager,
+      reconnectSupervisor,
+      ownEvents,
+      runtimeArtifactDir: () => runtimeArtifactDir
+    });
+
     // --- Start AppService Bridge ---
     const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
 
@@ -452,7 +469,8 @@ async function main(): Promise<void> {
       hostname: config.appservice.hostname,
       isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId,
       botUserId,
-      membershipCache
+      membershipCache,
+      transactionGate
     });
 
     logger.info(
@@ -491,7 +509,14 @@ async function main(): Promise<void> {
 
     // --- Restore stored sessions ---
     // Each session start also kicks off that login's offline-message backfill (onSessionStarting).
+    const storedLogins = (await userLoginStore.listUserLogins()).filter((login) => login.status === "paired");
+    logger.info(
+      { count: storedLogins.length },
+      "Loading the stored Threema sessions, accepting Matrix events afterwards"
+    );
     const restoredSessions = await sessionManager.startStoredSessions();
+    if (!transactionGate.open()) return; // the bridge is stopping
+    logger.info("Accepting Matrix events");
     const running = restoredSessions.filter((s) => s.sessionStatus === "running");
     const failed = restoredSessions.filter((s) => s.sessionStatus === "error");
     if (running.length > 0) {
@@ -527,19 +552,6 @@ async function main(): Promise<void> {
       void ensureManagementRoomsForRunning({ session, managementRoomManager, logger }).catch(() => {});
     }
 
-    // --- Graceful shutdown ---
-    registerShutdownHandlers({
-      logger,
-      bootstrapLogger,
-      getBridgeInstance: () => bridgeInstance,
-      runtime,
-      database,
-      sessionManager,
-      reconnectSupervisor,
-      ownEvents,
-      runtimeArtifactDir: () => runtimeArtifactDir
-    });
-
     logger.info("Matrix-Threema bridge is running");
   } catch (error) {
     const { code, path: errorPath } = error as NodeJS.ErrnoException;
@@ -558,7 +570,8 @@ async function main(): Promise<void> {
     const hint =
       code === "EACCES" ? `: no permission${describeProcessUser()}, check the owner of the path in the error` : "";
     bootstrapLogger.error({ err: error }, `Bridge startup failed${hint}`);
-    process.exitCode = 1;
+    // Not only the exit code: a listener that already runs would refuse the homeserver's events for good.
+    process.exit(1);
   }
 }
 
