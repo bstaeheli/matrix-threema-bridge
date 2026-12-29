@@ -80,29 +80,68 @@ pnpm run start:bridge -- --generate-registration
 `pnpm build:bridge` and `pnpm test:bridge` must both be green before a change is considered
 done.
 
+## Start and stop the dev bridge
+
+`dev/scripts/dev-bridge.sh status|stop|start|restart [checkout]` controls a bridge that runs directly on the
+host. It finds the bridge through its port, sends SIGTERM to the main process (a signal to the `pnpm dev:bridge`
+parent does not stop it) and waits until the workers and the port are gone. `start` returns when all stored
+sessions are connected, and prints the log file.
+
+With the path of a git worktree, the bridge runs the code of that worktree with the dev setup of the main
+checkout: `start` links `.env` and the two config files, and uses the vendor tree of the main checkout. It
+refuses if the worktree expects another `vendor/threema-desktop` commit.
+
+```sh
+pnpm install --frozen-lockfile                         # once in the worktree
+dev/scripts/dev-bridge.sh restart /path/to/worktree
+pnpm live-smoke                                        # tests the running bridge, from any checkout
+dev/scripts/dev-bridge.sh restart /path/to/main/checkout
+```
+
+A worktree with a new schema migration changes the shared dev database for good. Older code then runs against
+the newer schema.
+
 ## Live smoke test
 
 `pnpm live-smoke` drives two paired dev logins, `@testuser:localhost` (Alice) and
-`@testuser2:localhost` (Bob), through the Matrix client API. It checks that text, reply, reaction,
-read receipt, edit, delete and media sent by one arrive through Threema in the other's portal. The
-dev bridge must be running, and each user needs a 1:1 portal with the other.
+`@testuser2:localhost` (Bob), through the Matrix client API, and checks that each action of one arrives
+through Threema in the other's portal. The dev bridge must be running, and each user needs a 1:1 portal with
+the other. A run takes about 10 seconds, with `--restart` about 30.
 
 **Use dedicated test identities only.** The messages go through the live Threema servers.
+
+| Scenario                                          | Covered                                                                                 |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Text both ways, reply, reaction add and withdraw  | always                                                                                  |
+| Read receipt, edit, delete, image, file           | always                                                                                  |
+| Isolation                                         | always: no run event in another room of either user, none from a wrong sender, none twice |
+| Group message both ways                           | only with `LIVE_SMOKE_GROUP`, else `SKIP`                                               |
+| Restart persistence                               | only with `--restart`, else `SKIP`: restarts the bridge, then replies to older messages  |
+| Pairing, actions on the phone (double puppeting)  | manual, they need a phone                                                               |
 
 | Variable                                                     | Meaning                                                             |
 | ------------------------------------------------------------ | ------------------------------------------------------------------- |
 | `LIVE_SMOKE_ALICE_THREEMA_ID`, `LIVE_SMOKE_BOB_THREEMA_ID`   | Threema IDs of the two test identities (required)                   |
-| `LIVE_SMOKE_ALICE_TOKEN`, `LIVE_SMOKE_BOB_TOKEN`             | Matrix access tokens; take precedence over the passwords            |
-| `LIVE_SMOKE_ALICE_PASSWORD`, `LIVE_SMOKE_BOB_PASSWORD`       | Matrix passwords, required if no token is set                       |
+| `LIVE_SMOKE_ALICE_PASSWORD`, `LIVE_SMOKE_BOB_PASSWORD`       | Matrix passwords, required for the first run                        |
+| `LIVE_SMOKE_ALICE_TOKEN`, `LIVE_SMOKE_BOB_TOKEN`             | Matrix access tokens, used instead of password and saved session    |
+| `LIVE_SMOKE_SESSION_FILE`                                    | Saved sessions (default `~/.local/state/matrix-threema-bridge/live-smoke.json`) |
+| `LIVE_SMOKE_GROUP`                                           | `threema_conversation_id` of a group for the group scenario         |
 | `LIVE_SMOKE_HS`                                              | Homeserver URL (default `http://localhost:8008`)                    |
 | `LIVE_SMOKE_DB`                                              | Bridge PostgreSQL URL (default: the dev database on `localhost`)    |
 | `LIVE_SMOKE_TIMEOUT_MS`                                      | Wait per expected event (default `30000`)                           |
 
-With passwords, every run logs in both users and logs them out at the end. Synapse rate-limits
-logins, so repeated runs can fail with `429 M_LIMIT_EXCEEDED`: wait and retry, or use access
-tokens. Never commit tokens or passwords.
+The first run logs in with the passwords and saves the two access tokens outside the repository, readable
+only by you (mode 600). Later runs need no password and do not hit Synapse's login rate limit. If a login is
+rate-limited, the script waits as long as Synapse asks. To end the sessions, sign out the device
+`live-smoke` of both users and delete the file. Keep the variables in the git-ignored `.envrc`; never commit
+tokens or passwords.
 
-The exit code is `0` if all scenarios pass, `1` if one fails and `2` if the setup fails.
+`LIVE_SMOKE_GROUP` must be a group that one of the two test identities created and that has no other
+members. The script refuses any other group, because its messages would reach real people.
+Both users need a portal for it. A portal is created by the first message from the other one, so after
+creating the group on a phone, send one message from each side.
+
+The exit code is `0` if no scenario fails, `1` if one fails and `2` if the setup fails.
 
 ## Upstream Threema Desktop dependencies
 
