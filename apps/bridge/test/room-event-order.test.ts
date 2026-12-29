@@ -86,6 +86,7 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
   /** File name to the time its download takes. */
   const downloadMs = new Map<string, number>();
   const events = new Map<string, MatrixAppServiceMessageEvent>();
+  const mappings = new InMemoryBridgeEventStore();
   const runtime = new MatrixAppServiceRuntime({
     botUserId: BOT,
     isGhostUser: (id) => id.startsWith("@threema_"),
@@ -114,7 +115,7 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
     }),
     outgoingText: new AppServiceTextMessageRouter({
       portals,
-      events: new InMemoryBridgeEventStore(),
+      events: mappings,
       clients: { getClient: async () => client },
       downloadMatrixContent: async (url) => {
         await delay(downloadMs.get(url) ?? 0, undefined, { ref: false });
@@ -154,7 +155,7 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
   const react = (target: string, key: string) =>
     deliver("m.reaction", { relatesTo: { rel_type: "m.annotation", event_id: target, key } });
   const redact = (target: string) => deliver("m.room.redaction", {}, { redacts: target });
-  return { runtime, sent, notices, threema, events, deliver, text, file, edit, react, redact };
+  return { runtime, sent, notices, threema, events, mappings, deliver, text, file, edit, react, redact };
 }
 
 type Delivered = { readonly done: Promise<unknown> };
@@ -254,6 +255,49 @@ void test("a failed deletion is only reported for the user's own messages", asyn
   await all(deleted, redact(deleted.eventId));
   assert.equal(notices.length, 1, "the contact never got it");
   assert.deepEqual(sent, []);
+});
+
+void test("a deletion reaches Threema although the message was delivered without its content", async () => {
+  const { runtime, sent, notices, mappings, deliver, text, redact } = await setup();
+  // Written on the phone and mirrored, but deleted before the homeserver delivered it back.
+  const mirrored = deliver("m.room.message", {});
+  await mappings.recordEvent({
+    ownerMatrixUserId: ALICE,
+    loginId: ALICE,
+    direction: "threema-to-matrix",
+    matrixEventId: mirrored.eventId,
+    threemaMessageId: "777"
+  });
+  await all(mirrored, redact(mirrored.eventId));
+  assert.deepEqual(sent, ["delete 777"]);
+
+  // Sent to Threema, then deleted before the homeserver delivered it a second time.
+  const { eventId, done } = text("original");
+  await done;
+  await runtime.handleMatrixEvent({ eventId, roomId: ROOM, sender: ALICE, type: "m.room.message", content: {} });
+  await all(redact(eventId));
+  assert.deepEqual(sent, ["delete 777", "original", "delete 1"]);
+  assert.deepEqual(notices, []);
+});
+
+void test("no notice for a message that was written, edited and deleted during a downtime", async () => {
+  const { sent, notices, deliver, edit, redact } = await setup();
+  const deleted = deliver("m.room.message", {});
+  await all(deleted, edit(deleted.eventId, "edited"), redact(deleted.eventId));
+  assert.deepEqual([sent, notices], [[], []]);
+});
+
+void test("an edit whose new text starts with the command prefix waits for its message and is no command", async () => {
+  const { sent, notices, deliver, text } = await setup();
+  const original = text("original");
+  const body = "!threema help"; // without the usual "* "
+  const edit = (event_id?: string) =>
+    deliver("m.room.message", { msgtype: "m.text", body, relatesTo: { rel_type: "m.replace", event_id } });
+  await all(original, edit(original.eventId));
+  assert.deepEqual(sent, ["original", `edit 1: ${body}`]);
+  await all(edit()); // malformed
+  assert.deepEqual(sent, ["original", `edit 1: ${body}`, body]);
+  assert.deepEqual(notices, []);
 });
 
 void test("without a connection to Threema, an edit or deletion does not hold up the next messages", async () => {
