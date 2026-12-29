@@ -128,20 +128,31 @@ function threemaId(name: string) {
   return id;
 }
 
-async function portalRoom(owner: string, conversation: string) {
+async function query(sql: string, params: string[]): Promise<Record<string, string>[]> {
   const pg = createRequire(new URL("../../apps/bridge/package.json", import.meta.url))("pg");
   const client = new pg.Client({ connectionString: DB });
   await client.connect();
   try {
-    const { rows } = await client.query(
-      "SELECT matrix_room_id FROM portals WHERE owner_matrix_user_id = $1 AND threema_conversation_id = $2",
-      [owner, conversation]
-    );
-    if (rows.length !== 1) throw new Error(`no portal of ${owner} for ${conversation}`);
-    return rows[0].matrix_room_id as string;
+    return (await client.query(sql, params)).rows;
   } finally {
     await client.end();
   }
+}
+
+async function portalRoom(owner: string, conversation: string) {
+  const rows = await query(
+    "SELECT matrix_room_id FROM portals WHERE owner_matrix_user_id = $1 AND threema_conversation_id = $2",
+    [owner, conversation]
+  );
+  if (rows.length !== 1) throw new Error(`no portal of ${owner} for ${conversation}`);
+  return rows[0].matrix_room_id;
+}
+
+// The other user sends to this ID, so a wrong one could be a real person.
+async function assertOwnId(name: string, mxid: string, threemaId: string) {
+  const rows = await query("SELECT own_threema_identity FROM user_logins WHERE owner_matrix_user_id = $1", [mxid]);
+  if (rows.length !== 1 || rows[0].own_threema_identity !== threemaId)
+    throw new Error(`LIVE_SMOKE_${name.toUpperCase()}_THREEMA_ID is not the Threema ID that ${mxid} is linked to`);
 }
 
 async function sync(u: User, timeout: number) {
@@ -249,6 +260,8 @@ async function main() {
     receipts: []
   });
   const [aliceId, bobId] = [threemaId("Alice"), threemaId("Bob")];
+  await assertOwnId("Alice", "@testuser:localhost", aliceId);
+  await assertOwnId("Bob", "@testuser2:localhost", bobId);
   const a = await mk("Alice", "@testuser:localhost", aliceId, bobId);
   const b = await mk("Bob", "@testuser2:localhost", bobId, aliceId);
   await Promise.all([sync(a, 0), sync(b, 0)]);

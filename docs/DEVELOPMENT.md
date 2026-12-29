@@ -91,7 +91,9 @@ sessions are connected, and prints the log file.
 With the path of a git worktree, the bridge runs the code of that worktree with the dev setup of the main
 checkout: `start` links `.env` and the two config files, and uses the vendor tree of the worktree if it has one,
 else that of the main checkout. It refuses if the worktree uses or expects another `vendor/threema-desktop` commit
-than the main checkout has, because that version could migrate the shared Threema profiles for good.
+than the main checkout has, or a vendor tree with changed files, because these could migrate the shared Threema
+profiles for good. This protects worktrees only: a separate clone is not compared with your main checkout, so do not
+use the config of the main checkout there.
 
 ```sh
 pnpm install --frozen-lockfile                         # once in the worktree
@@ -137,7 +139,8 @@ rate-limited, the script waits as long as Synapse asks. To end the sessions, sig
 `live-smoke` of both users and delete the file. Keep the variables in the git-ignored `.envrc`; never commit
 tokens or passwords.
 
-The script sends only to the 1:1 chats of the two test identities. It cannot see Threema's own member list of a
+The script sends only to the 1:1 chats of the two test identities, and stops if an ID is not the one that the user is
+linked to. It cannot see Threema's own member list of a
 group, so a message to a group could reach real people. Test groups by hand, in a group whose members you know.
 
 The exit code is `0` if no scenario fails, `1` if one fails and `2` if the setup fails.

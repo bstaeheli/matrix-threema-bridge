@@ -89,15 +89,15 @@ main_checkout() { git -C "$1" worktree list --porcelain | sed -n '1s/^worktree /
 vendor_commit() {
   local vendor="$1/vendor/threema-desktop"
   [[ "$(git -C "$vendor" rev-parse --show-toplevel 2>/dev/null)" == "$(realpath "$vendor")" ]] ||
-    die "cannot read the version of $vendor"
+    die "cannot read the version of $vendor. Delete that directory, or replace it with 'git submodule update --init'."
   git -C "$vendor" rev-parse HEAD
 }
 
 # Sets UPSTREAM_ROOT to the checkout whose vendor tree the bridge will use: its own, else that of the main checkout.
-# Refuses another upstream version than in the main checkout: it could migrate the shared Threema profiles, which
-# cannot be undone.
+# Refuses another upstream version than in the main checkout, and changed files: they could migrate the shared Threema
+# profiles, which cannot be undone.
 check_vendor() {
-  local dir main expected actual
+  local dir main expected actual changes
   dir="$(cd "$1" && git rev-parse --show-toplevel)"
   main="$(main_checkout "$dir")"
   expected="$(vendor_commit "$main")"
@@ -110,6 +110,10 @@ check_vendor() {
   fi
   [[ "$actual" == "$expected" ]] ||
     die "$dir uses vendor/threema-desktop at $actual, but $main has $expected. The bridge was not started."
+  # The bridge itself leaves build output in the vendor tree.
+  changes="$(git -C "$UPSTREAM_ROOT/vendor/threema-desktop" status --porcelain -- . ':(exclude,glob)**/.matrix-threema-bridge-*/**')"
+  [[ -z "$changes" ]] ||
+    die "$UPSTREAM_ROOT/vendor/threema-desktop has changed files. The bridge was not started."$'\n'"$changes"
 }
 
 start() {

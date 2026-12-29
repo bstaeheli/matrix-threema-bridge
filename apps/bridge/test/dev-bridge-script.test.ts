@@ -87,6 +87,9 @@ function withCheckouts(
 void test("dev-bridge.sh uses the vendor tree of the worktree if it has the version of the main checkout", () => {
   withCheckouts(({ worktree, versions, cloneVendor, devBridge }) => {
     cloneVendor(worktree, versions[0]);
+    const buildOutput = path.join(worktree, vendorPath, "apps", "desktop", ".matrix-threema-bridge-runtime-prebuilt");
+    mkdirSync(buildOutput, { recursive: true });
+    writeFileSync(path.join(buildOutput, "runtime.mjs"), "");
     assert.equal(devBridge("start", worktree).startedWith, worktree);
   });
 });
@@ -111,6 +114,10 @@ void test("dev-bridge.sh refuses a vendor tree of another version before it chan
 
     cloneVendor(worktree, versions[1]);
     assertRefused(new RegExp(`at ${versions[1]}, but .* has ${versions[0]}`));
+
+    cloneVendor(worktree, versions[0]);
+    writeFileSync(path.join(worktree, vendorPath, "new-migration.sql"), "");
+    assertRefused(/has changed files.*\n.*new-migration\.sql/);
 
     // The version cannot be read, although git would answer with the commit of the worktree.
     rmSync(path.join(worktree, vendorPath, ".git"), { recursive: true });
