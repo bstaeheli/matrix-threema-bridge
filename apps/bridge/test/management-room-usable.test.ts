@@ -5,9 +5,11 @@ import { MatrixAppServiceRoomService } from "../src/matrix/MatrixAppServiceRunti
 
 const bot = "@bot:localhost";
 
-function roomService(readState: (type: string, key: string) => unknown) {
+function roomService(readState: (type: string, key: string) => unknown, left: string[] = []) {
   const intent = {
     ensureRegistered: () => Promise.resolve(),
+    createRoom: () => Promise.resolve({ room_id: "!check:localhost" }),
+    leave: (roomId: string) => Promise.resolve(left.push(roomId)),
     botSdkIntent: {
       underlyingClient: {
         getRoomStateEvent: async (_room: string, type: string, key: string) =>
@@ -38,4 +40,25 @@ void test("a management room is not usable if the bot or the owner is not in it"
   assert.equal(await left("nobody", ""), true);
   assert.equal(await left(bot, "M_FORBIDDEN"), false);
   assert.equal(await left("@alice:localhost", "M_NOT_FOUND"), false);
+});
+
+void test("an encrypted management room is usable only if the caller accepts that", async () => {
+  const rooms = roomService((type) => (type === "m.room.encryption" ? { algorithm: "x" } : { membership: "join" }));
+  assert.equal(await rooms.isManagementRoomUsable("!mgmt:localhost", "@alice:localhost"), false);
+  assert.equal(await rooms.isManagementRoomUsable("!mgmt:localhost", "@alice:localhost", true), true);
+});
+
+void test("an empty room, which the bot leaves again, shows whether the homeserver encrypts new rooms", async () => {
+  const left: string[] = [];
+  const encrypting = roomService(() => ({ algorithm: "m.megolm.v1.aes-sha2" }), left);
+  assert.equal(await encrypting.encryptsNewRooms(), true);
+  const plain = roomService(() => {
+    throw Object.assign(matrixError("M_NOT_FOUND"), { statusCode: 404 });
+  }, left);
+  assert.equal(await plain.encryptsNewRooms(), false);
+  const away = roomService(() => {
+    throw new Error("connect ECONNREFUSED");
+  }, left);
+  await assert.rejects(away.encryptsNewRooms(), /not reachable|ECONNREFUSED/);
+  assert.deepEqual(left, Array(3).fill("!check:localhost"));
 });

@@ -22,6 +22,7 @@ class FakeManagementRoomService implements ManagementRoomService {
   public leaveCalls: string[] = [];
   public joinCalls: string[] = [];
   public encrypted = new Set<string>();
+  public newRoomsAreEncrypted = false;
   public members = new Map<string, readonly string[]>();
   #next = 0;
   public async createManagementRoom(o: { name: string; ownerMatrixUserId: string }): Promise<string> {
@@ -33,6 +34,9 @@ class FakeManagementRoomService implements ManagementRoomService {
   }
   public async isRoomEncrypted(roomId: string): Promise<boolean> {
     return this.encrypted.has(roomId);
+  }
+  public async encryptsNewRooms(): Promise<boolean> {
+    return this.newRoomsAreEncrypted;
   }
   public async leaveRoom(roomId: string): Promise<void> {
     this.leaveCalls.push(roomId);
@@ -58,23 +62,25 @@ async function setup() {
   await logins.createUserLogin({ ownerMatrixUserId: OWNER, loginId: LOGIN });
   const rooms = new FakeManagementRoomService();
   const messenger = new RecordingMessenger();
+  const warnings: string[] = [];
+  const logger = { warn: (_fields: unknown, text?: string) => void warnings.push(text ?? "") };
   const managementRooms = new ManagementRoomManager({
     logins,
     rooms,
     messenger,
     resolveDefaultLoginId: async () => LOGIN,
     roomName: "Threema Bridge",
-    welcomeText: "Welcome."
+    welcomeText: "Welcome.",
+    logger
   });
-  const warnings: string[] = [];
   const runtime = new MatrixAppServiceRuntime({
     bridgeState: new InMemoryBridgeStateStore(),
     botUserId: BOT,
     isAllowedUser: (id) => id === OWNER,
     isGhostUser: (id) => id.startsWith("@threema_"),
     managementCommands: {} as ManagementCommandHandler,
-    logger: { warn: (_fields: unknown, text?: string) => void warnings.push(text ?? "") },
-    outgoingText: {} as AppServiceTextMessageRouter,
+    logger,
+    outgoingText: { getPortal: async () => undefined } as unknown as AppServiceTextMessageRouter,
     managementRooms
   });
   return { runtime, rooms, messenger, logins, warnings };
@@ -133,7 +139,7 @@ void test("a declined invitation is logged once for each user", async () => {
   assert.equal(warnings.length, 2);
 });
 
-void test("encryption in a portal (has ghost members) is left untouched", async () => {
+void test("encryption in a former portal (has ghost members) is left untouched", async () => {
   const { runtime, rooms } = await setup();
   rooms.members.set("!portal:localhost", [BOT, OWNER, GHOST]);
   await runtime.handleRoomEncryption({ roomId: "!portal:localhost" });
@@ -150,6 +156,15 @@ void test("encryption in a bot+owner room → leaves and re-provisions for the o
   assert.deepEqual(rooms.leaveCalls, ["!mgmt:localhost"]);
   assert.equal(rooms.createCalls.length, 1);
   assert.ok((await logins.getUserLogin(LOGIN))?.managementRoomId);
+});
+
+void test("if the homeserver encrypts every new room, a new one is no way out", async () => {
+  const { runtime, rooms, warnings } = await setup();
+  rooms.newRoomsAreEncrypted = true;
+  rooms.members.set("!mgmt:localhost", [BOT, OWNER]);
+  for (let i = 0; i < 2; i++) await runtime.handleRoomEncryption({ roomId: "!mgmt:localhost" });
+  assert.deepEqual([rooms.leaveCalls, rooms.createCalls], [[], []]);
+  assert.equal(warnings.length, 1);
 });
 
 void test("encryption in a bot + non-allowed user room → leaves but does not provision", async () => {

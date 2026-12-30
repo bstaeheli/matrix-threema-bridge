@@ -15,16 +15,25 @@ class FakeManagementRoomService implements ManagementRoomService {
   public leaveCalls: string[] = [];
   public joinCalls: string[] = [];
   public usable = new Map<string, boolean>();
+  public checks = 0;
+  /** Whether the homeserver encrypts new rooms by itself. */
+  public encryptsAll = false;
   public encrypted = new Set<string>();
   public members = new Map<string, readonly string[]>();
   #nextRoomId = 0;
 
   public async createManagementRoom(options: { name: string; ownerMatrixUserId: string }): Promise<string> {
     this.createCalls.push(options);
-    return `!mgmt${this.#nextRoomId++}:localhost`;
+    const roomId = `!mgmt${this.#nextRoomId++}:localhost`;
+    if (this.encryptsAll) this.encrypted.add(roomId);
+    return roomId;
   }
-  public async isManagementRoomUsable(roomId: string): Promise<boolean> {
-    return this.usable.get(roomId) ?? false;
+  public async isManagementRoomUsable(roomId: string, _owner: string, evenIfEncrypted = false): Promise<boolean> {
+    return this.usable.get(roomId) ?? (this.encrypted.has(roomId) && evenIfEncrypted);
+  }
+  public async encryptsNewRooms(): Promise<boolean> {
+    this.checks++;
+    return this.encryptsAll;
   }
   public async isRoomEncrypted(roomId: string): Promise<boolean> {
     return this.encrypted.has(roomId);
@@ -157,4 +166,44 @@ void test("adoptManagementRoom records a new room once and welcomes, but is a no
 
   assert.equal((await logins.getUserLogin(LOGIN))?.managementRoomId, "!chat:localhost");
   assert.equal(messenger.notices.length, 1, "welcome only sent the first time");
+});
+
+void test("if the homeserver encrypts every new room, a user gets one management room, which says so", async () => {
+  const logins = await seedLogin();
+  const rooms = new FakeManagementRoomService();
+  rooms.encryptsAll = true;
+  const messenger = new RecordingMessenger();
+  const ensure = async (manager: ManagementRoomManager) =>
+    await manager.ensureManagementRoom({ ownerMatrixUserId: OWNER, loginId: LOGIN });
+  const manager = makeManager(logins, rooms, messenger);
+  const roomId = await ensure(manager);
+  for (let i = 0; i < 3; i++) assert.equal(await ensure(manager), roomId);
+  assert.equal(rooms.checks, 1);
+  assert.equal(await ensure(makeManager(logins, rooms, messenger)), roomId, "also after a restart of the bridge");
+  assert.equal(rooms.createCalls.length, 1);
+  assert.deepEqual(messenger.notices, [
+    { roomId, body: WELCOME },
+    {
+      roomId,
+      body:
+        "Your homeserver encrypts all new rooms by itself, also this one. So the bridge cannot read what you write " +
+        "here, and commands do not work. Please tell the administrator of your homeserver to turn this off and then " +
+        "to restart the bridge."
+    }
+  ]);
+
+  // The administrator turned it off and restarted the bridge.
+  rooms.encryptsAll = false;
+  assert.notEqual(await ensure(makeManager(logins, rooms, messenger)), roomId);
+  assert.equal(rooms.createCalls.length, 2);
+  assert.equal(messenger.notices.length, 3, "only the welcome");
+});
+
+void test("a management room that the bot or the owner left is replaced also if new rooms are encrypted", async () => {
+  const logins = await seedLogin("!left:localhost");
+  const rooms = new FakeManagementRoomService();
+  rooms.encryptsAll = true;
+  rooms.usable.set("!left:localhost", false);
+  const manager = makeManager(logins, rooms, new RecordingMessenger());
+  assert.notEqual(await manager.ensureManagementRoom({ ownerMatrixUserId: OWNER }), "!left:localhost");
 });

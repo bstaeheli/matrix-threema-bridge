@@ -21,6 +21,9 @@ plus its own PostgreSQL.
 - An existing Matrix homeserver that you can:
   - register an **AppService** with (drop in a registration file and reload), and
   - reach over HTTP from the bridge, and which can reach the bridge back.
+- The homeserver must not encrypt new rooms by itself, because the bridge cannot read encrypted rooms. In Synapse,
+  `encryption_enabled_by_default_for_room_type` must be `off` (the default), and the bridge cannot make an exception
+  for its rooms. After a change, restart Synapse and the bridge. Rooms that are already encrypted stay encrypted.
 - Docker and Docker Compose on the host.
 - Outbound HTTPS from the host to the Threema servers (CSP + blob mirror). No inbound
   internet ports need to be exposed.

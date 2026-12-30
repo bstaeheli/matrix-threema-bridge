@@ -114,7 +114,7 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly features?: MatrixAppServiceFeatureFlags;
   /** Provisions/tracks bridge-owned unencrypted management rooms (#43). Omit to disable handling. */
   readonly managementRooms?: ManagementRoomManager;
-  /** Remembers across restarts which rooms got the notice for other people. */
+  /** Remembers across restarts which rooms got the notice for other people, and which were portals. */
   readonly bridgeState: BridgeStateStore;
   readonly logger?: Pick<Logger, "warn">;
   /** True if the bridge itself sent this read receipt for the user (double puppeting). */
@@ -125,6 +125,12 @@ export interface MatrixAppServiceRuntimeOptions {
 
 /** In `bridge_state`, followed by the room ID. */
 const OTHER_PEOPLE_NOTICE_KEY = "other_people_notice:";
+
+/** In `bridge_state`, followed by the room ID. Instead of a login ID, which nobody knows any more, it has this. */
+const FORMER_PORTAL_KEY = "former_portal:";
+const FORMER_PORTAL_LOGIN_ID = "-";
+/** In `bridge_state`: the owner knows that the homeserver encrypts all new rooms. */
+const FORCED_ENCRYPTION_NOTICE_KEY = "forced_encryption_notice";
 
 /** Anybody can invite the bot, so the log must not grow without limit. */
 const MAX_DECLINED_INVITERS = 1_000;
@@ -215,17 +221,22 @@ export class MatrixAppServiceRuntime {
   }
 
   /**
-   * A room the bot is in gained `m.room.encryption` (#43). Portals (rooms with ghost members) are
-   * left alone — there the ghosts bridge, not the bot. For a bot+owner-only room (a management
-   * room) the bot leaves it and re-provisions a fresh unencrypted one for the owner.
+   * A room the bot is in gained `m.room.encryption` (#43). A portal is ended (#151); a former portal, which still
+   * has ghost members, is left alone. For a bot+owner-only room (a management room) the bot leaves it and
+   * re-provisions a fresh unencrypted one for the owner. If the homeserver would encrypt that too, the bot stays.
    */
   public async handleRoomEncryption(params: { readonly roomId: string }): Promise<void> {
+    if ((await this.#outgoingText.getPortal(params.roomId)) !== undefined) {
+      await this.#endEncryptedPortal(params.roomId);
+      return;
+    }
     const mgmt = this.#managementRooms;
     if (mgmt === undefined) return;
 
     const members = await mgmt.getJoinedMembers(params.roomId).catch(() => [] as readonly string[]);
-    // A portal carries ghost members — out of scope here; do not disturb it.
+    // A former portal carries ghost members; do not disturb it.
     if (members.some((member) => this.#isGhostUser(member))) return;
+    if (await mgmt.encryptsNewRooms()) return;
 
     let owner: string | undefined;
     for (const member of members) {
@@ -239,6 +250,88 @@ export class MatrixAppServiceRuntime {
     await mgmt.leaveRoom(params.roomId).catch(() => {});
     if (owner !== undefined) {
       await mgmt.ensureManagementRoom({ ownerMatrixUserId: owner });
+    }
+  }
+
+  /**
+   * The bridge cannot read this message. In a portal, that means that the encryption was turned on before the bridge
+   * could react to it, for example by an older version (#151).
+   */
+  public async handleEncryptedMessage({ roomId, sender }: { roomId: string; sender: string }): Promise<void> {
+    const portal = await this.#outgoingText.getPortal(roomId);
+    if (portal?.ownerMatrixUserId === sender) await this.#endEncryptedPortal(roomId);
+  }
+
+  /** After the messages from before the encryption, which still go to Threema. */
+  async #endEncryptedPortal(roomId: string): Promise<void> {
+    await this.#queue.run(roomId, async () => {
+      const portal = await this.#outgoingText.getPortal(roomId);
+      if (portal === undefined) return; // ended by an earlier event
+      const { ownerMatrixUserId, loginId, threemaConversationId } = portal;
+      // Then another room would be of no more use than this one.
+      if (await this.#managementRooms?.encryptsNewRooms()) {
+        await this.#tellAboutForcedEncryption(portal);
+        return;
+      }
+      await this.#bridgeState.delete(ownerMatrixUserId, loginId, FORCED_ENCRYPTION_NOTICE_KEY);
+      const describe = (where: string, here: string, room: string) =>
+        `Encryption was turned on in ${where}. The bridge cannot read what you write ${here}, so nothing of it ` +
+        `reaches Threema. Encryption cannot be turned off again, so ${room} is no longer linked to Threema. The next ` +
+        "message of this chat from Threema opens a new room. Until then, you cannot write to this chat from Matrix. " +
+        "Use the Threema app meanwhile.";
+      const told = await this.#notify(roomId, describe("this room", "here", "this room"));
+      const toldInManagementRoom = await this.#notifyOwner(
+        { ownerMatrixUserId, loginId },
+        describe(`the room of a Threema chat: https://matrix.to/#/${roomId}`, "there", "the room")
+      );
+      // Otherwise the messages of the user would be lost silently. Their next one tries again.
+      if (!told && !toldInManagementRoom) return;
+      if ((await this.#outgoingText.getPortal(roomId)) === undefined) return; // replaced meanwhile
+      await this.endPortal(portal);
+      this.#logger?.warn(
+        { roomId, loginId, threemaConversationId },
+        "Encryption was turned on in a portal; ended the portal"
+      );
+    });
+  }
+
+  /** Once for all chats, also if several are encrypted at the same time. */
+  async #tellAboutForcedEncryption({ ownerMatrixUserId, loginId }: Portal): Promise<void> {
+    const key = FORCED_ENCRYPTION_NOTICE_KEY;
+    await this.#queue.run(`${key}:${loginId}`, async () => {
+      if ((await this.#bridgeState.get(ownerMatrixUserId, loginId, key)) !== undefined) return;
+      const told = await this.#notifyOwner(
+        { ownerMatrixUserId, loginId },
+        "Your homeserver encrypts all new rooms by itself. The bridge cannot read encrypted rooms, so nothing that you " +
+          "write in encrypted rooms reaches Threema. Messages from Threema still arrive in Matrix. " +
+          "Please tell the administrator of your homeserver to turn this off and then to restart the bridge. Use the " +
+          "Threema app meanwhile."
+      );
+      if (told) await this.#bridgeState.set(ownerMatrixUserId, loginId, key, new Date().toISOString());
+    });
+  }
+
+  /** The next message from Threema opens a new room. In the old one, only the former owner still gets answers. */
+  public async endPortal(portal: Portal): Promise<void> {
+    const { ownerMatrixUserId, matrixRoomId } = portal;
+    const key = `${FORMER_PORTAL_KEY}${matrixRoomId}`;
+    await this.#bridgeState.set(ownerMatrixUserId, FORMER_PORTAL_LOGIN_ID, key, new Date().toISOString());
+    await this.#outgoingText.deletePortal(portal);
+  }
+
+  async #formerOwners(roomId: string): Promise<readonly string[]> {
+    const former = await this.#bridgeState.list(FORMER_PORTAL_LOGIN_ID, `${FORMER_PORTAL_KEY}${roomId}`);
+    return former.map(({ ownerMatrixUserId }) => ownerMatrixUserId);
+  }
+
+  /** In the management room. Best effort, false if it failed. */
+  async #notifyOwner(login: Pick<Portal, "ownerMatrixUserId" | "loginId">, body: string): Promise<boolean> {
+    if (this.#managementRooms === undefined) return false;
+    try {
+      return await this.#notify(await this.#managementRooms.ensureManagementRoom(login), body);
+    } catch (err) {
+      this.#logger?.warn({ err: toError(err), loginId: login.loginId }, "Could not open the management room");
+      return false;
     }
   }
 
@@ -282,16 +375,26 @@ export class MatrixAppServiceRuntime {
     }
 
     let portal: Portal | undefined;
+    let isOwner = true;
+    let isFormerPortal = false;
     let lookupError: unknown;
     try {
       portal = await this.#outgoingText.getPortal(event.roomId);
+      const owners = portal === undefined ? await this.#formerOwners(event.roomId) : [portal.ownerMatrixUserId];
+      isFormerPortal =
+        portal === undefined &&
+        owners.length > 0 &&
+        // Somebody can invite the bot again to use the room for commands.
+        !(await this.#managementRooms?.isManagementRoom(event.roomId, event.sender, this.#botUserId));
+      isOwner = (portal === undefined && !isFormerPortal) || owners.includes(event.sender);
     } catch (error) {
       lookupError = error;
+      this.#logger?.warn({ err: toError(error), roomId: event.roomId }, "Could not find out whose room this is");
     }
-    if (portal !== undefined && portal.ownerMatrixUserId !== event.sender) {
+    if (!isOwner) {
       release();
       // A deletion can also come from a moderator.
-      if (event.type !== "m.room.redaction") await this.#tellOtherPeople(portal);
+      if (portal !== undefined && event.type !== "m.room.redaction") await this.#tellOtherPeople(portal);
       return { kind: "ignored", reason: "not-the-owner" };
     }
     if (!(await this.#isAllowedUser(event.sender))) {
@@ -314,7 +417,7 @@ export class MatrixAppServiceRuntime {
       return await this.#handleReaction(event, release);
     }
     if (event.type === "m.room.redaction") {
-      return await this.#handleRedaction(event, release);
+      return await this.#handleRedaction(event, release, isFormerPortal);
     }
 
     // An m.replace edit rides inside an m.room.message; route it as a Threema edit before the
@@ -538,12 +641,24 @@ export class MatrixAppServiceRuntime {
 
   async #handleRedaction(
     event: MatrixAppServiceMessageEvent,
-    release: () => void
+    release: () => void,
+    isFormerPortal: boolean
   ): Promise<MatrixAppServiceRuntimeResult> {
     // Message deletion works regardless of the reaction toggle; reaction-withdraw is naturally
     // gated (no reaction is ever recorded when reactions are off).
     if (typeof event.redacts !== "string") {
       return { kind: "ignored", reason: "unsupported-event" };
+    }
+    // A message is encrypted, its deletion is not. So the user could think that it worked.
+    if (isFormerPortal) {
+      release();
+      if (await this.#isOwnMessage(event, event.redacts)) {
+        await this.#notify(
+          event.roomId,
+          "Not deleted in Threema. This room is no longer linked to Threema. Delete the message in the Threema app."
+        );
+      }
+      return { kind: "ignored", reason: "unlinked-room" };
     }
     // It can be in Threema all the same: written there and mirrored, or sent when it was delivered before.
     const deletedOnArrival = this.#deletedOnArrival.delete(event.redacts);
@@ -1363,7 +1478,7 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   /**
    * Create an UNENCRYPTED management room owned by the bot (creator → PL 100) and invite the owner.
    * The bridge has no E2EE yet (#26), so the management room must never carry m.room.encryption —
-   * we simply never request it (trusted_private_chat does not enable server-side encryption).
+   * we simply never request it. A homeserver can still add it to all new rooms, see {@link encryptsNewRooms}.
    */
   public async createManagementRoom(options: {
     readonly name: string;
@@ -1394,14 +1509,31 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
    * A stored management room is reusable only if it is unencrypted, the bot is joined, and the owner
    * is still joined or invited. Otherwise the caller provisions a fresh one.
    */
-  public async isManagementRoomUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean> {
+  public async isManagementRoomUsable(
+    roomId: string,
+    ownerMatrixUserId: string,
+    evenIfEncrypted = false
+  ): Promise<boolean> {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
-    if (await this.isRoomEncrypted(roomId)) return false;
+    if (!evenIfEncrypted && (await this.isRoomEncrypted(roomId))) return false;
     // Fails if the homeserver is away, so that the caller does not replace a good room.
     const botMembership = await intent.getRoomMembership?.(roomId, this.#botMatrixUserId);
     if (botMembership !== "join") return false;
     const ownerMembership = await intent.getRoomMembership?.(roomId, ownerMatrixUserId);
     return ownerMembership === "join" || ownerMembership === "invite";
+  }
+
+  /** Asks with an empty room, as the homeserver tells it nowhere, and has no way to leave a room out of that. */
+  public async encryptsNewRooms(): Promise<boolean> {
+    const intent = this.#intents.getIntent(this.#botMatrixUserId);
+    if (intent.createRoom === undefined || intent.getRoomStateContent === undefined) return false;
+    const name = "Threema Bridge: check for encryption";
+    const { room_id: roomId } = await intent.createRoom({ invite: [], preset: "trusted_private_chat", name });
+    try {
+      return (await intent.getRoomStateContent(roomId, "m.room.encryption", "")) !== undefined;
+    } finally {
+      await this.leaveRoom(roomId).catch(() => {});
+    }
   }
 
   /** Bot leaves a room (e.g. to decline/abandon an encrypted room it cannot operate in). */

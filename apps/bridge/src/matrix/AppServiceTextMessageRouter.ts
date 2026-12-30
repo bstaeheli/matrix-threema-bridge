@@ -335,6 +335,10 @@ export class AppServiceTextMessageRouter {
     return await this.#portals.getPortalByMatrixRoomId(roomId);
   }
 
+  public async deletePortal({ ownerMatrixUserId, loginId, threemaConversationId }: Portal): Promise<void> {
+    await this.#portals.deletePortal(ownerMatrixUserId, loginId, threemaConversationId);
+  }
+
   public async routeMatrixEvent(event: MatrixTextMessageEvent): Promise<RoutedMatrixTextMessage> {
     const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
     if (portal === undefined) {

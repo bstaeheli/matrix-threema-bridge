@@ -307,6 +307,7 @@ async function main(): Promise<void> {
         (await sessionManager.getOrCreateDefaultLogin(ownerMatrixUserId)).loginId,
       roomName: config.bridge.management_room_text.name,
       welcomeText: config.bridge.management_room_text.welcome,
+      logger,
       onManagementRoomReady: ({ ownerMatrixUserId, loginId }) =>
         spaceManager.ensureManagementRoomInSpace({ ownerMatrixUserId, loginId })
     });
@@ -414,7 +415,7 @@ async function main(): Promise<void> {
         if (portal === undefined || portal.ownerMatrixUserId !== matrixUserId) {
           return false;
         }
-        await portalStore.deletePortal(portal.ownerMatrixUserId, portal.loginId, portal.threemaConversationId);
+        await runtime.endPortal(portal);
         logger.info(
           { roomId, loginId: portal.loginId, threemaConversationId: portal.threemaConversationId },
           "reset-portal: dropped portal mapping; next inbound message will provision a fresh room"
@@ -453,7 +454,7 @@ async function main(): Promise<void> {
     });
 
     // --- AppService Runtime ---
-    const runtime = new MatrixAppServiceRuntime({
+    const runtime: MatrixAppServiceRuntime = new MatrixAppServiceRuntime({
       botUserId,
       isAllowedUser,
       isGhostUser,

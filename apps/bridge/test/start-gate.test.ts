@@ -40,7 +40,9 @@ async function listen(
     handleMatrixEvent: async (event: MatrixAppServiceMessageEvent) => {
       handled.push(event.eventId);
       if (options.fail !== undefined) throw options.fail();
-    }
+    },
+    handleRoomEncryption: async ({ roomId }: { roomId: string }) => void handled.push(`turned on in ${roomId}`),
+    handleEncryptedMessage: async ({ sender }: { sender: string }) => void handled.push(`encrypted by ${sender}`)
   } as unknown as MatrixAppServiceRuntime;
   const bridge = await runMatrixAppServiceBridge({
     registration,
@@ -61,23 +63,26 @@ async function listen(
   });
   const request = async (path: string, init: RequestInit = {}) =>
     (await fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization: "Bearer hs" }, ...init })).status;
-  const deliver = (transaction: string, eventIds = [`$${transaction}`]) =>
+  const deliverEvents = (transaction: string, events: readonly object[]) =>
     request(`/_matrix/app/v1/transactions/${transaction}`, {
       method: "PUT",
       headers: { authorization: "Bearer hs", "content-type": "application/json" },
       body: JSON.stringify({
-        events: eventIds.map((event_id) => ({
-          type: "m.room.message",
-          event_id,
-          room_id: "!room:localhost",
-          sender: "@alice:localhost",
-          content: event_id.startsWith("$edit")
-            ? { msgtype: "m.text", body: "* x", "m.relates_to": { rel_type: "m.replace", event_id: "$1" } }
-            : { msgtype: "m.text", body: "x" }
-        }))
+        events: events.map((event) => ({ room_id: "!room:localhost", sender: "@alice:localhost", ...event }))
       })
     });
-  return { handled, deliver, request, close };
+  const deliver = (transaction: string, eventIds = [`$${transaction}`]) =>
+    deliverEvents(
+      transaction,
+      eventIds.map((event_id) => ({
+        type: "m.room.message",
+        event_id,
+        content: event_id.startsWith("$edit")
+          ? { msgtype: "m.text", body: "* x", "m.relates_to": { rel_type: "m.replace", event_id: "$1" } }
+          : { msgtype: "m.text", body: "x" }
+      }))
+    );
+  return { handled, deliver, deliverEvents, request, close };
 }
 
 void test("a transaction waits until the gate opens, while /health answers", async (t) => {
@@ -91,6 +96,20 @@ void test("a transaction waits until the gate opens, while /health answers", asy
   assert.equal(await answer, 200);
   assert.equal(await deliver("2"), 200);
   assert.deepEqual(handled, ["$1", "$2"]);
+});
+
+void test("the runtime learns of encrypted messages, and of encryption only from the state of the room", async (t) => {
+  const gate = new TransactionGate();
+  gate.open();
+  const { handled, deliverEvents } = await listen(t, gate);
+  const content = { algorithm: "m.megolm.v1.aes-sha2" };
+  await deliverEvents("1", [
+    { type: "m.room.encryption", event_id: "$no-state", content },
+    { type: "m.room.encryption", event_id: "$state", state_key: "", content },
+    { type: "m.room.encrypted", event_id: "$message", content }
+  ]);
+  await delay(50);
+  assert.deepEqual(handled, ["turned on in !room:localhost", "encrypted by @alice:localhost"]);
 });
 
 void test("the events of a transaction that waited keep their order", async (t) => {
