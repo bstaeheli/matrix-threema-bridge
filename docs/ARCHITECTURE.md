@@ -211,13 +211,18 @@ it forks the compiled `dist/worker/worker.js`.
      `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
      `bridge_state` (`offline_backfill_since`) until nothing is missing, so neither live messages nor an
      interrupted pass can move it past messages that are still missing.
-  2. After `ready`, live messages are bridged immediately. The parent sends `waitForBacklog`; the child
-     answers once the phone's reflection backlog is **processed**. Upstream's `ReflectionQueueDry`
-     only means *transmitted*, so the child also waits for the number of messages the server announced.
+  2. After `ready`, the parent sends `waitForBacklog`; the child answers once the phone's reflection backlog is
+     **processed**. Upstream's `ReflectionQueueDry` only means *transmitted*, so the child also waits for the
+     number of messages the server announced. Until the backlog is listed, live messages wait for a pass, so
+     that none overtakes an older one (#161). After that, they are bridged immediately, one after the other in
+     each chat.
   3. The first pass then bridges everything newer than the anchor that has no event mapping: `listBackfill`
      returns the ids of all candidates across conversations, oldest first, and `fetchBackfill` one
      message with its media, so there is no cap and no oversized IPC response. If the `waitForBacklog`
-     answer takes longer than 60 s, it bridges what is there and repeats the pass when it arrives.
+     answer takes longer than 45 s, it bridges what is there and repeats the pass when it arrives. Until then,
+     live messages wait for a pass, at most every 5 s, for up to 10 min; then they are bridged immediately.
+     The first pass covers all chats of the login, so after a start new messages in every chat wait until the older
+     ones are sent. After a long downtime with many files, this can take minutes.
   4. If a message cannot be sent or fetched, live or in a pass, the anchor moves to just before the oldest
      such message, and the pass is repeated after 5 s, 10 s and so on up to 5 min. The anchor is deleted
      once nothing is missing. Until then, live messages are not sent directly, but start a pass (at most
@@ -260,11 +265,19 @@ it forks the compiled `dist/worker/worker.js`.
   the receipt is dropped, because the owner had not seen that message; reading it sends a new one. If the worker
   never reports the backlog as processed, receipts are passed on after 10 min.
 
-  Known gap: a live message is not in the anchor while it is being sent for the first time. If that takes more
-  than 60 s, others are bridged in the meantime and the bridge then stops, it is not found at the next start.
+  Known gap: a live message is not in the anchor while it, or one before it in the chat, is being sent for the
+  first time. If that takes more than 60 s, others are bridged in the meantime and the bridge then stops, it is
+  not found at the next start.
 
-  Not repeated: contacts' reactions, edits, deletions and read receipts that arrive while the homeserver
-  is away.
+  What refers to a message (reactions and their withdrawal, edits, deletions, read marks) waits until that message
+  is in Matrix or was given up (`afterMessage`), also if it is being sent right now or a contact's file is still
+  being downloaded. What refers to the same message is handled one after the other, nothing else waits for it, and
+  it starts no pass. After 10 min without the message, there is a line in the log and it is lost. It is also lost
+  if the bridge stops while it waits, or if it refers to a file from the owner's phone that is still being
+  downloaded. The owner's own reactions are in `OwnEventQueue` instead.
+
+  Not repeated: contacts' reactions, edits, deletions and read receipts whose own send fails, for example because
+  the homeserver is away.
 
   If a contact deletes a message, the bridge redacts its edits too, then the original event (#130). The
   edits are not in the database, so it asks the homeserver for them first; Synapse does not return them
@@ -273,7 +286,7 @@ it forks the compiled `dist/worker/worker.js`.
 
   The message-store observer skips messages received more than 10 s before the child started; those are
   the first pass's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
-  per Threema message id, so it is sent once. Messages from the first pass can appear below newer live ones.
+  per Threema message id, so it is sent once.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
@@ -521,9 +534,11 @@ Files from the owner's phone are added to the queue once they are downloaded, ho
 that fails is only logged.
 
 A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
-`ContactMessageDelivery.catchUp` tries the missing messages of that chat. If the homeserver does not take them
-because it is unavailable, the own event waits in its queue, within the limits above. It does not wait for a message
-that Matrix refuses: the answer is then sent without the reply link, and the reaction is not sent.
+`ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 55 s, also if the session does
+not start, and for messages of that chat that are being sent. Then it tries the missing ones of that chat. If the
+homeserver does not take them because it is unavailable, the own event waits in its queue, within the limits above.
+It does not wait for a message that Matrix refuses: the answer is then sent without the reply link, and the reaction
+is not sent.
 
 Repeating normally leaves no duplicates: the transaction ID of a message comes from its Threema ID, the echo
 stores the mapping, and the homeserver refuses a second equal reaction. But Synapse remembers the transaction IDs

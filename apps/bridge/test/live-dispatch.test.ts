@@ -150,9 +150,25 @@ async function startClient(calls: unknown[][]) {
     logger,
     getIncomingText: () => ({
       routeOwnReaction: record("reaction"),
-      routeOwnMessage: record("message")
+      routeOwnMessage: record("message"),
+      routeIncomingReaction: record("contact reaction"),
+      routeIncomingEdit: record("edit"),
+      routeIncomingDelete: record("delete"),
+      routeIncomingReadReceipt: record("contact read"),
+      routeOwnReadReceipt: record("read")
     }),
-    contactMessages: { deliver: record("deliver"), catchUp: record("catchUp") },
+    contactMessages: {
+      deliver: record("deliver"),
+      catchUp: record("catchUp"),
+      afterMessage: async (login: object, messageId: string, task: () => Promise<void>) => {
+        calls.push(["after", login, messageId]);
+        await task();
+      },
+      expectOwnMessage: () => {
+        calls.push(["expect"]);
+        return () => calls.push(["arrived"]);
+      }
+    },
     ownEvents: {
       add: (owner: string, task: () => Promise<void>, bytes?: number) => {
         calls.push(["add", owner, bytes]);
@@ -197,10 +213,41 @@ void test("before a reaction or message of the owner is sent, the missing messag
       ["add", "@alice:localhost", undefined],
       ["catchUp", conversationTag],
       ["reaction"],
+      ["expect"],
       ["add", "@alice:localhost", fakeMedia.bytes.length],
       ["catchUp", conversationTag],
-      ["message"]
+      ["message"],
+      ["arrived"]
     ]
+  );
+});
+
+void test("what refers to a message is handled after that message", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  const conversationTag = "contact-ECHOECHO";
+  const target = { conversationTag, targetMessageId: "1", senderIdentity: "ECHOECHO" };
+  for (const [type, event, route] of [
+    ["incomingReaction", { ...target, emoji: "x", action: "apply" }, "contact reaction"],
+    ["incomingEdit", { ...target, newText: "new" }, "edit"],
+    ["incomingDelete", target, "delete"],
+    ["incomingReadReceipt", { conversationTag, messageId: "1" }, "contact read"],
+    ["ownReadReceipt", { conversationTag, messageId: "1" }, "read"]
+  ] as const) {
+    calls.length = 0;
+    await emit(type, event);
+    const [after, routed] = calls as [[string, { loginId: string }, string], [string]];
+    assert.deepEqual([after[0], after[1].loginId, after[2], routed[0]], ["after", "alice", "1", route]);
+  }
+});
+
+void test("a message of the owner is expected until it is in Matrix", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  await emit("ownMessage", { conversationTag: "contact-ECHOECHO", messageId: "2", body: "x" });
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ["expect", "add", "catchUp", "message", "arrived"]
   );
 });
 
