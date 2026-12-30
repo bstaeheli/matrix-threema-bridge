@@ -20,7 +20,12 @@ const OWN_IDENTITY = "ALICE001";
 const ROOM = "!group:x";
 const OTHER_ROOM = "!other:x";
 const CONVERSATION = "group-CREATOR1-1";
-const own = { ownerMatrixUserId: OWNER, loginId: LOGIN, threemaConversationId: CONVERSATION };
+const own = {
+  ownerMatrixUserId: OWNER,
+  loginId: LOGIN,
+  threemaConversationId: CONVERSATION,
+  createdAt: new Date()
+};
 
 type Content = Record<string, unknown>;
 interface MatrixEvent {
@@ -146,7 +151,10 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
   });
   const warnings: [context: unknown, message: string][] = [];
   const incoming = new ThreemaIncomingTextRouter({
-    logger: { warn: (context: unknown, message?: string) => void warnings.push([context, message ?? ""]) },
+    logger: {
+      info: () => {},
+      warn: (context: unknown, message?: string) => void warnings.push([context, message ?? ""])
+    },
     portals,
     events,
     reactions,

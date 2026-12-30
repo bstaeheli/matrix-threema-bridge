@@ -51,6 +51,11 @@ export interface BridgeEventStore {
     loginId: string,
     threemaMessageId: string
   ): Promise<string | undefined>;
+  /**
+   * Matrix events of this time whose claim for sending to Threema has no message ID, the newest first: they are being
+   * sent, the bridge ended while they were, or they are something else, such as a reaction.
+   */
+  listUnfinishedSends(ownerMatrixUserId: string, loginId: string, from: Date, to: Date): Promise<readonly string[]>;
   /** Attach the Threema message id to a previously recorded outbound claim. */
   attachThreemaMessageId(
     ownerMatrixUserId: string,
@@ -155,6 +160,26 @@ export class InMemoryBridgeEventStore implements BridgeEventStore {
         e.threemaMessageId === threemaMessageId &&
         e.matrixEventId !== undefined
     )?.matrixEventId;
+  }
+
+  public async listUnfinishedSends(
+    ownerMatrixUserId: string,
+    loginId: string,
+    from: Date,
+    to: Date
+  ): Promise<readonly string[]> {
+    return this.#events
+      .filter(
+        (e) =>
+          e.ownerMatrixUserId === ownerMatrixUserId &&
+          e.loginId === loginId &&
+          e.direction === "matrix-to-threema" &&
+          e.threemaMessageId === undefined &&
+          e.timestamp >= from &&
+          e.timestamp <= to
+      )
+      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
+      .flatMap(({ matrixEventId }) => matrixEventId ?? []);
   }
 
   public async attachThreemaMessageId(

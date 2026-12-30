@@ -3,9 +3,13 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import pino from "pino";
-import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
+import {
+  ThreemaIncomingTextRouter,
+  type MatrixRoomService,
+  type OwnerPuppetService
+} from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
-import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
+import { HomeserverRefusedError, HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
 import { HomeserverWatch, type HomeserverAnswer } from "../src/matrix/HomeserverWatch.js";
 import { ContactMessageDelivery, type IncomingContactChange } from "../src/session/ContactMessageDelivery.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
@@ -15,7 +19,12 @@ import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
-import type { BackfillFetchResult, BackfillMessage, ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
+import type {
+  BackfillFetchResult,
+  BackfillMessage,
+  IncomingThreemaOwnMessageEvent,
+  ThreemaBridgeClient
+} from "../src/threema/ThreemaBridgeClient.js";
 
 const MINUTE = 60_000;
 const logged: string[] = [];
@@ -29,9 +38,14 @@ function message(id: string, receivedAt: Date, contact = "ECHOECHO"): BackfillMe
   return { conversationTag: `contact-${contact}`, senderIdentity: contact, messageId: id, body: id, receivedAt };
 }
 
+/** Written by the owner in the Threema app. */
+function own(id: string, sentAt: Date, createdAt = sentAt): IncomingThreemaOwnMessageEvent & BackfillMessage {
+  return { ...message(id, sentAt), own: { createdAt } };
+}
+
 /**
  * One login's worker as the parent sees it: a message store plus the reactive observer, which
- * drops messages older than 10 s before its own start (GRACE_MS in the headless runtime).
+ * drops messages of contacts older than 10 s before its own start (GRACE_MS in the headless runtime).
  */
 class FakeWorker {
   public readonly client: ThreemaBridgeClient;
@@ -40,6 +54,7 @@ class FakeWorker {
   public readonly fetchResults = new Map<string, BackfillFetchResult>();
   /** Conversations reported as read to Threema. */
   public readonly read: string[] = [];
+  public readonly fetched: string[] = [];
   readonly #stored: BackfillMessage[];
   readonly #onIncomingMessage: (message: BackfillMessage) => void;
   readonly #backlog = Promise.withResolvers<void>();
@@ -55,12 +70,13 @@ class FakeWorker {
       waitForBacklogProcessed: () => this.#backlog.promise,
       listBackfillCandidates: async (sinceMs: number) => {
         const candidates = this.#stored
-          .filter((m) => m.receivedAt.getTime() > sinceMs)
+          .filter((m) => Math.max(m.receivedAt.getTime(), m.own?.createdAt.getTime() ?? 0) > sinceMs)
           .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
         await delay(1); // IPC round trip
         return { candidates, complete: this.listComplete };
       },
       fetchBackfillMessage: async (_tag: string, messageId: string): Promise<BackfillFetchResult> => {
+        this.fetched.push(messageId);
         const found = this.#stored.find((m) => m.messageId === messageId)!;
         return this.fetchResults.get(messageId) ?? { status: "ok", message: found };
       },
@@ -73,7 +89,7 @@ class FakeWorker {
   public deliver(...messages: BackfillMessage[]): void {
     for (const m of messages) {
       this.#stored.push(m);
-      if (m.receivedAt.getTime() >= this.#startedAt - 10_000) this.#onIncomingMessage(m);
+      if (m.own !== undefined || m.receivedAt.getTime() >= this.#startedAt - 10_000) this.#onIncomingMessage(m);
     }
   }
 
@@ -110,7 +126,7 @@ class Harness {
   public readonly state = new InMemoryBridgeStateStore();
   /** The table of the changes that are not in Matrix yet. */
   public readonly changes: ContactChange[] = [];
-  readonly #portals = new InMemoryPortalStore();
+  public readonly portals = new InMemoryPortalStore();
   readonly #reactions = new InMemoryReactionStore();
   /** Reactions by transaction ID, as the homeserver remembers them. */
   readonly #transactions = new Map<string, string>();
@@ -119,6 +135,12 @@ class Harness {
   /** All attempts to bring a change to Matrix. */
   public changesTried = 0;
   public readonly sent: SentText[] = [];
+  /** Double puppeting is on. */
+  public puppeting = true;
+  /** What was sent as the owner. */
+  public readonly asOwner: string[] = [];
+  /** Messages that the owner wrote in Matrix, by event ID. */
+  public readonly fromMatrix = new Map<string, Record<string, unknown>>();
   /** Everything that arrived in Matrix, in this order. */
   public readonly inMatrix: string[] = [];
   /** Texts the homeserver refuses. */
@@ -190,30 +212,31 @@ class Harness {
       this.loseAnswer = false;
       if (loseAnswer) throw new Error("Headers Timeout Error");
     };
+    const sendText = async ({ roomId, text, inReplyToEventId }: SentText) => {
+      this.started++;
+      await delay(this.sendMs);
+      this.tried.push(text);
+      if (this.down || this.unanswered.has(text)) {
+        this.onNoAnswer?.();
+        throw new Error("connect ECONNREFUSED");
+      }
+      if (this.broken.has(text)) {
+        throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+      }
+      if (this.limited) {
+        throw Object.assign(new Error("M_LIMIT_EXCEEDED"), { errcode: "M_LIMIT_EXCEEDED", statusCode: 429 });
+      }
+      if (this.failing.has(text)) {
+        throw Object.assign(new Error("M_TOO_LARGE"), { errcode: "M_TOO_LARGE", statusCode: 413 });
+      }
+      this.sent.push({ roomId, text, inReplyToEventId });
+      this.inMatrix.push(text);
+      return { matrixEventId: `$${this.sent.length}` };
+    };
     const matrixRooms = new Proxy(
       {
         ensureDirectRoom: async () => `!room-${++roomCount}:localhost`,
-        sendTextAsGhost: async ({ roomId, text, inReplyToEventId }: SentText) => {
-          this.started++;
-          await delay(this.sendMs);
-          this.tried.push(text);
-          if (this.down || this.unanswered.has(text)) {
-            this.onNoAnswer?.();
-            throw new Error("connect ECONNREFUSED");
-          }
-          if (this.broken.has(text)) {
-            throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
-          }
-          if (this.limited) {
-            throw Object.assign(new Error("M_LIMIT_EXCEEDED"), { errcode: "M_LIMIT_EXCEEDED", statusCode: 429 });
-          }
-          if (this.failing.has(text)) {
-            throw Object.assign(new Error("M_TOO_LARGE"), { errcode: "M_TOO_LARGE", statusCode: 413 });
-          }
-          this.sent.push({ roomId, text, inReplyToEventId });
-          this.inMatrix.push(text);
-          return { matrixEventId: `$${this.sent.length}` };
-        },
+        sendTextAsGhost: sendText,
         sendReactionAsGhost: async (reaction: { targetEventId: string; emoji: string; transactionId: string }) => {
           const { targetEventId, emoji, transactionId } = reaction;
           const known = this.#transactions.get(transactionId);
@@ -237,12 +260,35 @@ class Harness {
       { get: (target, key) => (target as unknown as Record<PropertyKey, unknown>)[key] ?? (async () => undefined) }
     );
     const incomingText = new ThreemaIncomingTextRouter({
-      portals: this.#portals,
+      portals: this.portals,
       remoteUsers: new InMemoryRemoteUserStore({ homeserverDomain: "localhost" }),
       matrixRooms,
       events: this.events,
       reactions: this.#reactions,
-      redactionRetryDelayMs: 1
+      redactionRetryDelayMs: 1,
+      logger: this.logger,
+      doublePuppet: {
+        isEnabled: () => this.puppeting,
+        // The errors of DoublePuppetService
+        sendMessageAsOwner: async (_owner: string, roomId: string, options: Omit<SentText, "roomId">) => {
+          const sent = await sendText({ ...options, roomId }).catch(
+            (err: { statusCode?: number; errcode?: string }) => {
+              if (err.statusCode === 413) throw new HomeserverRefusedError(413, err.errcode);
+              throw new HomeserverUnavailableError("fetch failed", undefined, err.statusCode);
+            }
+          );
+          this.asOwner.push(options.text);
+          return sent;
+        },
+        sendMediaAsOwner: async (_owner: string, roomId: string, { fileName = "" }: { fileName?: string }) => {
+          this.asOwner.push(fileName);
+          return await sendText({ roomId, text: fileName });
+        },
+        getMessageContent: async (_owner: string, _roomId: string, eventId: string) => {
+          if (this.down) throw new HomeserverUnavailableError("fetch failed");
+          return this.fromMatrix.get(eventId);
+        }
+      } as unknown as OwnerPuppetService
     });
     this.incomingText = incomingText;
     this.homeserver = new HomeserverWatch({
@@ -266,6 +312,7 @@ class Harness {
         list: async () => this.changes.map((c) => ({ ...c, edit: undefined }))
       },
       logger: this.logger,
+      sendsOwnMessages: this.puppeting,
       notifyOwner: async (_owner, body) => void this.notices.push(body),
       homeserver: this.homeserver,
       backlogTimeoutMs,
@@ -1354,14 +1401,11 @@ void test("a stop does not wait for what refers to a missing message, and a new 
 });
 
 void test("a reaction to a message that the owner wrote in Threema waits for it too", async () => {
-  const { h } = await Harness.running();
-  const arrived = h.delivery.expectOwnMessage(ALICE, "own");
-  let ended = false;
-  const waiting = h.delivery.afterMessage(ALICE, "own", async () => void (ended = true));
-  await delay(20);
-  assert.equal(ended, false);
-  arrived();
-  await waiting;
+  const { h, alice } = await Harness.running();
+  h.sendMs = 20;
+  alice.deliver(own("own", new Date()));
+  await refer(h, "own", "react");
+  assert.deepEqual(h.inMatrix, ["own", "+1 to $1"]);
 });
 
 void test("an answer of the owner waits for a question that is being sent", async () => {
@@ -2067,4 +2111,323 @@ void test("an edit that cannot be read any more after a restart is given up", as
   await h.restart(2);
   await until(() => h.changes.length === 0, "given up");
   assert.deepEqual([h.inMatrix, h.notices], [[], []]);
+});
+
+// --- Messages that the owner writes in the Threema app (#175) ---
+
+/** A login whose double puppeting has been on for a day, with these messages from a downtime of the bridge. */
+async function afterDowntime(...stored: BackfillMessage[]): Promise<Harness> {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.state.set(
+    ALICE.ownerMatrixUserId,
+    ALICE.loginId,
+    "own_messages_since",
+    String(ago(24 * 60 * MINUTE).getTime())
+  );
+  h.beforeStart = (worker) => {
+    worker.deliver(...stored);
+    h.beforeStart = undefined;
+  };
+  return h;
+}
+
+void test("messages that both sides wrote during a downtime arrive in their order", async () => {
+  const late = own("own 3", ago(2 * MINUTE), ago(9 * MINUTE)); // the phone was offline
+  const h = await afterDowntime(
+    late,
+    message("contact 1", ago(8 * MINUTE)),
+    { ...own("own 1", ago(7 * MINUTE)), quotedMessageId: "contact 1" },
+    message("contact 2", ago(6 * MINUTE)),
+    own("own 2", ago(5 * MINUTE)),
+    message("contact 3", ago(4 * MINUTE))
+  );
+  await h.restart();
+  await until(() => h.sent.length === 6, "all");
+  assert.deepEqual(h.texts(), ["contact 1", "own 1", "contact 2", "own 2", "contact 3", "own 3"]);
+  assert.deepEqual(h.asOwner, ["own 1", "own 2", "own 3"]);
+  assert.equal(h.sent[1]!.inReplyToEventId, "$1");
+  await h.stop();
+  await h.restart();
+  assert.equal(h.sent.length, 6);
+});
+
+void test("own messages arrive in groups with a room, and do not hold up others in groups without one", async () => {
+  const inGroup = (m: BackfillMessage, group: string) => ({ ...m, conversationTag: group, groupName: "Team" });
+  const h = await afterDowntime(
+    inGroup(own("no room", ago(4 * MINUTE)), "group-CREATOR1-1"),
+    inGroup(own("group", ago(3 * MINUTE)), "group-CREATOR1-2"),
+    message("contact", ago(2 * MINUTE))
+  );
+  await h.portals.createPortal({
+    ...ALICE,
+    threemaConversationId: "group-CREATOR1-2",
+    matrixRoomId: "!team:localhost",
+    conversationType: "group"
+  });
+  logged.length = 0;
+  await h.restart();
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  assert.deepEqual(h.texts(), ["group", "contact"]);
+  assert.equal(h.sent[0]!.roomId, "!team:localhost");
+  assert.equal(logged.filter((line) => line.includes("the group has no Matrix room yet")).length, 1);
+  assert.deepEqual(h.notices, []);
+});
+
+void test("own messages from before double puppeting was switched on do not come", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE)); // the first start after the update
+  h.beforeStart = (worker) => worker.deliver(own("before", ago(MINUTE)), message("contact", ago(MINUTE)));
+  let alice = await h.restart();
+  h.beforeStart = undefined;
+  alice.deliver(own("on", new Date()));
+  await until(() => h.sent.length === 2, "both");
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  await h.stop();
+
+  h.puppeting = false;
+  alice = await h.restart();
+  alice.deliver(message("contact while off", new Date()));
+  await until(() => h.sent.length === 3, "contact");
+  const whileOff = own("off", new Date());
+  await h.stop();
+
+  await delay(5);
+  h.puppeting = true;
+  h.beforeStart = (worker) => {
+    worker.deliver(whileOff);
+    h.beforeStart = undefined;
+  };
+  alice = await h.restart();
+  alice.deliver(own("on again", new Date()));
+  await until(() => h.sent.length === 4, "on again");
+  await h.stop();
+  await h.restart();
+  assert.deepEqual(h.texts(), ["contact", "on", "contact while off", "on again"]);
+  assert.deepEqual(h.asOwner, ["on", "on again"]);
+});
+
+/** A message from Matrix, as the bridge claims it before it is sent to Threema. */
+async function claim(h: Harness, eventId: string, content: Record<string, unknown>, at: Date, messageId?: string) {
+  h.fromMatrix.set(eventId, { msgtype: "m.text", ...content });
+  h.clock = () => at;
+  await h.events.recordEvent({ ...ALICE, direction: "matrix-to-threema", matrixEventId: eventId });
+  h.clock = undefined;
+  if (messageId !== undefined) {
+    await h.events.attachThreemaMessageId(ALICE.ownerMatrixUserId, ALICE.loginId, eventId, messageId);
+  }
+}
+
+void test("a message from Matrix does not come back, also if the bridge was killed right after sending it", async () => {
+  const at = ago(5 * MINUTE);
+  const reply = { body: "> <@bob:x> question\n\nreply", "m.relates_to": { "m.in_reply_to": { event_id: "$0" } } };
+  const h = await afterDowntime(own("known", at), own("killed", at), own("reply", at), own("other", at), {
+    ...own("killed", new Date(at.getTime() + 1)),
+    messageId: "again on the phone"
+  });
+  await h.portals.createPortal({
+    ...ALICE,
+    threemaConversationId: "contact-ECHOECHO",
+    matrixRoomId: "!room:localhost",
+    conversationType: "direct"
+  });
+  const before = new Date(at.getTime() - 100);
+  await claim(h, "$known", { body: "known" }, before, "known");
+  await claim(h, "$killed", { body: "killed" }, before);
+  await claim(h, "$reply", reply, before);
+  await claim(h, "$long ago", { body: "other" }, ago(60 * MINUTE));
+  const alice = await h.restart();
+  await until(() => h.sent.length === 2, "those from the phone");
+  assert.ok(!alice.fetched.includes("known"), "a file is not loaded in vain");
+  assert.deepEqual(h.asOwner, ["other", "killed"]);
+  // Now its reactions, edits and answers find it.
+  const eventOf = (id: string) =>
+    h.events.getMatrixEventIdForThreemaMessage(ALICE.ownerMatrixUserId, ALICE.loginId, id);
+  assert.deepEqual([await eventOf("killed"), await eventOf("reply")], ["$killed", "$reply"]);
+  await h.stop();
+  await h.restart();
+  assert.equal(h.sent.length, 2);
+});
+
+void test("a file from Matrix does not come back after a kill, but another one from the phone comes", async () => {
+  const file = (fileName: string, size: number, sentAt: Date) => ({
+    ...own(fileName, sentAt),
+    body: undefined,
+    media: { type: "file" as const, mimeType: "text/plain", fileName, bytes: Buffer.alloc(size) }
+  });
+  const at = ago(5 * MINUTE);
+  const h = await afterDowntime(
+    message("opens the room", ago(6 * MINUTE)),
+    file("phone", 4, at),
+    file("Matrix", 3, new Date(at.getTime() + 1))
+  );
+  const content = { msgtype: "m.file", url: "mxc://localhost/1", info: { size: 3 } };
+  await claim(h, "$file", content, new Date(at.getTime() - 100));
+  await h.restart();
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
+  assert.deepEqual(h.asOwner, ["phone"]);
+});
+
+void test("a text from the phone is not taken for a quote with the same ending that is being sent from Matrix", async () => {
+  const { h, alice } = await Harness.running();
+  alice.deliver(message("opens the room", new Date()));
+  await until(() => h.sent.length === 1, "room");
+  const quote = "> question\n\nanswer"; // typed, not a reply, so Threema gets it unchanged
+  await claim(h, "$quote", { body: quote }, new Date());
+  alice.deliver(own("answer", new Date()));
+  await until(() => h.sent.length === 2, "the text from the phone");
+  alice.deliver(own(quote, new Date()));
+  const { ownerMatrixUserId, loginId } = ALICE;
+  await until(
+    async () => (await h.events.getMatrixEventIdForThreemaMessage(ownerMatrixUserId, loginId, quote)) === "$quote",
+    "the one from Matrix"
+  );
+  assert.deepEqual(h.asOwner, ["answer"]);
+});
+
+void test("a file from the phone is not taken for one of unknown size that is being sent from Matrix", async () => {
+  const { h, alice } = await Harness.running();
+  alice.deliver(message("opens the room", new Date()));
+  await until(() => h.sent.length === 1, "room");
+  await claim(h, "$file", { msgtype: "m.file", url: "mxc://localhost/1" }, new Date());
+  const media = { type: "file" as const, mimeType: "text/plain", fileName: "phone", bytes: Buffer.alloc(4) };
+  alice.deliver({ ...own("phone", new Date()), body: undefined, media });
+  await until(() => h.sent.length === 2, "the file from the phone");
+  assert.deepEqual(h.asOwner, ["phone"]);
+});
+
+void test("a message that is just being sent from Matrix does not come back", async () => {
+  const { h, alice } = await Harness.running();
+  alice.deliver(message("opens the room", new Date()));
+  await until(() => h.sent.length === 1, "room");
+  // Its ID becomes known while the bridge looks for its event.
+  const list = h.events.listUnfinishedSends.bind(h.events);
+  await claim(h, "$new", { body: "new" }, new Date());
+  h.events.listUnfinishedSends = async (...args) => {
+    await h.events.attachThreemaMessageId(ALICE.ownerMatrixUserId, ALICE.loginId, "$new", "new");
+    return await list(...args);
+  };
+  alice.deliver(own("new", new Date()));
+  await delay(30);
+  assert.deepEqual(h.asOwner, []);
+});
+
+void test("own messages are caught up once, also if the bridge is stopped in between", async () => {
+  const ids = ["1", "2", "3", "4"];
+  const h = await afterDowntime(...ids.map((id, i) => own(id, ago(10 * MINUTE - i * 1000))));
+  h.sendMs = 15;
+  await h.restart();
+  assert.ok(h.sent.length < 4);
+  await h.stop();
+  await h.restart();
+  await until(() => h.sent.length === 4, "all");
+  assert.deepEqual(h.texts(), ids);
+});
+
+void test("own messages are repeated after an outage, before the contact's answer", async () => {
+  const { h, alice } = await Harness.running(20);
+  h.down = true;
+  alice.deliver(own("question", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  alice.deliver(message("answer", new Date(Date.now() + 1)));
+  await h.stop();
+  await h.restart();
+  h.down = false;
+  await until(() => h.sent.length === 2, "both");
+  assert.deepEqual(h.texts(), ["question", "answer"]);
+});
+
+void test("an own message that Matrix refuses is given up with a notice, and with it what refers to it", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.failing.add("own");
+  alice.deliver(own("own", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  void refer(h, "own", "react");
+  void refer(h, "own", "edit");
+  await until(() => h.tried.length >= 3, "more attempts");
+  assert.equal(h.changes.length, 2, "both wait");
+  await until(() => h.notices.length === 1 && h.changes.length === 0, "given up");
+  assert.match(h.notices[0]!, /- You to ECHOECHO, /);
+  assert.deepEqual([h.inMatrix, h.changesTried], [[], 0]);
+
+  h.failing.clear();
+  await refer(h, "own", "react"); // nothing to wait for
+  assert.deepEqual([h.inMatrix, h.changes], [[], []]);
+});
+
+void test("an own message that is not to be sent holds up nothing that refers to it", async () => {
+  const { h, alice } = await Harness.running(2);
+  const group = "group-CREATOR1-1";
+  alice.deliver({ ...own("own", new Date()), conversationTag: group });
+  await refer(h, "own", "react");
+  assert.deepEqual([h.inMatrix, h.changes, await h.anchor("alice")], [[], [], undefined]);
+});
+
+void test("an own message that is not to be sent is looked at only once", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.unanswered.add("stuck");
+  alice.deliver(message("stuck", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  alice.deliver({ ...own("own", new Date(Date.now() + 1)), conversationTag: "group-CREATOR1-1" });
+  await until(() => h.tried.length >= 5, "more passes");
+  assert.equal(alice.fetched.filter((id) => id === "own").length, 1);
+  assert.deepEqual(h.asOwner, []);
+});
+
+void test("a message without an answer is not given up only because own ones are skipped", async () => {
+  const { h, alice } = await Harness.running(2);
+  h.unanswered.add("stuck");
+  alice.deliver(message("stuck", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  for (let i = 0; i < 30; i++) {
+    alice.deliver({ ...own(`own ${i}`, new Date()), conversationTag: "group-CREATOR1-1" });
+    await delay(10); // more than 5 attempts that are 24 ms apart
+  }
+  assert.deepEqual(h.notices, []);
+  h.unanswered.clear();
+  await until(() => h.sent.length === 1, "sent");
+});
+
+void test("a deletion is not given up only because own messages are skipped", async () => {
+  const { h, alice } = await outageAfter(2);
+  h.down = false;
+  h.broken.add("redacted $1");
+  await refer(h, "old", "delete");
+  for (let i = 0; i < 30; i++) {
+    alice.deliver({ ...own(`own ${i}`, new Date()), conversationTag: "group-CREATOR1-1" });
+    await delay(10); // more than 5 attempts that are 24 ms apart
+  }
+  assert.deepEqual([h.notices, h.changes.length], [[], 1]);
+  await h.stop();
+});
+
+void test("an own message that arrives late does not drop the read receipt for the contact's messages", async () => {
+  const h = await afterDowntime(own("missed", ago(MINUTE)));
+  await h.startBridge(5_000, 20);
+  const alice = h.workers.get("alice")!;
+  h.readInMatrix(alice);
+  alice.backlogProcessed();
+  await until(() => alice.read.length === 1, "receipt after the start");
+
+  const file = own("file", new Date());
+  alice.deliverSlow(file);
+  h.readInMatrix(alice);
+  assert.equal(alice.read.length, 1, "it waits");
+  alice.finishDownload(file);
+  await until(() => alice.read.length === 2, "receipt after the file");
+  assert.deepEqual(h.asOwner, ["missed", "file"]);
+});
+
+void test("an own message that the phone sends late still comes", async () => {
+  const { h, alice } = await Harness.running();
+  await h.state.set(ALICE.ownerMatrixUserId, ALICE.loginId, "own_messages_since", "0");
+  await h.stop();
+  const again = await h.restart();
+  assert.notEqual(again, alice);
+  h.down = true;
+  again.deliver(own("late", ago(3 * 60 * MINUTE)));
+  await until(() => h.tried.length > 0, "first attempt");
+  h.down = false;
+  await until(() => h.sent.length === 1, "late");
+  assert.deepEqual(h.asOwner, ["late"]);
 });

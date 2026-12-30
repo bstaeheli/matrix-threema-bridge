@@ -266,7 +266,8 @@ it forks the compiled `dist/worker/worker.js`.
 - **Contacts' messages** (`apps/bridge/src/session/ContactMessageDelivery.ts`): one object per login brings
   them to Matrix, each one once. Live messages are sent directly. What was received while the worker was
   not running (#90), and what could not be sent (#124), is sent in a *pass* over Threema's message store.
-  Passes run in the background, one at a time per login.
+  Passes run in the background, one at a time per login. With double puppeting, the owner's own messages from the
+  Threema app take the same way (see "Own messages after a stop" below).
   1. Before the child is forked, the parent pins the anchor: the time of the newest
      `threema-to-matrix` event minus 60 s (7 days back if there is none). It is stored in
      `bridge_state` (`offline_backfill_since`) until nothing is missing, so neither live messages nor an
@@ -298,7 +299,8 @@ it forks the compiled `dist/worker/worker.js`.
      the others. While the homeserver is away, and for 1 min after it returned, the newer messages of the same chat are
      held back after every failure that is not about the message itself, also after a 500 with a Matrix error code:
      the homeserver can answer some requests before it can send. The price is that a message that always gets such an
-     error holds up its chat for that minute. After it, or without a return (overload), messages can appear in the
+     error holds up its chat for that minute, and for longer only if the homeserver does not answer `whoami` either and
+     nothing gets through in other chats. After it, or without a return (overload), messages can appear in the
      wrong order if the homeserver takes some of them, but not all.
   6. A message is given up after 5 failed attempts, each at least 1 min apart. An attempt counts only if
      the homeserver refused this message, or if another message got through in the same pass, so never
@@ -352,10 +354,11 @@ it forks the compiled `dist/worker/worker.js`.
   - A new edit replaces one that waits. A deletion replaces everything that waits for its message. A reaction and its
     withdrawal are both sent, in this order. Each attempt to send a reaction has the same transaction ID, so if only
     the answer was lost, the next attempt still gets the event ID, which the withdrawal needs.
-  - A change is given up after 5 failed attempts, each at least 1 min apart. They count if
+  - A change is given up after 5 failed attempts, each at least 1 min apart. An attempt counts if
     the homeserver refused the change, if an edit cannot be read, or if anything else of this login got through since
-    the last attempt that counted, in a pass or directly. That is in the log, and for a deletion the owner gets a notice.
-  - A reaction to a message of the owner that never gets to Matrix waits until the next restart.
+    the last attempt that counted, in a pass or directly. That is in the log, and for a deletion the owner gets a
+    notice.
+  - If the message itself was given up, or is not sent at all, the change is dropped at once, with a line in the log.
 
   Not repeated: read marks, of contacts and of the owner. The next one in the chat makes up for one that failed. After
   10 min without the message, there is a line in the log and the mark is lost. It is also lost if the bridge stops while
@@ -370,9 +373,30 @@ it forks the compiled `dist/worker/worker.js`.
   outage, and only this request keeps failing, or if it refuses it, the original is redacted anyway, so that it does
   not stay readable because of its edits. An edit that stays is in the log.
 
-  The message-store observer skips messages received more than 10 s before the child started; those are
-  the first pass's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send
-  per Threema message id, so it is sent once.
+  **Own messages after a stop** (#175). With double puppeting, passes also take what the owner wrote in the Threema app,
+  and send it as the owner:
+
+  - *Order:* own messages have no `receivedAt`. Upstream orders a chat by the `ordinal`, which is `receivedAt` for a
+    contact's message, and the time of sending for an own one, or of writing while it is not sent. The common list uses
+    it for own messages, so the order in Matrix is that of the Threema app.
+  - *Since when:* `bridge_state` contains the time when double puppeting was switched on (`own_messages_since`): the
+    first start of a login with it, also after an update from a version without this entry. A start without double
+    puppeting deletes the entry. What was written before is never sent.
+  - *Messages from Matrix* are own messages in Threema too. Their Threema ID is in `events`, so they are skipped. The
+    bridge learns this ID only after the message is in Threema. If it is killed in between, the row has no ID. So for
+    an own message without a row, the bridge looks for rows without an ID from the 10 min before the message was
+    written, and reads these events from Matrix. If one is a message with the same text, or a file of the same size, in
+    this room, the message is that one, and the row gets its ID. The row also stays if a worker ends during a send. A
+    message that the owner writes in Threema with the same text in this time is taken for the one from Matrix.
+  - *Not sent, but no reason to wait:* a message in a group without a room (#121), and one that the homeserver does not
+    let the bridge send as the owner. Both are in the log.
+  - A message that the homeserver refuses, for example because the file is too large, is repeated and given up like one
+    of a contact, with a notice.
+
+  The message-store observer skips contacts' messages received more than 10 s before the child started; those are
+  the first pass's job. It passes on own messages of any age when they are added, because a phone that was offline sends
+  them later. Of old files, it announces only that they are there, and the passes fetch them one by one. Where both see
+  a message, `ThreemaIncomingTextRouter` serializes check and send per Threema message id, so it is sent once.
 - **Pairing** (resolves COR-08): `!threema pair` → `ChildWorkerClient.startPairing` forks a transient
   **pairing child** (`BRIDGE_WORKER_MODE=pair`) that streams QR/emoji as `pairingState` events, writes
   key storage, and **exits**. `startPairing` resolves only after that exit, so the pairing connection
@@ -616,24 +640,19 @@ limited if the registration contains `rate_limited: false`. At startup, the brid
 and deletes them. An older version simply logs in again. If the homeserver is not reachable then, the tokens
 stay valid until the next start of the bridge.
 
-**Repeating own messages and reactions.** `OwnEventQueue` sends them one after the other per owner. After a
-server or connection error, a 429 or a timeout (60 s, 5 min for a file), it repeats a request after 1 s, 2 s and
-so on up to 60 s, or after the pause the homeserver asks for. An event is dropped 10 min after it arrived (but
-never without an attempt), or at once if 100 events of this owner are waiting. Files wait in the memory of the
-bridge process, which serves all users, so during an outage a new file is also dropped if the waiting files would
-exceed 100 MB for this owner or 200 MB altogether. A single larger file is accepted if no other one is waiting.
-A file is uploaded only once, however often its message is repeated. The owner gets one notice for all
-dropped events of an outage as soon as events can be sent again. The queue exists in memory only: unlike contacts'
-messages, own events that are waiting when the bridge stops are lost. Own read receipts are not repeated.
-Files from the owner's phone are added to the queue once they are downloaded, however long that takes; a download
-that fails is only logged.
+**Repeating own messages and reactions.** Own messages are repeated like those of contacts, see "Contacts' messages".
+For own reactions, there is `OwnEventQueue`, which sends them one after the other per owner. After a
+server or connection error, a 429 or a timeout (60 s), it repeats a request after 1 s, 2 s and
+so on up to 60 s, or after the pause the homeserver asks for. A reaction is dropped 10 min after it arrived (but
+never without an attempt), or at once if 100 of this owner are waiting. The owner gets one notice for all
+dropped reactions of an outage as soon as they can be sent again. The queue exists in memory only, so
+reactions that are waiting when the bridge stops are lost. Own read receipts are not repeated.
 
-A reaction or an answer needs the contact's message in Matrix. So before an own event is sent,
+A reaction needs its message in Matrix. So before one is sent,
 `ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 55 s, also if the session does
 not start, and for messages of that chat that are being sent. Then it tries the missing ones of that chat. If the
-homeserver does not take them because it is unavailable, the own event waits in its queue, within the limits above.
-It does not wait for a message that Matrix refuses: the answer is then sent without the reply link, and the reaction
-is not sent.
+homeserver does not take them because it is unavailable, the reaction waits in its queue, within the limits above.
+It does not wait for a message that Matrix refuses, and is then not sent.
 
 Repeating normally leaves no duplicates: the transaction ID of a message comes from its Threema ID, the echo
 stores the mapping, and the homeserver refuses a second equal reaction. But Synapse remembers the transaction IDs
@@ -650,7 +669,8 @@ reaction in the Threema app before the echo arrives, it stays in Matrix.
 
 **Own-message echo detection** is the crux of mirroring phone-sent messages: a message the bridge
 itself just sent Matrix→Threema reflects back through the same observer path used for phone-typed
-messages and must not loop back to Matrix. Two layers guard against it: (1) `ThreemaDesktopAdapter`
+messages and must not loop back to Matrix. Two layers guard against it, and a third one after a kill (see "Own messages
+after a stop"): (1) `ThreemaDesktopAdapter`
 tracks the `threemaMessageId` of every message it just sent in a short-lived pending-echo set
 (same seam as the own-reaction tracker above) and swallows the matching reflection; (2)
 `ThreemaIncomingTextRouter.routeOwnMessage` additionally checks whether the Threema message id is

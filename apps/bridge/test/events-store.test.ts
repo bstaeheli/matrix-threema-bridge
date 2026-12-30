@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { InMemoryBridgeEventStore, type BridgeEventStore } from "../src/storage/events.js";
+import { InMemoryBridgeEventStore, type BridgeEventStore, type RecordBridgeEventInput } from "../src/storage/events.js";
 import { SqlBridgeEventStore } from "../src/storage/SqlBridgeEventStore.js";
 import { SqliteBridgeDatabase } from "../src/storage/SqliteBridgeDatabase.js";
 
@@ -98,6 +98,34 @@ for (const impl of implementations) {
       assert.deepEqual(second, { inserted: false });
 
       assert.equal((await store.listEvents()).length, 1, "duplicate not persisted twice");
+    } finally {
+      await close();
+    }
+  });
+
+  void test(`${impl.name}: listUnfinishedSends finds the claims of a time without a Threema ID, newest first`, async () => {
+    const { store, close } = await impl.make();
+    try {
+      const alice = { ownerMatrixUserId: "@alice:localhost", loginId: "alice-login" };
+      const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second));
+      const claims: [string, number, Partial<RecordBridgeEventInput>?][] = [
+        ["$early", 9],
+        ["$first", 10],
+        ["$last", 20],
+        ["$sent", 15, { threemaMessageId: "1" }],
+        ["$mirrored", 15, { direction: "threema-to-matrix" }],
+        ["$of bob", 15, { ownerMatrixUserId: "@bob:localhost" }],
+        ["$other login", 15, { loginId: "other" }],
+        ["$late", 21]
+      ];
+      for (const [matrixEventId, second, more] of claims) {
+        const event = { ...alice, direction: "matrix-to-threema" as const, matrixEventId, timestamp: at(second) };
+        await store.recordEvent({ ...event, ...more });
+      }
+      const list = () => store.listUnfinishedSends(alice.ownerMatrixUserId, alice.loginId, at(10), at(20));
+      assert.deepEqual(await list(), ["$last", "$first"]);
+      await store.attachThreemaMessageId(alice.ownerMatrixUserId, alice.loginId, "$last", "2");
+      assert.deepEqual(await list(), ["$first"]);
     } finally {
       await close();
     }

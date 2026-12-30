@@ -1575,7 +1575,7 @@ function delay(ms: number): Promise<void> {
  * Strip the Matrix rich-reply plain-text fallback: the leading block of "> …" quote lines and the
  * blank line that separates it from the real reply. No fallback present → returned unchanged.
  */
-function stripReplyFallback(body: string): string {
+export function stripReplyFallback(body: string): string {
   if (!body.startsWith("> ")) return body;
   const lines = body.split("\n");
   let i = 0;

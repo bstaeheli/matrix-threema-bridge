@@ -163,15 +163,11 @@ async function startClient(calls: unknown[][]) {
         calls.push(["after", login, messageId]);
         await task();
       },
-      deliverChange: async (login: object, change: object) => void calls.push(["change", login, change]),
-      expectOwnMessage: () => {
-        calls.push(["expect"]);
-        return () => calls.push(["arrived"]);
-      }
+      deliverChange: async (login: object, change: object) => void calls.push(["change", login, change])
     },
     ownEvents: {
-      add: (owner: string, task: () => Promise<void>, bytes?: number) => {
-        calls.push(["add", owner, bytes]);
+      add: (owner: string, task: () => Promise<void>) => {
+        calls.push(["add", owner]);
         void task();
       }
     },
@@ -194,7 +190,7 @@ async function startClient(calls: unknown[][]) {
   };
 }
 
-void test("before a reaction or message of the owner is sent, the missing messages of the chat are", async () => {
+void test("before a reaction of the owner is sent, the missing messages of the chat are", async () => {
   const calls: unknown[][] = [];
   const emit = await startClient(calls);
   const conversationTag = "contact-ECHOECHO";
@@ -205,21 +201,11 @@ void test("before a reaction or message of the owner is sent, the missing messag
     emoji: "x",
     action: "apply"
   });
-  await emit("ownMessage", { conversationTag, messageId: "2", media: fakeMedia });
   assert.deepEqual(
     calls.map(([name, first, second]) =>
-      name === "add" ? [name, first, second] : name === "catchUp" ? [name, second] : [name]
+      name === "add" ? [name, first] : name === "catchUp" ? [name, second] : [name]
     ),
-    [
-      ["add", "@alice:localhost", undefined],
-      ["catchUp", conversationTag],
-      ["reaction"],
-      ["expect"],
-      ["add", "@alice:localhost", fakeMedia.bytes.length],
-      ["catchUp", conversationTag],
-      ["message"],
-      ["arrived"]
-    ]
+    [["add", "@alice:localhost"], ["catchUp", conversationTag], ["reaction"]]
   );
 });
 
@@ -256,13 +242,15 @@ void test("changes by a contact are handed over with all they need", async () =>
   );
 });
 
-void test("a message of the owner is expected until it is in Matrix", async () => {
+void test("a message of the owner takes the same way as those of the contacts", async () => {
   const calls: unknown[][] = [];
   const emit = await startClient(calls);
-  await emit("ownMessage", { conversationTag: "contact-ECHOECHO", messageId: "2", body: "x" });
+  const own = { createdAt: new Date() };
+  const message = { conversationTag: "contact-ECHOECHO", messageId: "2", body: "x", receivedAt: new Date(), own };
+  await emit("ownMessage", message);
   assert.deepEqual(
-    calls.map(([name]) => name),
-    ["expect", "add", "catchUp", "message", "arrived"]
+    calls.map(([name, , handedOver]) => [name, handedOver]),
+    [["deliver", message]]
   );
 });
 

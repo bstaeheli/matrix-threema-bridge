@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { BridgeStateStore } from "../storage/bridge-state.js";
 import type { BackfillMessageMedia } from "../threema/ThreemaBridgeClient.js";
-import { HomeserverUnavailableError, wasRefused } from "./homeserverErrors.js";
+import { HomeserverRefusedError, HomeserverUnavailableError, wasRefused } from "./homeserverErrors.js";
 
 /**
  * Up to v0.7.2, the bridge logged in as each owner and stored the access token in `bridge_state` under this
@@ -90,6 +90,15 @@ export type FetchLike = (
 type RequestBody =
   | { readonly kind: "json"; readonly value: Record<string, unknown> }
   | { readonly kind: "bytes"; readonly bytes: Buffer; readonly contentType: string };
+
+type OwnerRequest = [
+  ownerMatrixUserId: string,
+  method: string,
+  apiBase: "client" | "media",
+  path: string,
+  body?: RequestBody,
+  roomId?: string
+];
 
 export interface DoublePuppetServiceOptions {
   readonly enabled: boolean;
@@ -330,7 +339,8 @@ export class DoublePuppetService {
    * Send an `m.room.message` (m.text) as the owner (double puppeting, WP8/#60). `inReplyToEventId`
    * threads it as a Matrix rich reply (mirrors {@link MatrixAppServiceRoomService.sendTextAsGhost}'s
    * content shape, minus the html fallback — the owner's own client renders the relation natively).
-   * Returns the sent event id, or undefined on failure/disabled (single-puppet fallback).
+   * Returns the sent event id, or undefined if disabled or not allowed (single-puppet fallback). Throws a
+   * {@link HomeserverRefusedError} if the homeserver refused this very message.
    */
   public async sendMessageAsOwner(
     ownerMatrixUserId: string,
@@ -346,7 +356,7 @@ export class DoublePuppetService {
     if (options.inReplyToEventId !== undefined) {
       content["m.relates_to"] = { "m.in_reply_to": { event_id: options.inReplyToEventId } };
     }
-    const result = await this.#send(
+    const result = await this.#sendMessage(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -374,7 +384,7 @@ export class DoublePuppetService {
     const filename = media.fileName ?? `threema-media.${media.mimeType.split("/")[1] ?? "bin"}`;
     let contentUri = this.#uploaded.get(media);
     if (contentUri === undefined) {
-      const uploaded = await this.#send(
+      const uploaded = await this.#sendMessage(
         ownerMatrixUserId,
         "POST",
         "media",
@@ -399,7 +409,7 @@ export class DoublePuppetService {
     if (media.caption !== undefined && media.fileName !== undefined) {
       content["filename"] = media.fileName;
     }
-    const result = await this.#send(
+    const result = await this.#sendMessage(
       ownerMatrixUserId,
       "PUT",
       "client",
@@ -408,6 +418,18 @@ export class DoublePuppetService {
       roomId
     );
     return matrixEventIdOf(result);
+  }
+
+  /** The content of a message in this room. Undefined if there is none with this ID, or the owner cannot read it. */
+  public async getMessageContent(
+    ownerMatrixUserId: string,
+    roomId: string,
+    eventId: string
+  ): Promise<Record<string, unknown> | undefined> {
+    const path = `/rooms/${encodeURIComponent(roomId)}/event/${encodeURIComponent(eventId)}`;
+    const event = (await this.#send(ownerMatrixUserId, "GET", "client", path)) as
+      { readonly type?: string; readonly content?: Record<string, unknown> } | undefined;
+    return event?.type === "m.room.message" ? event.content : undefined;
   }
 
   /** The marker of an event that the owner can read. Fails if it cannot be read. */
@@ -430,7 +452,7 @@ export class DoublePuppetService {
   }
 
   /** {@link #send} for what is not worth repeating: undefined on any failure. */
-  async #request(...request: [string, string, "client" | "media", string, RequestBody, string?]): Promise<unknown> {
+  async #request(...request: OwnerRequest): Promise<unknown> {
     try {
       return await this.#send(...request);
     } catch (error) {
@@ -442,19 +464,24 @@ export class DoublePuppetService {
     }
   }
 
+  /** {@link #sendMessage} for what the user is not told about: undefined also if this very request was refused. */
+  async #send(...request: OwnerRequest): Promise<unknown> {
+    try {
+      return await this.#sendMessage(...request);
+    } catch (error) {
+      if (error instanceof HomeserverRefusedError) return undefined;
+      throw error;
+    }
+  }
+
   /**
    * Request as the owner against `/_matrix/{client,media}/v3`. Returns the response JSON, or undefined if the
-   * homeserver refused it (single-puppet fallback). Throws a {@link HomeserverUnavailableError} otherwise.
+   * homeserver does not let the owner do that (single-puppet fallback). Throws a {@link HomeserverRefusedError} if it
+   * refused this very request, for example because it is too large, and a {@link HomeserverUnavailableError} otherwise.
    * With a `roomId`, an owner who did not get into this room yet joins it first.
    */
-  async #send(
-    ownerMatrixUserId: string,
-    method: string,
-    apiBase: "client" | "media",
-    path: string,
-    body: RequestBody,
-    roomId?: string
-  ): Promise<unknown> {
+  async #sendMessage(...request: OwnerRequest): Promise<unknown> {
+    const [ownerMatrixUserId, method, apiBase, path, body, roomId] = request;
     if (!this.#enabled) return undefined;
     if (!this.#accepted.has(ownerMatrixUserId)) {
       const state = await this.#check(ownerMatrixUserId);
@@ -478,10 +505,10 @@ export class DoublePuppetService {
     if (errcode === "M_DUPLICATE_ANNOTATION") return {};
     const unauthorized = status === 401 && errcode !== undefined;
     if (!unauthorized && !wasRefused({ statusCode: status, errcode })) {
-      throw new HomeserverUnavailableError(`status ${status} ${errcode ?? ""}`.trim(), retryAfterMs);
+      throw new HomeserverUnavailableError(`status ${status} ${errcode ?? ""}`.trim(), retryAfterMs, status);
     }
     if (status === 403 && roomId !== undefined && (await this.#joinIfNeverJoined(ownerMatrixUserId, roomId))) {
-      return await this.#send(ownerMatrixUserId, method, apiBase, path, body); // without roomId: only once
+      return await this.#sendMessage(ownerMatrixUserId, method, apiBase, path, body); // without roomId: only once
     }
     // Status + errcode only — never echo headers or bodies (they could carry a token).
     this.#logger?.warn(
@@ -489,7 +516,8 @@ export class DoublePuppetService {
       "Homeserver refused a request as the owner; skipping owner attribution"
     );
     // Only this room, or the owner altogether?
-    if (status === 401 || status === 403) await this.#check(ownerMatrixUserId);
+    if (status !== 401 && status !== 403) throw new HomeserverRefusedError(status, errcode);
+    await this.#check(ownerMatrixUserId);
     return undefined;
   }
 

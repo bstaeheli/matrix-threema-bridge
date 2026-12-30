@@ -8,6 +8,7 @@ import {
   type MatrixTextMessageEvent,
   type ThreemaClientRegistry
 } from "../src/matrix/AppServiceTextMessageRouter.js";
+import { WorkerInterruptedError } from "../src/worker/ipc-protocol.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryReactionStore } from "../src/storage/reactions.js";
@@ -624,6 +625,32 @@ void test("a send failure releases the claim so a subsequent delivery re-sends",
   assert.equal(retried.deduplicated, undefined);
   assert.equal(retried.sentMessage?.threemaMessageId, "threema-retry");
   assert.equal((await events.listEvents()).length, 1, "successful retry recorded once");
+});
+
+void test("the claim stays if Threema may have the message, so that it does not come back as an own one", async () => {
+  for (const [error, stays] of [
+    [new WorkerInterruptedError("worker gone"), true],
+    [new Error("Sent media message could not be located"), true],
+    [new Error("Contact not found"), false]
+  ] as const) {
+    const portals = new InMemoryPortalStore();
+    const events = new InMemoryBridgeEventStore();
+    const clients = new FakeClientRegistry();
+    const client = { sendTextMessage: () => Promise.reject(error) } as unknown as ThreemaBridgeClient;
+    clients.addClient("@alice:localhost", "alice-login", client);
+    await portals.createPortal({
+      ownerMatrixUserId: "@alice:localhost",
+      loginId: "alice-login",
+      matrixRoomId: "!alice-threema:localhost",
+      threemaConversationId: "contact-ECHOECHO",
+      conversationType: "direct"
+    });
+    const router = new AppServiceTextMessageRouter({ clients, events, portals });
+    const content = { msgtype: "m.text", body: "hi" };
+    const event = { eventId: "$1", roomId: "!alice-threema:localhost", sender: "@alice:localhost", content };
+    await assert.rejects(router.routeMatrixEvent(event), error);
+    assert.equal((await events.listEvents()).length, stays ? 1 : 0, error.message);
+  }
 });
 
 void test("an owner-token double-puppet own-message mirror is suppressed, not re-sent to Threema (WP8/#60)", async () => {

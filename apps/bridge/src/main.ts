@@ -186,6 +186,7 @@ async function main(): Promise<void> {
       eventStore,
       bridgeState: bridgeStateStore,
       changes: new SqlContactChangeStore({ executor: database }),
+      sendsOwnMessages: config.double_puppet.enabled,
       logger,
       notifyOwner,
       homeserver: new HomeserverWatch({

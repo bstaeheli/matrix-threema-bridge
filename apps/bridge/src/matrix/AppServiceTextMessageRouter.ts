@@ -3,7 +3,7 @@ import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
 import type { BackfillMessageMedia, SentThreemaMessage, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
-import { toError, UserFacingError } from "../userMessage.js";
+import { mayHaveArrived, toError, UserFacingError } from "../userMessage.js";
 import { withTimeout } from "../worker/ChildWorkerClient.js";
 import {
   detectHeifType,
@@ -367,10 +367,13 @@ export class AppServiceTextMessageRouter {
     try {
       sentMessage = await this.#routeMessage(client, portal, event);
     } catch (error) {
-      // Send failed: release the claim so a retry/redelivery can re-send.
-      await this.#events.releaseEvent(portal.ownerMatrixUserId, portal.loginId, {
-        matrixEventId: event.eventId
-      });
+      // Send failed: release the claim so a retry/redelivery can re-send. But if Threema may have the message, the
+      // claim is what tells it from one that the owner wrote there (ThreemaIncomingTextRouter.#isFromMatrix).
+      if (!mayHaveArrived(error)) {
+        await this.#events.releaseEvent(portal.ownerMatrixUserId, portal.loginId, {
+          matrixEventId: event.eventId
+        });
+      }
       throw error;
     }
 

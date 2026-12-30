@@ -7,14 +7,6 @@ const DEFAULT_RETRY_DELAY_MS = 1_000;
 const MAX_RETRY_FACTOR = 60;
 const DEFAULT_MAX_AGE_MS = 10 * 60_000;
 const MAX_WAITING = 100;
-/**
- * Files wait in the memory of this process, which serves all owners. So during an outage, their size is limited,
- * per owner and altogether. A file is always accepted if no other one is waiting.
- */
-const MAX_OWNER_BYTES = 100 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
-/** An attempt that takes longer than this counts as an outage for the size limits. */
-const SLOW_ATTEMPT_MS = 60_000;
 
 export interface OwnEventQueueOptions {
   readonly logger: Pick<Logger, "warn" | "error">;
@@ -24,25 +16,21 @@ export interface OwnEventQueueOptions {
   readonly maxAgeMs?: number;
 }
 
-/** Brings one message or reaction to Matrix. If it throws, it is called again, unless Matrix refused it. */
+/** Brings one reaction to Matrix. If it throws, it is called again, unless Matrix refused it. */
 export type OwnEventTask = () => Promise<void>;
 
 interface OwnerQueue {
   tail: Promise<void>;
   waiting: number;
-  /** Size of the waiting files. */
-  bytes: number;
-  /** Since when the current event is being sent. */
-  startedAt: number;
   /** The last attempt failed. */
   failing: boolean;
   dropped: number;
 }
 
 /**
- * Brings what owners do in the Threema app to Matrix, one after the other per owner. While the homeserver is
- * unavailable, an event is repeated for a limited time: unlike contacts' messages, own events cannot be
- * found again later, so they only exist in memory here (#125).
+ * Brings the reactions that owners make in the Threema app to Matrix, one after the other per owner. While the
+ * homeserver is unavailable, one is repeated for a limited time: unlike messages, they cannot be found again later,
+ * so they only exist in memory here (#125).
  */
 export class OwnEventQueue {
   readonly #options: OwnEventQueueOptions;
@@ -57,44 +45,23 @@ export class OwnEventQueue {
     this.#maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   }
 
-  /** `bytes` is the size of the file, if there is one. */
-  public add(ownerMatrixUserId: string, task: OwnEventTask, bytes = 0): void {
+  public add(ownerMatrixUserId: string, task: OwnEventTask): void {
     let queue = this.#owners.get(ownerMatrixUserId);
     if (queue === undefined) {
-      queue = { tail: Promise.resolve(), waiting: 0, bytes: 0, startedAt: 0, failing: false, dropped: 0 };
+      queue = { tail: Promise.resolve(), waiting: 0, failing: false, dropped: 0 };
       this.#owners.set(ownerMatrixUserId, queue);
     }
     if (queue.waiting >= MAX_WAITING) {
       this.#drop(ownerMatrixUserId, queue, "too many are waiting");
       return;
     }
-    if (bytes > 0 && this.#isStuck(queue) && !this.#hasRoomFor(bytes, queue)) {
-      this.#drop(ownerMatrixUserId, queue, "too large files are waiting");
-      return;
-    }
     const owner = queue;
     const deadline = Date.now() + this.#maxAgeMs;
     owner.waiting++;
-    owner.bytes += bytes;
     owner.tail = owner.tail.then(async () => {
-      owner.startedAt = Date.now();
       await this.#run(ownerMatrixUserId, owner, task, deadline);
       owner.waiting--;
-      owner.bytes -= bytes;
     });
-  }
-
-  /** While everything works, many files at once are only there for a short time. */
-  #isStuck({ failing, waiting, startedAt }: OwnerQueue): boolean {
-    return waiting > 0 && (failing || Date.now() - startedAt > SLOW_ATTEMPT_MS);
-  }
-
-  #hasRoomFor(bytes: number, queue: OwnerQueue): boolean {
-    let total = 0;
-    for (const owner of this.#owners.values()) total += owner.bytes;
-    return (
-      (queue.bytes === 0 || queue.bytes + bytes <= MAX_OWNER_BYTES) && (total === 0 || total + bytes <= MAX_TOTAL_BYTES)
-    );
   }
 
   /** For the shutdown: nothing is sent any more, and no pause is waited for. */
@@ -157,7 +124,7 @@ export class OwnEventQueue {
         await this.#options.notifyOwner(
           ownerMatrixUserId,
           "⚠️ Your homeserver was unavailable for too long. Missing in Matrix because of that: " +
-            `${dropped} of your messages or reactions from the Threema app. Your contacts received them.`
+            `${dropped} of your reactions from the Threema app. Your contacts received them.`
         );
       } catch (err) {
         this.#options.logger.warn(
