@@ -179,11 +179,17 @@ async function createMinimalUpstreamFixture(): Promise<string> {
     path.join("apps", "desktop", "src", "common", "network", "protobuf", "index.ts"),
     "export function createEndpointService() {}"
   );
-  await writeFixture(
-    upstreamRoot,
-    path.join("apps", "desktop", "src", "common", "network", "protocol", "task", "csp", "outgoing-delete-message.ts"),
-    "export class OutgoingDeleteMessageTask {}"
-  );
+  for (const [file, name] of [
+    ["error", "ConnectionClosed"],
+    ["file-storage", "FileStorageError"],
+    ["network/protocol/task/csp/outgoing-conversation-message", "OutgoingConversationMessageTask"],
+    ["network/protocol/task/csp/outgoing-delete-message", "OutgoingDeleteMessageTask"],
+    ["network/protocol/task/csp/outgoing-edit-message", "OutgoingEditMessageTask"],
+    ["network/protocol/task/csp/outgoing-message-reaction", "OutgoingMessageReactionTask"]
+  ] as const) {
+    const source = `export class ${name} {}`;
+    await writeFixture(upstreamRoot, path.join("apps", "desktop", "src", "common", `${file}.ts`), source);
+  }
   await writeFixture(
     upstreamRoot,
     path.join("apps", "desktop", "src", "common", "dom", "utils", "endpoint.ts"),

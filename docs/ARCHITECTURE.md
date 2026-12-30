@@ -204,8 +204,9 @@ it forks the compiled `dist/worker/worker.js`.
 - **Connection status:** in a running child, Threema's own code reconnects every 5 s and reports no error. The child
   sends each change of the state (`connectionState`), and `ConnectionTracker`
   (`apps/bridge/src/session/ConnectionTracker.ts`) turns it into what `status` shows. Five connections in a row that
-  reached the server and ended within a minute count as failing, for example because of one message that can never be
-  sent. This is only shown; nothing is restarted.
+  reached the server and ended within a minute count as failing. If that lasts for 5 minutes, the user gets one notice in
+  the management room, and the next one only after a connection that lasted an hour. Nothing is restarted. A lost internet
+  connection does not count.
 - **Refusal** (`apps/bridge/src/session/sessionRefusal.ts`): if Threema refuses a session for good (for
   example because the device was removed in the app), it is not reconnected. The worker stops, the user
   gets one message in the management room, and the login gets the status `error`, so it does not start
@@ -219,8 +220,9 @@ it forks the compiled `dist/worker/worker.js`.
   is never sent. After each session start, the bridge names such messages (`sentAt` is empty) in one notice per chat.
   - It does not send them again. The notice does not claim that they are lost either, as the worker can also end
     between the confirmation and saving it.
-  - Only messages from before this session start, which come from Matrix (they have a `matrix-to-threema` row in
-    `events`). Messages that the user wrote on the phone have no `sentAt` either until the phone reports it.
+  - Only messages from before this session start, or given up in this session (see "Messages that fail" below), which
+    come from Matrix (they have a `matrix-to-threema` row in `events`). Messages that the user wrote on the phone have no
+    `sentAt` either until the phone reports it.
   - A message that was delivered or read counts as sent. The confirmation can be in the backlog of the reflection queue,
     so the bridge waits for that first, but not longer than 45 s.
   - The notice has the time and a link to each message, but not its text, which the user may have deleted meanwhile.
@@ -229,12 +231,35 @@ it forks the compiled `dist/worker/worker.js`.
     homeserver has it. If that fails, the bridge tries again after 30 s, later up to every 5 min, with the same
     transaction ID. If the room refuses the notice, the next session tries again.
   - Nothing waits for this, neither new messages nor a stop.
-  - Upstream's own edit or deletion of a message without `sentAt` would fail again after each connect and block the
-    queue. So the runtime refuses the edit, and sends the deletion in another way, as some members of a group may have
-    the message.
+  - The runtime refuses edits and reactions of such a message. It sends a deletion, as some members of a group may have
+    the message. It never uses upstream's own deletion: that one fails without `sentAt`, and keeps the chat locked until
+    Threema has confirmed it.
   - Reactions, read marks, edits and deletions that were still queued are lost without a notice. So is a message that
     the worker does not have yet when the bridge ends, for example because its file is still being loaded: the row in
     `events` has neither the room nor the kind of the event, so it does not tell what is missing.
+- **Messages that fail** (`guardOutgoingTasks` in the runtime file, #167): upstream runs its queue one by one. A task that
+  fails ends the connection and stays first in the queue, so one message that always fails would block both directions.
+  The runtime wraps the tasks for messages, edits, reactions and deletions, without a change to upstream.
+  - A task that fails before it wrote anything, for example because the upload of a file is refused, leaves the queue. The
+    connection stays. It is tried again after 10 s, 30 s, 1, 2, 5 and 10 min, then given up. Attempts without a login do
+    not count. If the file is missing in the profile, it is given up at once. An edit is given up after 1 min 40 s: it fails
+    like this only if the phone has not reported the message as sent.
+  - Upstream does not expect that the connection ends while it reflects the "sent" state of a message, or while it handles
+    a message from another device during a task. Each of these would end the worker. `patchConnectionEnd` changes these two
+    lines when the runtime is bundled.
+  - If the connection ends while a task runs, the task stays first in the queue, as in upstream. If it had written something
+    on three connections that ended, it may be the reason, so it leaves the queue too. After that, it is tried only on a
+    connection that has lasted a minute, one such task at a time, and each connection that ends costs an attempt. If this
+    takes more than an hour (without the time when no server is reached), it is given up.
+  - A task that fails after it wrote something also leaves the queue, and the error goes on to upstream.
+  - Edits and reactions stay behind their message. If it is given up, they are refused. A deletion cancels everything that
+    waits, and is sent only if a recipient may have the message.
+  - What waits is only in memory. A stop does not wait for it, and the notice after the next start names it.
+  - A message that is given up gets the notice of "Unsent messages" above (event `messageGivenUp`), whose text says whether
+    it can have arrived.
+  - Known limits: a hanging upload blocks the queue until Node's `fetch` ends it after 5 min. If a server neither confirms a
+    message nor ends the connection, the queue waits. A reaction that is given up is only in the log. If the profile
+    picture that is due with a message cannot be uploaded, the message is given up too, after about 20 min.
 - **Contacts' messages** (`apps/bridge/src/session/ContactMessageDelivery.ts`): one object per login brings
   them to Matrix, each one once. Live messages are sent directly. What was received while the worker was
   not running (#90), and what could not be sent (#124), is sent in a *pass* over Threema's message store.
@@ -958,7 +983,7 @@ pnpm run test:bridge
 ```
 
 Then audit new `import.meta.env` keys (the runtime bundler fails with "Unresolved import.meta.env
-keys"), the bundle-time patch markers (`createVendorBlobFetchHardeningPlugin`), TLS pins, new
+keys"), the bundle-time patch markers (`createVendorBlobFetchHardeningPlugin`, `patchConnectionEnd`), TLS pins, new
 upstream profile DB migrations (they run automatically on the first worker start; raise
 `threema.worker_startup_timeout_seconds` if they are slow) and Docker/CI pnpm versions.
 

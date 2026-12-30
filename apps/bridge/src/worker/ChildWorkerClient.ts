@@ -165,6 +165,10 @@ export interface ChildWorkerClientOptions {
   readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
+  /** The connection has been failing for minutes. See {@link ConnectionTracker}. */
+  readonly onConnectionFailing?: () => void;
+  /** {@link ThreemaBridgeClient.listUnsentMessages} names one more message. */
+  readonly onMessageGivenUp?: () => void;
   /** Management command prefix for messages to the user. Default `!threema`. */
   readonly commandPrefix?: string;
   /** True while the bridge tries on its own to bring this session up again. Only for messages to the user. */
@@ -245,6 +249,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onOwnReadReceipt: ((receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>) | undefined;
   readonly #onOwnMessage: ((message: IncomingThreemaOwnMessageEvent) => void | Promise<void>) | undefined;
   readonly #onConnectionError: ((error: Error) => void) | undefined;
+  readonly #onConnectionFailing: (() => void) | undefined;
+  readonly #onMessageGivenUp: (() => void) | undefined;
   readonly #commandPrefix: string;
   readonly #isReconnecting: () => boolean;
   readonly #logger: pino.Logger | undefined;
@@ -283,6 +289,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onOwnReadReceipt = options.onOwnReadReceipt;
     this.#onOwnMessage = options.onOwnMessage;
     this.#onConnectionError = options.onConnectionError;
+    this.#onConnectionFailing = options.onConnectionFailing;
+    this.#onMessageGivenUp = options.onMessageGivenUp;
     this.#commandPrefix = options.commandPrefix ?? "!threema";
     this.#isReconnecting = options.isReconnecting ?? (() => false);
     this.#logger = options.logger;
@@ -349,7 +357,9 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     const { modulePath } = resolveWorkerForkTarget(import.meta.url);
     const child = this.#spawnChild({ modulePath, env: childEnv });
     this.#child = child;
-    this.#connection = new ConnectionTracker();
+    this.#connection = new ConnectionTracker(() => {
+      if (this.#child === child && !this.#stopping) this.#onConnectionFailing?.();
+    });
 
     return new Promise<LoadedThreemaIdentity>((resolve, reject) => {
       let settled = false;
@@ -452,6 +462,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
             case "connectionState":
               this.#connection.update(event.state);
+              break;
+
+            case "messageGivenUp":
+              if (!this.#stopping) this.#onMessageGivenUp?.();
               break;
 
             case "pairingState":

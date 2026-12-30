@@ -1049,3 +1049,23 @@ void test("the connection status comes from the current worker only", async () =
   assert.equal(client.connectionStatus, "interrupted");
   await client.disconnect();
 });
+
+void test("a connection that keeps failing is reported", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reports = 0;
+  const child = new FakeChild();
+  const client = new ChildWorkerClient({
+    loginId: "alice",
+    profileDir: "/tmp/alice",
+    onConnectionFailing: () => (reports += 1),
+    spawnChild: () => child
+  });
+  const loaded = client.loadExistingIdentity({ keyStoragePassword: "pw" });
+  child.emitReady();
+  await loaded;
+  for (let i = 0; i < 5; i++) {
+    for (const state of [0, 1, 4]) child.emit("message", { kind: "event", type: "connectionState", state });
+  }
+  t.mock.timers.tick(5 * 60_000);
+  assert.equal(reports, 1);
+});

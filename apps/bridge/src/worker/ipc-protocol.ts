@@ -261,6 +261,12 @@ export interface ConnectionStateEvent {
   readonly state: number;
 }
 
+/** `listUnsent` names the message. */
+export interface MessageGivenUpEvent {
+  readonly kind: "event";
+  readonly type: "messageGivenUp";
+}
+
 export interface PairingStateEvent {
   readonly kind: "event";
   readonly type: "pairingState";
@@ -285,6 +291,7 @@ export type ChildEvent =
   | OwnMessageEvent
   | ConnectionErrorEvent
   | ConnectionStateEvent
+  | MessageGivenUpEvent
   | PairingStateEvent
   | FatalEvent;
 

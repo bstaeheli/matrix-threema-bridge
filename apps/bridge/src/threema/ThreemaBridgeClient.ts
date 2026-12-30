@@ -36,8 +36,8 @@ export interface ThreemaBridgeClient {
   /** Fetch one listed message. Rejects only when the session is gone. */
   fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult>;
   /**
-   * Messages from before this session that Threema has not confirmed, oldest first. Some can be from the phone, which
-   * reports the confirmation later.
+   * Messages from before this session that Threema has not confirmed, and those that were given up in this session,
+   * oldest first. Some can be from the phone, which reports the confirmation later.
    */
   listUnsentMessages(): Promise<readonly UnsentMessage[]>;
   /** Before a stop: waits up to 10 s until Threema has what is queued, but not without a connection. Never rejects. */
@@ -54,6 +54,10 @@ export interface UnsentMessage {
   readonly conversationTag: string;
   readonly messageId: string;
   readonly createdAt: Date;
+  /** Set if the bridge gave it up in this session. */
+  readonly givenUp?: { readonly mayHaveArrived: boolean };
+  /** Its deletion is on the way to Threema. */
+  readonly isBeingDeleted?: boolean;
 }
 
 export interface BackfillCandidateList {
@@ -232,6 +236,7 @@ export interface ThreemaDesktopAdapterOptions {
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
   readonly onConnectionState?: (state: number) => void;
+  readonly onMessageGivenUp?: () => void;
   readonly backendHost?: {
     loadExistingIdentity(
       options: LoadExistingIdentityOptions & {
@@ -246,6 +251,7 @@ export interface ThreemaDesktopAdapterOptions {
         readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
         readonly onConnectionError?: (error: Error) => void;
         readonly onConnectionState?: (state: number) => void;
+        readonly onMessageGivenUp?: () => void;
       }
     ): Promise<LoadedThreemaIdentity>;
     startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;

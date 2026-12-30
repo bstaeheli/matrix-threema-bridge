@@ -366,6 +366,9 @@ async function bootstrap(): Promise<void> {
     },
     onConnectionState: (state) => {
       send({ kind: "event", type: "connectionState", state });
+    },
+    onMessageGivenUp: () => {
+      send({ kind: "event", type: "messageGivenUp" });
     }
   });
 

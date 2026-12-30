@@ -14,8 +14,13 @@
     import { get as httpsGet } from "node:https";
     import { Backend } from "~/common/dom/backend";
     import { createEndpointService } from "~/common/dom/utils/endpoint";
+    import { ConnectionClosed } from "~/common/error";
+    import { FileStorageError } from "~/common/file-storage";
     import { TRANSFER_HANDLER } from "~/common/index";
+    import { OutgoingConversationMessageTask } from "~/common/network/protocol/task/csp/outgoing-conversation-message";
     import { OutgoingDeleteMessageTask } from "~/common/network/protocol/task/csp/outgoing-delete-message";
+    import { OutgoingEditMessageTask } from "~/common/network/protocol/task/csp/outgoing-edit-message";
+    import { OutgoingMessageReactionTask } from "~/common/network/protocol/task/csp/outgoing-message-reaction";
     import { PROXY_HANDLER } from "~/common/utils/endpoint";
 
     if (globalThis.MessageChannel === undefined) {
@@ -417,7 +422,8 @@
     // Upstream keeps the tasks that send messages only in memory. A message that was still waiting when
     // the last process ended is in the database without sentAt, and nothing ever sends it.
     // Phone-sent messages have no sentAt either until the phone reports it, so the parent must pick its own.
-    function createUnsentMessages(handle) {
+    // `getLost` tells about the messages that guardOutgoingTasks gave up.
+    function createUnsentMessages(handle, { getLost }) {
       const services = handle.connectionManager._services;
       const startedAt = Date.now();
       const deletions = new Map(); // they wait for a connection
@@ -427,7 +433,7 @@
           ctx !== 1 || // MessageDirection.OUTBOUND
           type === "deleted" ||
           view.sentAt !== undefined ||
-          view.createdAt.getTime() >= startedAt // it is being sent
+          (view.createdAt.getTime() >= startedAt && !getLost(view.id)) // it is being sent
         ) {
           return false;
         }
@@ -451,7 +457,14 @@
                 if (!isLeftOver(message)) continue;
                 const { id, createdAt } = message.view;
                 const messageId = id.toString();
-                if (!deletions.has(messageId)) unsent.push({ conversationTag, messageId, createdAt });
+                const lost = getLost(id);
+                unsent.push({
+                  conversationTag,
+                  messageId,
+                  createdAt,
+                  ...(lost && { givenUp: { mayHaveArrived: lost.written } }),
+                  ...(deletions.has(messageId) && { isBeingDeleted: true }),
+                });
               } catch (err) {
                 hlog("warn", "[headless] could not look at a message for the unsent ones:", err?.message ?? err);
               }
@@ -463,24 +476,273 @@
         return unsent.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       }
 
-      // Upstream's own deletion of an unsent message fails and blocks the queue. Whether a recipient has the
-      // message is not known (it can be some members of a group), so send the deletion anyway.
-      async function deleteLeftOver(conversation, messageId) {
+      // Upstream's own deletion fails for an unsent message, and keeps the chat locked until Threema has confirmed it,
+      // which also blocks incoming messages. Whether a recipient has an unsent message is not known (it can be some
+      // members of a group), so the deletion is sent anyway.
+      async function deleteOwnMessage(conversation, messageId) {
         const { controller } = conversation.get();
         const msgStore = controller.getMessage(BigInt(messageId));
-        if (!msgStore || !isLeftOver(msgStore.get())) return false;
+        const message = msgStore?.get();
+        if (message?.type === "deleted") return;
+        const deletedAt = new Date();
+        if (message?.ctx !== 1) {
+          await controller.markMessageAsDeleted.fromLocal(BigInt(messageId), deletedAt); // refuses it
+          return;
+        }
         if (!deletions.has(messageId)) {
-          const deletedAt = new Date();
           const sentMessage = { get: () => ({ view: { id: BigInt(messageId), sentAt: deletedAt } }) };
           const task = new OutgoingDeleteMessageTask(services, controller.receiver().get(), sentMessage, deletedAt);
           const mark = () => controller.markMessageAsDeleted.fromSync(undefined, BigInt(messageId), deletedAt);
-          deletions.set(messageId, services.taskManager.schedule(task).then(mark));
+          const deleted = services.taskManager.schedule(task).then(mark);
+          deletions.set(messageId, deleted.finally(() => deletions.delete(messageId)));
         }
         await deletions.get(messageId);
+      }
+
+      return { isLeftOver, list, deleteOwnMessage };
+    }
+
+    // Upstream runs its queue one by one, and a task that fails ends the connection and stays first in the queue. So one
+    // message that always fails would block everything, in both directions. Here, messages, edits, reactions and
+    // deletions leave the queue when they fail, wait outside of it, and are given up after some attempts.
+    //
+    // - Fails before it wrote anything (for example the upload of a file): it leaves, and the connection stays.
+    // - The connection ends while it runs: it stays first, as in upstream. If it had written something each time, it
+    //   leaves after three connections, as it may be the reason. Then it is tried alone, on a stable connection.
+    // - Fails after it wrote something: it leaves, and the error goes on to upstream, which ends the connection.
+    //
+    // What belongs to the same message keeps its order. `onLost` is called for each message that is given up.
+    function guardOutgoingTasks(
+      manager,
+      onLost,
+      {
+        pausesMs = [10, 30, 60, 120, 300, 600].map((s) => s * 1000),
+        maxWaitMs = 3600_000,
+        stableMs = 60_000,
+        tickMs = 1000,
+      } = {},
+    ) {
+      const MAX_CUTS = 3;
+      const CHAT_SERVER_ENDED = [4000, 4001, 4009]; // CloseCode.CSP_*
+      const { taskManager } = manager._services;
+      const jobs = new Set(); // in the order in which they came; those without `item` wait outside of the queue
+      const lost = new Map(); // messages that are not sent any more: ID -> { written }
+      let timer;
+      let connectedAt;
+      let isConnecting = false;
+      let reachedServerAt = Date.now();
+
+      manager.state.subscribe((state) => {
+        isConnecting = state === 0 || state === 4; // CONNECTING, DISCONNECTED
+        connectedAt = state === 3 ? Date.now() : undefined; // CONNECTED
+        if (!isConnecting) reachedServerAt = Date.now();
+      });
+
+      function describeTask(task) {
+        if (task instanceof OutgoingConversationMessageTask) return ["message", task._messageModelStore.get().view.id];
+        if (task instanceof OutgoingDeleteMessageTask) return ["deletion", task._messageModelStore.get().view.id];
+        if (task instanceof OutgoingEditMessageTask) return ["edit", task._messageId];
+        if (task instanceof OutgoingMessageReactionTask) return ["reaction", task._reactedMessageId];
+        return undefined;
+      }
+
+      function olderJobs(job) {
+        const all = [...jobs];
+        return all.slice(0, all.indexOf(job)).filter(({ messageId }) => messageId === job.messageId);
+      }
+
+      function finish(job, result) {
+        jobs.delete(job);
+        job.resolve(result);
+      }
+
+      function giveUp(job, err) {
+        jobs.delete(job);
+        hlog("warn", `[headless] giving up the ${job.kind} of message ${job.messageId}:`, err?.message ?? err);
+        job.reject(err);
+        if (job.kind !== "message") return;
+        lost.set(job.messageId, { written: job.written });
+        for (const other of [...jobs]) {
+          if (other.messageId !== job.messageId || other.kind === "deletion") continue;
+          jobs.delete(other);
+          other.reject(new Error(`Message was never sent, so there is no ${other.kind}: ${job.messageId}`));
+        }
+        onLost();
+      }
+
+      // The user deleted the message.
+      function cancel(others) {
+        for (const other of others) {
+          if (other.kind === "message") lost.set(other.messageId, { written: other.written });
+          finish(other);
+        }
+      }
+      // True if no recipient can have the message.
+      const isUnknownToAll = (messageId) => lost.get(messageId)?.written === false;
+
+      function wait(job, item, pauseMs = 0) {
+        item.left = true; // upstream's queue may still have it for the next connection
+        job.item = undefined;
+        job.dueAt = Date.now() + pauseMs;
+        startTimer();
+      }
+
+      function retryLater(job, item, err, { isCounted = true, endsConnection = false } = {}) {
+        if (endsConnection && !job.endsConnection) {
+          job.endsConnection = true;
+          job.attempts = Math.max(job.attempts, 2); // start with a longer pause
+        }
+        // An edit has no file. If it fails like this, its message is from the phone, which has not reported it as sent.
+        const isTooEarly = job.kind === "edit" && !job.written;
+        const pauseMs = isTooEarly && job.attempts >= 3 ? undefined : pausesMs[job.attempts];
+        const isGone = err instanceof FileStorageError && err.type === "not-found";
+        if (isGone || pauseMs === undefined) {
+          item.left = true;
+          giveUp(job, err);
+          return;
+        }
+        if (isCounted) job.attempts += 1;
+        job.lastError = err;
+        wait(job, item, pauseMs);
+        hlog(
+          "warn",
+          `[headless] could not send the ${job.kind} of message ${job.messageId}, next attempt in ${pauseMs / 1000} s:`,
+          err?.message ?? err,
+        );
+      }
+
+      // The user deleted the message, or Threema has it: a confirmation can come late.
+      function isDone(job) {
+        if (job.kind !== "message") return false;
+        const message = job.task._receiverModel.controller.conversation().get().controller.getMessage(job.messageId)?.get();
+        if (message === undefined || message.type === "deleted" || message.view.sentAt !== undefined) return true;
+        const arrivedAt = message.view.deliveredAt ?? message.view.readAt;
+        if (arrivedAt === undefined) return false;
+        message.controller.sent(arrivedAt);
         return true;
       }
 
-      return { isLeftOver, list, deleteLeftOver };
+      async function run(job, item, handle) {
+        if (item.left || !jobs.has(job)) return;
+        if (job.kind === "deletion") {
+          cancel(olderJobs(job));
+          if (isUnknownToAll(job.messageId)) {
+            finish(job);
+            return;
+          }
+        } else if (olderJobs(job).length > 0) {
+          wait(job, item);
+          return;
+        }
+
+        let written = false;
+        let wroteToChatServer = false;
+        let unsubscribe = () => {};
+        const onEnd = ({ code }) => {
+          if (item.left || !jobs.has(job)) return;
+          if (!wroteToChatServer && CHAT_SERVER_ENDED.includes(code)) return; // that was not this task
+          job.cuts += 1;
+          if (!job.endsConnection && job.cuts < MAX_CUTS) return;
+          retryLater(job, item, new Error("The connection ended before Threema confirmed it"), { endsConnection: true });
+        };
+        // Upstream sends everything through `_write`, also what `reflect` and `transaction` send.
+        const watched = Object.create(handle, {
+          _write: {
+            value: async (message) => {
+              const isForChatServer = message.type === 0; // D2mPayloadType.PROXY
+              await (isForChatServer ? handle.controller.csp : handle.controller.d2m).authenticated;
+              if (!handle.abort.aborted) {
+                job.written = true;
+                wroteToChatServer ||= isForChatServer;
+                if (!written) {
+                  written = true;
+                  unsubscribe = handle.abort.subscribe(onEnd);
+                }
+              }
+              await handle._write(message);
+            },
+          },
+        });
+
+        try {
+          if (isDone(job)) finish(job);
+          else finish(job, await job.task.run(watched));
+          unsubscribe(); // not after an error: the end of the connection may be reported later than the error
+        } catch (err) {
+          const isConnectionError =
+            handle.abort.aborted || err instanceof ConnectionClosed || err?.recoverability?.type === "unrecoverable";
+          if (isConnectionError) throw err;
+          if (jobs.has(job)) {
+            retryLater(job, item, err, { isCounted: written || connectedAt !== undefined, endsConnection: written });
+          }
+          if (written) throw err;
+        }
+      }
+
+      function enqueue(job) {
+        const item = { left: false };
+        const task = Object.create(job.task);
+        task.run = async (handle) => {
+          await run(job, item, handle);
+          // The next connection already has a copy of the queue, so nothing may count as done here.
+          if (handle.abort.aborted) throw new ConnectionClosed("abort", "The connection ended");
+        };
+        try {
+          schedule(task).catch(() => {});
+        } catch {
+          return false; // between two connections, upstream takes no tasks
+        }
+        job.item = item;
+        job.isNew = false;
+        return true;
+      }
+
+      function isReady(job, now) {
+        if (job.isNew) return true;
+        if (connectedAt === undefined || now < job.dueAt || olderJobs(job).length > 0) return false;
+        if (!job.endsConnection) return true;
+        return now - connectedAt >= stableMs && ![...jobs].some((other) => other.item && other.endsConnection);
+      }
+
+      function startTimer() {
+        timer ??= setTimeout(tick, tickMs).unref();
+      }
+
+      // ponytail: looks at everything that waits once a second, which is little and rare.
+      function tick() {
+        timer = undefined;
+        const now = Date.now();
+        if (!isConnecting) reachedServerAt = now;
+        const isOnline = now - reachedServerAt < 60_000;
+        for (const job of [...jobs]) {
+          if (job.item || !jobs.has(job)) continue;
+          if (isOnline) job.waitedMs += tickMs;
+          if (job.waitedMs > maxWaitMs) giveUp(job, job.lastError ?? new Error("It waited for too long"));
+          else if (isReady(job, now) && !enqueue(job) && job.isNew) break; // the newer ones stay behind it
+        }
+        if ([...jobs].some((job) => !job.item)) startTimer();
+      }
+
+      const schedule = taskManager.schedule.bind(taskManager);
+      taskManager.schedule = (task) => {
+        const known = describeTask(task);
+        if (known === undefined) return schedule(task);
+        const [kind, messageId] = known;
+        if (kind === "deletion") {
+          // A message that is still in the queue is sent first, as in upstream.
+          cancel([...jobs].filter((job) => job.messageId === messageId && !(job.kind === "message" && job.item)));
+          if (isUnknownToAll(messageId)) return new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        const { promise, resolve, reject } = Promise.withResolvers();
+        promise.catch(() => {});
+        const job = { kind, messageId, task, resolve, reject, isNew: true, attempts: 0, cuts: 0, waitedMs: 0, written: false };
+        const mustWait = [...jobs].some((other) => other.isNew);
+        jobs.add(job);
+        if (mustWait || !enqueue(job)) startTimer();
+        return promise;
+      };
+
+      return { getLost: (messageId) => lost.get(messageId) };
     }
 
     // For a stop: resolves once all tasks (messages, edits, deletions, ...) are done, or if that is not possible
@@ -1332,13 +1594,18 @@
         }
       }
 
-      const unsent = capturedHandle ? createUnsentMessages(capturedHandle) : undefined;
       let finishSending;
+      let guard = { getLost: () => undefined };
       try {
-        if (capturedHandle) finishSending = createSendingTracker(capturedHandle.connectionManager);
+        if (capturedHandle) {
+          const { connectionManager } = capturedHandle;
+          finishSending = createSendingTracker(connectionManager); // first: it counts what is in upstream's queue
+          guard = guardOutgoingTasks(connectionManager, () => options.onMessageGivenUp?.());
+        }
       } catch (err) {
-        hlog("warn", "[headless] a stop cannot wait for outgoing messages:", err?.message ?? err);
+        hlog("warn", "[headless] outgoing messages are neither guarded nor waited for at a stop:", err?.message ?? err);
       }
+      const unsent = capturedHandle ? createUnsentMessages(capturedHandle, guard) : undefined;
 
       async function sendTextMessage(recipientIdentity, text, quotedMessageId) {
         if (!capturedHandle) {
@@ -1551,6 +1818,9 @@
           throw new Error(`Message not found for reaction: ${conversationTag}/${targetMessageId}`);
         }
         const message = messageStore.get();
+        if (unsent?.isLeftOver(message)) {
+          throw new Error(`Message was never sent, so there is no reaction to it: ${conversationTag}/${targetMessageId}`);
+        }
         if (action === "withdraw") {
           await message.controller.withdrawReaction.fromLocal(emoji);
         } else {
@@ -1577,11 +1847,9 @@
       }
 
       async function deleteMessage(conversationTag, targetMessageId) {
-        // Delete-for-everyone. markMessageAsDeleted asserts the message is OUTBOUND and guards an
-        // already-deleted message, so redelivery is safe.
+        // Delete-for-everyone, only for own messages. A redelivery is safe.
         const conversation = getConversationByTag(conversationTag);
-        if (await unsent?.deleteLeftOver(conversation, targetMessageId)) return;
-        await conversation.get().controller.markMessageAsDeleted.fromLocal(BigInt(targetMessageId), new Date());
+        await unsent.deleteOwnMessage(conversation, targetMessageId);
       }
 
       async function markConversationRead(conversationTag) {

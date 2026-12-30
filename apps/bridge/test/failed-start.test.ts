@@ -119,6 +119,7 @@ async function setup(
         profileDir,
         startupTimeoutMs,
         disconnectTimeoutMs: 20,
+        finishSendingTimeoutMs: 20,
         killGraceMs: 50,
         spawnChild: () => {
           const mine = workers[loginId]!;
