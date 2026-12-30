@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import pino from "pino";
 import { createDeferredIntentProvider, type BridgeInstance } from "../src/matrix/createDeferredIntentProvider.js";
 import { CREATION_ID_CONTENT_KEY, MatrixAppServiceRoomService } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
+import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
+import type { UserLogin } from "../src/storage/user-logins.js";
+import type { BackfillMessage, ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 
 // Repeating the delivery of a message (#124) must not leave a second event or a second room.
 
@@ -32,6 +38,11 @@ class FakeHomeserver {
   public joinIsCached = false;
   public sendOutcomes: ("lost" | "forbidden")[] = [];
   public joinedRoomsDown = false;
+  /** What reading the state of a room throws instead of an answer. */
+  public stateError: unknown;
+  public stateReads = 0;
+  /** A room whose state can never be read. */
+  public brokenRoom: string | undefined;
   public uploads = 0;
 
   public roomService(): MatrixAppServiceRoomService {
@@ -84,6 +95,12 @@ class FakeHomeserver {
             return [...this.rooms.keys()];
           },
           getRoomStateEvent: async (roomId: string, type: string, key: string) => {
+            this.stateReads++;
+            // eslint-disable-next-line @typescript-eslint/only-throw-error -- like the library
+            if (this.stateError !== undefined) throw this.stateError;
+            if (roomId === this.brokenRoom) {
+              throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+            }
             const room = this.rooms.get(roomId)!;
             if (type === "m.room.create") return room.creation;
             if (type === "m.room.member" && room.members.has(key)) return { membership: "invite" };
@@ -103,10 +120,13 @@ class FakeHomeserver {
     };
   }
 
-  public router(): { router: ThreemaIncomingTextRouter; portals: InMemoryPortalStore } {
+  public router(events = new InMemoryBridgeEventStore()): {
+    router: ThreemaIncomingTextRouter;
+    portals: InMemoryPortalStore;
+  } {
     const portals = new InMemoryPortalStore();
     const router = new ThreemaIncomingTextRouter({
-      events: new InMemoryBridgeEventStore(),
+      events,
       matrixRooms: this.roomService(),
       portals,
       remoteUsers: new InMemoryRemoteUserStore({ homeserverDomain: "localhost" })
@@ -190,6 +210,125 @@ void test("a room that the homeserver is still creating is waited for", async (t
   const sent = await router.routeIncomingText(text);
   assert.equal(hs.rooms.size, 1);
   assert.equal(sent?.portal.matrixRoomId, "!room-1:localhost");
+});
+
+void test("a room is not created again because a proxy answers while it is looked for", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  for (const statusCode of [404, 502]) {
+    hs.stateError = { statusCode }; // the library throws the response itself if it has no Matrix error code
+    await assert.rejects(router.routeIncomingText(text), (err) => err === hs.stateError);
+  }
+  hs.stateError = undefined;
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-1:localhost");
+  assert.equal(hs.rooms.size, 1);
+});
+
+void test("a room is found even if the state of another one cannot be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  hs.brokenRoom = "!broken:localhost";
+  hs.rooms.set(hs.brokenRoom, { creation: {}, members: new Set() });
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-2:localhost");
+  assert.equal(hs.rooms.size, 2);
+});
+
+void test("a room is not created again if the state of any room cannot be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const other = { creation: {}, members: new Set<string>() };
+  hs.rooms.set("!other-1:localhost", other);
+  hs.brokenRoom = "!broken:localhost";
+  hs.rooms.set(hs.brokenRoom, other);
+  hs.rooms.set("!other-2:localhost", other);
+  const { router } = hs.router();
+  hs.createOutcomes = ["down"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  await assert.rejects(router.routeIncomingText(text), /M_UNKNOWN/);
+  assert.equal(hs.rooms.size, 3);
+});
+
+void test("a chat whose room cannot be looked up waits, and the other chats go on", async (t) => {
+  const hs = new FakeHomeserver();
+  const eventStore = new InMemoryBridgeEventStore();
+  const { router } = hs.router(eventStore);
+  const delivery = new ContactMessageDelivery({
+    getIncomingText: () => router,
+    eventStore,
+    bridgeState: new InMemoryBridgeStateStore(),
+    logger: pino({ level: "silent" }),
+    notifyOwner: async () => {},
+    isHomeserverUp: () => Promise.resolve(true),
+    retryDelayMs: 5
+  });
+  const stored: BackfillMessage[] = [];
+  const client = {
+    waitForBacklogProcessed: async () => {},
+    listBackfillCandidates: async () => ({ candidates: stored, complete: true }),
+    fetchBackfillMessage: async (_tag: string, id: string) => ({
+      status: "ok",
+      message: stored.find(({ messageId }) => messageId === id)!
+    })
+  } as unknown as ThreemaBridgeClient;
+  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+  const stop = (await delivery.onSessionStarting(login as UserLogin))(client);
+  t.after(stop);
+  const receive = (contact: string, messageId: string) => {
+    const message = {
+      conversationTag: `contact-${contact}`,
+      senderIdentity: contact,
+      messageId,
+      body: messageId,
+      receivedAt: new Date()
+    };
+    stored.push(message);
+    return delivery.deliver(login, message);
+  };
+  const isSent = (messageId: string) => [...hs.events.keys()].some((path) => path.endsWith(`-${messageId}`));
+
+  const until = async (isDone: () => boolean) => {
+    for (let i = 0; !isDone(); i++) {
+      assert.ok(i < 1_000, "waited too long");
+      await delay(1);
+    }
+  };
+
+  hs.createOutcomes = ["lost"];
+  hs.stateError = { statusCode: 404 };
+  await receive("ECHOECHO", "1");
+  await until(() => hs.rooms.size > 0);
+  t.mock.method(Date, "now", () => performance.timeOrigin + performance.now() + 3 * 60_000);
+  await receive("OTHER001", "2");
+  await until(() => isSent("2"));
+  const reads = hs.stateReads;
+  await until(() => hs.stateReads >= reads + 5); // it is tried again and again
+  assert.equal(isSent("1"), false);
+  assert.equal(hs.rooms.size, 2, "one room for each contact");
+
+  hs.stateError = undefined;
+  await until(() => isSent("1"));
+  assert.ok([...hs.events.keys()].some((path) => path.includes("room-1") && path.endsWith("-1")));
+  assert.equal(hs.rooms.size, 2);
+});
+
+void test("a room that the homeserver does not know is created again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  const { router } = hs.router();
+  hs.createOutcomes = ["lost"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  t.mock.timers.tick(3 * 60_000);
+  hs.stateError = Object.assign(new Error("M_NOT_FOUND"), { errcode: "M_NOT_FOUND", statusCode: 404 });
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-2:localhost");
 });
 
 void test("without a connection there is no room to wait for", async () => {

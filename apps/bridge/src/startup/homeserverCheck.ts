@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
+import { responseOf } from "../matrix/homeserverErrors.js";
 
 export interface HomeserverCheckOptions {
   /** `homeserver.address` of the config. */
@@ -50,9 +51,14 @@ async function connectionProblem(url: URL, timeoutMs: number): Promise<string | 
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs)
     });
-    await response.body?.cancel();
     const { status } = response;
-    return status >= 502 && status <= 504 ? `HTTP ${status}, probably from a proxy in front of it` : undefined;
+    if (status < 400) {
+      await response.body?.cancel();
+      return undefined;
+    }
+    // A proxy can answer anything while the homeserver is away, for example Traefik 404. Only Matrix has error codes.
+    const { errcode } = responseOf(await response.json().catch(() => undefined));
+    return errcode === undefined ? `HTTP ${status}, probably from a proxy in front of it` : undefined;
   } catch (error) {
     if ((error as Error).name === "TimeoutError") return "no answer in time";
     const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;

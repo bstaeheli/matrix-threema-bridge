@@ -21,7 +21,7 @@ interface Answer {
   readonly body: Readonly<Record<string, unknown>>;
 }
 
-const REGISTER_AGAIN = "restart it (docs/DEPLOYMENT.md, Step 5).";
+const REGISTER_AGAIN = "restart it, then restart the bridge (docs/DEPLOYMENT.md, Step 5).";
 
 /**
  * Tells in one line if the registration does not fit. That only explains the errors that follow, so the start goes on.

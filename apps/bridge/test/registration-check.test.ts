@@ -63,7 +63,7 @@ void test("a refused as_token is reported in one line, and nothing else is tried
     accepted: false,
     errors: [
       "The homeserver does not accept the bridge's as_token. Register the current registration.yaml with it and " +
-        "restart it (docs/DEPLOYMENT.md, Step 5)."
+        "restart it, then restart the bridge (docs/DEPLOYMENT.md, Step 5)."
     ],
     requests: 1
   });
@@ -80,7 +80,7 @@ void test("another bot user on the homeserver is reported, and the start goes on
   assert.equal(accepted, true);
   assert.deepEqual(errors, [
     "The homeserver has another bot user (@otherbot:example.com) for the bridge than registration.yaml " +
-      `(${BOT}). Register the current registration.yaml with it and restart it (docs/DEPLOYMENT.md, Step 5).`
+      `(${BOT}). Register the current registration.yaml with it and restart it, then restart the bridge (docs/DEPLOYMENT.md, Step 5).`
   ]);
 });
 

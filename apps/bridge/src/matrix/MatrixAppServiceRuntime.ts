@@ -873,12 +873,20 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
 
   async #findCreatedRoom(ghostMatrixUserId: string, id: string): Promise<string | undefined> {
     const intent = this.#intents.getIntent(ghostMatrixUserId);
+    let failure: { readonly err: unknown } | undefined;
     for (const roomId of (await intent.getJoinedRooms?.()) ?? []) {
-      const creation = await intent.getRoomStateContent?.(roomId, "m.room.create", "");
+      let creation: MatrixEventContent | undefined;
+      try {
+        creation = await intent.getRoomStateContent?.(roomId, "m.room.create", "");
+      } catch (err) {
+        failure ??= { err }; // it may be this room, but it can also be one of the others
+        continue;
+      }
       if (creation?.[CREATION_ID_CONTENT_KEY] !== id) continue;
       // The homeserver sends the invitations last. Without them, it is not finished, or it broke off.
       return (await intent.getRoomMembership?.(roomId, this.#botMatrixUserId)) === undefined ? undefined : roomId;
     }
+    if (failure !== undefined) throw failure.err;
     return undefined;
   }
 

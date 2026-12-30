@@ -133,7 +133,9 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           try {
             return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, eventType, stateKey)) as
               Record<string, unknown> | undefined;
-          } catch {
+          } catch (err) {
+            // Without an answer of the homeserver nothing is known: a room looked for may still be there.
+            if (!wasRefused(err)) throw err;
             return undefined; // state not set / not readable
           }
         },
