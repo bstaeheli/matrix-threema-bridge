@@ -33,11 +33,24 @@ export interface ThreemaBridgeClient {
   /** Fetch one listed message. Rejects only when the session is gone. */
   fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult>;
   /**
+   * Messages from before this session that Threema has not confirmed, oldest first. Some can be from the phone, which
+   * reports the confirmation later.
+   */
+  listUnsentMessages(): Promise<readonly UnsentMessage[]>;
+  /** Before a stop: waits up to 10 s until Threema has what is queued, but not without a connection. Never rejects. */
+  finishSending?(): Promise<void>;
+  /**
    * Tear the Threema session down: close the connection and disable auto-reconnect. Safe to
    * call when no identity is loaded (no-op). After this the client must be reloaded before it
    * can send again.
    */
   disconnect(): Promise<void>;
+}
+
+export interface UnsentMessage {
+  readonly conversationTag: string;
+  readonly messageId: string;
+  readonly createdAt: Date;
 }
 
 export interface BackfillCandidateList {
@@ -274,6 +287,8 @@ export interface LoadedThreemaIdentity {
   readonly waitForBacklogProcessed?: () => Promise<void>;
   readonly listBackfillCandidates?: ThreemaBridgeClient["listBackfillCandidates"];
   readonly fetchBackfillMessage?: ThreemaBridgeClient["fetchBackfillMessage"];
+  readonly listUnsentMessages?: ThreemaBridgeClient["listUnsentMessages"];
+  readonly finishSending?: () => Promise<void>;
 }
 
 export interface SendTextMessageOptions {

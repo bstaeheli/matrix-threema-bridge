@@ -15,6 +15,7 @@
     import { Backend } from "~/common/dom/backend";
     import { createEndpointService } from "~/common/dom/utils/endpoint";
     import { TRANSFER_HANDLER } from "~/common/index";
+    import { OutgoingDeleteMessageTask } from "~/common/network/protocol/task/csp/outgoing-delete-message";
     import { PROXY_HANDLER } from "~/common/utils/endpoint";
 
     if (globalThis.MessageChannel === undefined) {
@@ -412,6 +413,110 @@
     }
 
     const BACKFILL_MEDIA_TYPES = ["file", "image", "video", "audio"];
+
+    // Upstream keeps the tasks that send messages only in memory. A message that was still waiting when
+    // the last process ended is in the database without sentAt, and nothing ever sends it.
+    // Phone-sent messages have no sentAt either until the phone reports it, so the parent must pick its own.
+    function createUnsentMessages(handle) {
+      const services = handle.connectionManager._services;
+      const startedAt = Date.now();
+      const deletions = new Map(); // they wait for a connection
+
+      function isLeftOver({ ctx, type, view, controller }) {
+        if (
+          ctx !== 1 || // MessageDirection.OUTBOUND
+          type === "deleted" ||
+          view.sentAt !== undefined ||
+          view.createdAt.getTime() >= startedAt // it is being sent
+        ) {
+          return false;
+        }
+        const arrivedAt = view.deliveredAt ?? view.readAt;
+        if (arrivedAt === undefined) return true;
+        controller.sent(arrivedAt); // the last session ended before it saved that; edits and deletions need it
+        return false;
+      }
+
+      // Oldest first across all conversations.
+      function list() {
+        const unsent = [];
+        for (const convStore of handle.model.conversations.getAll().get()) {
+          try {
+            const { controller } = convStore.get();
+            const conversationTag = controller.receiver().get().controller.notificationTag;
+            if (!conversationTag) continue;
+            for (const msgStore of controller.getAllMessages().get()) {
+              try {
+                const message = msgStore.get();
+                if (!isLeftOver(message)) continue;
+                const { id, createdAt } = message.view;
+                const messageId = id.toString();
+                if (!deletions.has(messageId)) unsent.push({ conversationTag, messageId, createdAt });
+              } catch (err) {
+                hlog("warn", "[headless] could not look at a message for the unsent ones:", err?.message ?? err);
+              }
+            }
+          } catch (err) {
+            hlog("warn", "[headless] could not look for unsent messages in a conversation:", err?.message ?? err);
+          }
+        }
+        return unsent.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      }
+
+      // Upstream's own deletion of an unsent message fails and blocks the queue. Whether a recipient has the
+      // message is not known (it can be some members of a group), so send the deletion anyway.
+      async function deleteLeftOver(conversation, messageId) {
+        const { controller } = conversation.get();
+        const msgStore = controller.getMessage(BigInt(messageId));
+        if (!msgStore || !isLeftOver(msgStore.get())) return false;
+        if (!deletions.has(messageId)) {
+          const deletedAt = new Date();
+          const sentMessage = { get: () => ({ view: { id: BigInt(messageId), sentAt: deletedAt } }) };
+          const task = new OutgoingDeleteMessageTask(services, controller.receiver().get(), sentMessage, deletedAt);
+          const mark = () => controller.markMessageAsDeleted.fromSync(undefined, BigInt(messageId), deletedAt);
+          deletions.set(messageId, services.taskManager.schedule(task).then(mark));
+        }
+        await deletions.get(messageId);
+        return true;
+      }
+
+      return { isLeftOver, list, deleteLeftOver };
+    }
+
+    // For a stop: resolves once all tasks (messages, edits, deletions, ...) are done, or if that is not possible
+    // in time. The next start does not send the rest.
+    function createSendingTracker(manager) {
+      const { taskManager } = manager._services;
+      let open = 0;
+      let onIdle = () => {};
+      const schedule = taskManager.schedule.bind(taskManager);
+      taskManager.schedule = (task) => {
+        const result = schedule(task);
+        open += 1;
+        const done = () => {
+          open -= 1;
+          if (open === 0) onIdle();
+        };
+        result.then(done, done);
+        return result;
+      };
+
+      return async function finishSending(limitMs = 10_000) {
+        if (open === 0) return;
+        let timer;
+        let unsubscribe = () => {};
+        await new Promise((resolve) => {
+          onIdle = resolve;
+          timer = setTimeout(resolve, limitMs);
+          unsubscribe = manager.state.subscribe((state) => {
+            if (state !== 3) resolve(); // not CONNECTED
+          });
+        });
+        clearTimeout(timer);
+        unsubscribe();
+        if (open > 0) hlog("warn", `[headless] stopping with ${open} task(s) that Threema has not confirmed`);
+      };
+    }
 
     // List the inbound messages received after sinceMs across ALL conversations, oldest first. Only
     // ids: contents are fetched one by one (fetchBackfillMessage), so neither the number of messages
@@ -1222,6 +1327,14 @@
         }
       }
 
+      const unsent = capturedHandle ? createUnsentMessages(capturedHandle) : undefined;
+      let finishSending;
+      try {
+        if (capturedHandle) finishSending = createSendingTracker(capturedHandle.connectionManager);
+      } catch (err) {
+        hlog("warn", "[headless] a stop cannot wait for outgoing messages:", err?.message ?? err);
+      }
+
       async function sendTextMessage(recipientIdentity, text, quotedMessageId) {
         if (!capturedHandle) {
           throw new Error("Backend handle not captured - cannot send messages");
@@ -1446,6 +1559,9 @@
         if (!messageStore) {
           throw new Error(`Message not found for edit: ${conversationTag}/${targetMessageId}`);
         }
+        if (unsent?.isLeftOver(messageStore.get())) {
+          throw new Error(`Message was never sent, so it cannot be edited: ${conversationTag}/${targetMessageId}`);
+        }
         const { controller } = messageStore.get();
         // editMessage.fromLocal exists only on the OUTBOUND controller, and not for deleted messages.
         if (controller.editMessage?.fromLocal === undefined) {
@@ -1459,6 +1575,7 @@
         // Delete-for-everyone. markMessageAsDeleted asserts the message is OUTBOUND and guards an
         // already-deleted message, so redelivery is safe.
         const conversation = getConversationByTag(conversationTag);
+        if (await unsent?.deleteLeftOver(conversation, targetMessageId)) return;
         await conversation.get().controller.markMessageAsDeleted.fromLocal(BigInt(targetMessageId), new Date());
       }
 
@@ -1476,7 +1593,7 @@
       }
 
       const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, ownThreemaIdentity };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, listUnsentMessages: async () => unsent?.list() ?? [], finishSending, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

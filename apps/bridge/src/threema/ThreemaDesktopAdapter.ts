@@ -24,7 +24,8 @@ import {
   type StartPairingOptions,
   ThreemaBackendIntegrationBlockedError,
   type ThreemaBridgeClient,
-  type ThreemaDesktopAdapterOptions
+  type ThreemaDesktopAdapterOptions,
+  type UnsentMessage
 } from "./ThreemaBridgeClient.js";
 import { HeadlessThreemaBackendHost } from "./HeadlessThreemaBackendHost.js";
 import { preparePairing } from "./profileDirectory.js";
@@ -330,6 +331,20 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       );
     }
     return await fetchFn(conversationTag, messageId);
+  }
+
+  public async listUnsentMessages(): Promise<readonly UnsentMessage[]> {
+    const listFn = this.#loadedIdentity?.listUnsentMessages;
+    if (listFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot list unsent messages: Threema identity not loaded or listUnsentMessages not available"
+      );
+    }
+    return await listFn();
+  }
+
+  public async finishSending(): Promise<void> {
+    await this.#loadedIdentity?.finishSending?.();
   }
 
   public async disconnect(): Promise<void> {

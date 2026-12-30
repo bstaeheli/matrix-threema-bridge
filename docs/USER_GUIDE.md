@@ -35,6 +35,9 @@ messages stay.
 - Messages bridge **both directions**: text and media (images, video, audio, files) with
   captions, plus reactions and read receipts.
 - Messages your contacts sent while the bridge was offline are backfilled on restart.
+- If the bridge ends before Threema has confirmed your message, for example in a power failure, it does not send the
+  message again. After the next start, a notice in the chat links to it. Check in the Threema app whether it arrived,
+  and send it again if not.
 - If your homeserver is away for a while, messages from your contacts appear once it is back. If it refuses
   a single message several times (for example a file that is too large), the bridge gives up and tells you
   in the management room who sent it and when. You can read it in the Threema app.

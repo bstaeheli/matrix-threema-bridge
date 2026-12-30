@@ -171,17 +171,13 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   /** For the end of the bridge: also keeps {@link startStoredSessions} and others from starting more. */
   public async stopAllSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
     this.#stopping = true;
-    const snapshots: UserBridgeSessionSnapshot[] = [];
-    // All at once, so their waiting times do not add up; stop() below then has nothing left to await.
-    await Promise.all(
+    // All at once, so their waiting times do not add up.
+    const snapshots = await Promise.all(
       Array.from(this.#sessions.values(), async (session) => {
-        await Promise.all([session.beforeStop?.(), session.client.stopPairing?.()]);
+        await Promise.all([session.client.stopPairing?.(), session.stop({ finishSending: true })]);
+        return session.snapshot();
       })
     );
-    for (const session of this.#sessions.values()) {
-      await session.stop();
-      snapshots.push(session.snapshot());
-    }
     this.#sessions.clear();
     return snapshots;
   }
@@ -402,10 +398,11 @@ export class UserBridgeSession {
     this.#endReason = reason;
   }
 
-  public async stop(): Promise<void> {
+  /** Only the stop of the bridge needs `finishSending`: a reconnect or `unpair` must not wait. */
+  public async stop({ finishSending = false } = {}): Promise<void> {
     this.stopRequested = true;
     try {
-      await this.beforeStop?.();
+      await Promise.all([this.beforeStop?.(), finishSending && this.#client.finishSending?.()]);
       await this.#client.disconnect();
     } catch (error) {
       this.#lastError = error instanceof Error ? error.message : String(error);

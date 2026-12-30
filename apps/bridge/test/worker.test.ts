@@ -39,6 +39,7 @@ function makeFakeClient(overrides: Partial<ThreemaBridgeClient> = {}): ThreemaBr
       status: "failed",
       reason: "not faked"
     }),
+    listUnsentMessages: async () => [],
     disconnect: async () => undefined,
     ...overrides
   };
@@ -202,6 +203,17 @@ void test("listBackfill and fetchBackfill commands forward their arguments and r
     { kind: "response", id: "list", ok: true, result: list },
     { kind: "response", id: "fetch", ok: true, result: fetched }
   ]);
+});
+
+void test("the listUnsent command returns the unsent messages", async () => {
+  const { sent, send } = collectSends();
+  const result = [{ conversationTag: "contact-SENDER01", messageId: "1", createdAt: new Date(1000) }];
+  const dispatcher = createWorkerDispatcher({
+    client: makeFakeClient({ listUnsentMessages: async () => result }),
+    send
+  });
+  await dispatcher.handleCommand({ kind: "command", type: "listUnsent", id: "list" });
+  assert.deepEqual(sent, [{ kind: "response", id: "list", ok: true, result }]);
 });
 
 void test("disconnect command calls client.disconnect, replies ok, and does NOT exit the process", async () => {
