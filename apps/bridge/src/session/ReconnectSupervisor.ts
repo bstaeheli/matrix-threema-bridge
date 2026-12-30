@@ -106,6 +106,12 @@ export class ReconnectSupervisor {
     return wasPending;
   }
 
+  /** True while the session of this login is down and the bridge still tries to bring it up. */
+  public isReconnecting(loginId: string): boolean {
+    const entry = this.#entries.get(loginId);
+    return entry !== undefined && (entry.timer !== undefined || entry.inFlight);
+  }
+
   /** Start a session without a pending reconnect interrupting it; reconnect only if the start fails. */
   public async startInstead<T>(target: ReconnectTarget, start: () => Promise<T>): Promise<T> {
     this.cancel(target.loginId);

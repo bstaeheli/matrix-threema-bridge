@@ -594,7 +594,9 @@ export class ThreemaIncomingTextRouter {
             ghostMatrixUserId: remoteUser.matrixUserId,
             eventId: existing.matrixReactionEventId
           })
-          .catch(() => {});
+          .catch((err: unknown) => {
+            this.#logger?.warn({ err, loginId: event.loginId }, "Could not remove a withdrawn reaction in Matrix");
+          });
       }
       await this.#reactions.deleteByContent(key);
       return;

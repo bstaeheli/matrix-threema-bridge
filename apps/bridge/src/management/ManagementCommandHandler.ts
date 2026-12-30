@@ -1,10 +1,9 @@
+import type { Logger } from "pino";
 import type { DoublePuppetState } from "../matrix/DoublePuppet.js";
-import {
-  PairingStoppedError,
-  PairingTimeoutError,
-  type PairingState,
-  type ThreemaBridgeClient
-} from "../threema/ThreemaBridgeClient.js";
+import { PairingStoppedError, type PairingState, type ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import type { UserBridgeSessionStatus } from "../session/BridgeSessionManager.js";
+import type { UserLoginStatus } from "../storage/user-logins.js";
+import { describePairingFailure } from "../userMessage.js";
 
 export interface ManagementCommandEvent {
   readonly roomId: string;
@@ -42,7 +41,11 @@ export interface ManagementCommandHandlerOptions {
    * sender's own portal rooms.
    */
   readonly resetPortalForRoom?: (matrixUserId: string, roomId: string) => Promise<boolean>;
+  readonly logger?: Pick<Logger, "error">;
 }
+
+const SCAN_PATH =
+  "Settings → Threema 2.0 for Desktop (Beta) → Add device. On Android, open Settings from the main menu (⋮).";
 
 const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
   enabled: "enabled",
@@ -51,10 +54,11 @@ const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
 };
 
 export interface ManagementUserStatus {
-  readonly loginId: string;
-  readonly loginStatus: string;
-  readonly sessionStatus: string;
-  readonly lastError?: string;
+  readonly loginStatus: UserLoginStatus;
+  readonly sessionStatus: UserBridgeSessionStatus;
+  /** Why the session ended for good, written for the user. */
+  readonly endReason?: string;
+  readonly reconnecting?: boolean;
   /** State of double puppeting for this user (#66, #81). Undefined = don't render the line. */
   readonly doublePuppet?: DoublePuppetState;
 }
@@ -71,6 +75,7 @@ export class ManagementCommandHandler {
   readonly #unpairUser: (matrixUserId: string) => Promise<boolean>;
   readonly #repairRoomsForUser: (matrixUserId: string) => Promise<{ repairedCount: number }>;
   readonly #resetPortalForRoom: (matrixUserId: string, roomId: string) => Promise<boolean>;
+  readonly #logger: ManagementCommandHandlerOptions["logger"];
 
   public constructor(options: ManagementCommandHandlerOptions) {
     this.#commandPrefix = options.commandPrefix;
@@ -84,6 +89,7 @@ export class ManagementCommandHandler {
     this.#unpairUser = options.unpairUser ?? (() => Promise.resolve(false));
     this.#repairRoomsForUser = options.repairRoomsForUser ?? (() => Promise.resolve({ repairedCount: 0 }));
     this.#resetPortalForRoom = options.resetPortalForRoom ?? (() => Promise.resolve(false));
+    this.#logger = options.logger;
   }
 
   public async handle(event: ManagementCommandEvent): Promise<boolean> {
@@ -127,12 +133,17 @@ export class ManagementCommandHandler {
       return true;
     }
 
-    await this.#messenger.sendNotice(event.roomId, `Unknown command: ${this.#commandPrefix} ${command}`);
+    await this.sendUnknownCommand(event.roomId);
     return true;
   }
 
+  public async sendUnknownCommand(roomId: string): Promise<void> {
+    await this.#messenger.sendNotice(roomId, `I don't know this command. Send \`${this.#commandPrefix} help\`.`);
+  }
+
+  /** Also true for the prefix alone, which works like `help`. */
   public hasPrefix(body: string): boolean {
-    return normalize(body).toLowerCase().startsWith(`${this.#commandPrefix.toLowerCase()} `);
+    return `${normalize(body).toLowerCase()} `.startsWith(`${this.#commandPrefix.toLowerCase()} `);
   }
 
   /** The command in `body` as the user has to type it outside the management room. */
@@ -166,7 +177,7 @@ export class ManagementCommandHandler {
   async #sendStatus(event: ManagementCommandEvent): Promise<void> {
     const status = await this.#statusForUser(event.sender);
     if (status === undefined) {
-      await this.#messenger.sendNotice(event.roomId, "No Threema login exists for your Matrix user yet.");
+      await this.#messenger.sendNotice(event.roomId, this.#notLinked());
       return;
     }
 
@@ -174,19 +185,28 @@ export class ManagementCommandHandler {
       event.roomId,
       [
         `Bridge version: ${this.#bridgeVersion}`,
-        `Threema login: ${status.loginId}`,
-        `Login status: ${status.loginStatus}`,
-        `Session status: ${status.sessionStatus}`,
-        ...(status.doublePuppet === undefined
-          ? []
-          : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`]),
-        ...(status.lastError === undefined ? [] : [`Last error: ${status.lastError}`]),
-        // After a restart, only the login status tells that the session ended for good.
-        ...(status.loginStatus === "error" && status.lastError === undefined
-          ? [`Threema ended this session. Send \`${this.#commandPrefix} pair\` to link it again.`]
-          : [])
+        `Threema: ${this.#describeSession(status)}`,
+        ...(status.doublePuppet === undefined ? [] : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`])
       ].join("\n")
     );
+  }
+
+  #notLinked(): string {
+    return `Not linked yet. Send \`${this.#commandPrefix} pair\` to link your Threema account.`;
+  }
+
+  /** One sentence for the state, and what to do if it is not connected. */
+  #describeSession({ loginStatus, sessionStatus, endReason, reconnecting }: ManagementUserStatus): string {
+    if (sessionStatus === "running") return "Connected.";
+    if (endReason !== undefined) return `Stopped. ${endReason}`;
+    if (reconnecting === true) return "Interrupted, the bridge is reconnecting. You do not have to do anything.";
+    if (sessionStatus === "starting") return "Connecting, please wait a moment.";
+    if (loginStatus === "created" || loginStatus === "pairing") return this.#notLinked();
+    // After a restart, only the login status tells that the session ended for good.
+    if (loginStatus === "error") {
+      return `Stopped. Threema ended this session. Send \`${this.#commandPrefix} pair\` to link it again.`;
+    }
+    return "Stopped. Ask your bridge administrator: the bridge log has the reason.";
   }
 
   async #stopPairing(event: ManagementCommandEvent): Promise<void> {
@@ -207,7 +227,7 @@ export class ManagementCommandHandler {
       return;
     }
 
-    await this.#messenger.sendNotice(event.roomId, "No Threema login exists to remove.");
+    await this.#messenger.sendNotice(event.roomId, "No Threema account is linked, so there is nothing to remove.");
   }
 
   async #resetPortal(event: ManagementCommandEvent): Promise<void> {
@@ -221,45 +241,76 @@ export class ManagementCommandHandler {
   }
 
   async #repairRooms(event: ManagementCommandEvent): Promise<void> {
-    try {
-      const { repairedCount } = await this.#repairRoomsForUser(event.sender);
-      await this.#messenger.sendNotice(
-        event.roomId,
-        repairedCount > 0
-          ? `✅ Repaired ${repairedCount} portal room(s) and ensured the bridge bot is present.`
-          : "No portal rooms found to repair."
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.#messenger.sendNotice(event.roomId, `❌ repair-rooms failed: ${message}`);
-    }
+    const { repairedCount } = await this.#repairRoomsForUser(event.sender);
+    await this.#messenger.sendNotice(
+      event.roomId,
+      repairedCount > 0
+        ? `✅ Repaired ${repairedCount} portal room(s) and ensured the bridge bot is present.`
+        : "No portal rooms found to repair."
+    );
   }
 
   async #startPairing(event: ManagementCommandEvent): Promise<void> {
     const client = await this.#clientForUser(event.sender);
     await this.#messenger.sendNotice(
       event.roomId,
-      "Starting Threema pairing. Scan the QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
+      `Starting Threema pairing. Scan the QR code in the Threema app on your phone: ${SCAN_PATH}`
     );
 
+    let qrCodeShown = false;
+    let transferring = false;
+    let failedState: Extract<PairingState, { state: "error" }> | undefined;
     try {
       await client.startPairing({
         keyStoragePassword: await this.#keyStoragePasswordForUser(event.sender),
-        onPairingState: async (state) => this.#sendPairingState(event.roomId, state)
+        onPairingState: async (state) => {
+          if (state.state === "error") {
+            failedState = state; // reported once, below: startPairing() fails right after this
+            return;
+          }
+          qrCodeShown ||= state.state === "waiting-for-handshake";
+          if (state.state === "syncing" && !transferring) {
+            transferring = true;
+            await this.#messenger.sendNotice(event.roomId, "Phone connected, transferring data…");
+          }
+          await this.#sendPairingState(event.roomId, state);
+        }
       });
-
-      await this.#onPairingComplete(event.sender);
-      await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
     } catch (error) {
       if (error instanceof PairingStoppedError) return; // reported by stop-pairing or unpair
-      const message = error instanceof Error ? error.message : String(error);
-      await this.#messenger.sendNotice(
-        event.roomId,
-        error instanceof PairingTimeoutError
-          ? `❌ The Threema pairing was not completed in time. Send \`${this.#commandPrefix} pair\` to start a new one.`
-          : `❌ Threema pairing failed: ${message}`
-      );
+      this.#logger?.error({ err: error, matrixUserId: event.sender }, "Threema pairing failed");
+      const commandPrefix = this.#commandPrefix;
+      const reason = describePairingFailure({ error, state: failedState, qrCodeShown, commandPrefix });
+      await this.#messenger.sendNotice(event.roomId, `❌ ${reason}`);
+      return;
     }
+
+    try {
+      await this.#onPairingComplete(event.sender);
+    } catch (error) {
+      this.#logger?.error({ err: error, matrixUserId: event.sender }, "Could not start the session after the pairing");
+      await this.#reportFailedStart(event);
+      return;
+    }
+    await this.#messenger.sendNotice(event.roomId, "✅ Threema pairing successful! Session is now active.");
+  }
+
+  /** The pairing itself worked, so the user must not think that they have to repeat it. */
+  async #reportFailedStart({ roomId, sender }: ManagementCommandEvent): Promise<void> {
+    const command = `\`${this.#commandPrefix} status\``;
+    let text = `❌ Your Threema account is linked, but the session did not start. Send ${command} to see why.`;
+    try {
+      const status = await this.#statusForUser(sender);
+      if (status === undefined) return; // unpaired meanwhile
+      if (status.reconnecting === true) {
+        text =
+          "✅ Your Threema account is linked. The session did not start at the first attempt, and the bridge tries it " +
+          `again on its own. You do not have to pair again. Send ${command} to see when it is connected.`;
+      }
+    } catch (error) {
+      this.#logger?.error({ err: error, matrixUserId: sender }, "Could not read the status after the pairing");
+    }
+    await this.#messenger.sendNotice(roomId, text);
   }
 
   async #sendPairingState(roomId: string, state: PairingState): Promise<void> {
@@ -268,7 +319,7 @@ export class ManagementCommandHandler {
         body: "Threema pairing QR code.svg",
         contentType: "image/svg+xml",
         data: state.qrCode.svg,
-        textFallback: "Scan this QR code with: ⋮ → Threema 2.0 für Desktop (Beta) → Gerät hinzufügen"
+        textFallback: `Scan this QR code in the Threema app on your phone: ${SCAN_PATH}`
       });
       return;
     }
@@ -279,24 +330,17 @@ export class ManagementCommandHandler {
         .map((emoji) => emoji.emoji)
         .join(" ");
       await this.#messenger.sendNotice(roomId, `Select the matching emoji set on the phone: ${displayEmojis}`);
-      return;
     }
-
-    if (state.state === "error") {
-      await this.#messenger.sendNotice(roomId, `Threema pairing failed: ${state.message}`);
-      return;
-    }
-
-    await this.#messenger.sendNotice(roomId, `Threema pairing state: ${state.state}`);
   }
 
   #parseCommand(body: string): string | undefined {
     const normalized = normalize(body);
     if (this.hasPrefix(body)) {
-      return normalized
+      const command = normalized
         .slice(this.#commandPrefix.length + 1)
-        .split(" ")[0]
-        ?.toLowerCase();
+        .split(" ")[0]!
+        .toLowerCase();
+      return command === "" ? "help" : command;
     }
 
     // Only in management rooms, see matches()

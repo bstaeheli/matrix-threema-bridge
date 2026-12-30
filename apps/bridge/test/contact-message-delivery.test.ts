@@ -128,6 +128,7 @@ class Harness {
   /** Homeserver round trip: leaves the check-then-send window open. */
   public sendMs = 2;
   public clock: (() => Date) | undefined;
+  public logger = logger;
   public readonly events = new InMemoryBridgeEventStore({ now: () => this.clock?.() ?? new Date() });
   public delivery!: ContactMessageDelivery;
   public incomingText!: ThreemaIncomingTextRouter;
@@ -199,7 +200,7 @@ class Harness {
       getIncomingText: () => incomingText,
       eventStore: this.events,
       bridgeState: this.state,
-      logger,
+      logger: this.logger,
       notifyOwner: async (_owner, body) => void this.notices.push(body),
       isHomeserverUp: () => Promise.resolve(!this.down),
       backlogTimeoutMs,
@@ -619,6 +620,43 @@ void test("a file that was being downloaded when the bridge stopped arrives afte
   assert.deepEqual(h.texts(), ["text"], "does not wait for the video");
   restarted.fetchResults.delete("video");
   await until(() => h.texts().length === 2, "video");
+});
+
+void test("the line at the end of a pass says what is missing, and warns only if something failed", async () => {
+  /** Without repeats of the same line. */
+  const passEnds: string[] = [];
+  const write = (line: string): void => {
+    const { level, msg } = JSON.parse(line) as { level: number; msg?: string };
+    const end = `${pino.levels.labels[level]}: ${msg}`;
+    if (msg?.startsWith("Backfill pass") && passEnds.at(-1) !== end) passEnds.push(end);
+  };
+  const h = new Harness();
+  h.logger = pino({ level: "info" }, { write });
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const alice = await h.restart(2);
+  assert.deepEqual(passEnds.splice(0), ["info: Backfill pass complete"]);
+
+  const video = message("video", new Date());
+  alice.deliverSlow(video);
+  await until(() => passEnds.length > 0, "a pass during the download");
+  assert.deepEqual(passEnds.splice(0), ["info: Backfill pass ended, 1 message still missing"]);
+  alice.finishDownload(video);
+  await until(() => h.texts().includes("video"), "video");
+  await delay(10);
+  passEnds.length = 0;
+
+  h.down = true;
+  alice.deliver(message("m1", new Date()), message("m2", new Date(Date.now() + 1)));
+  await until(() => passEnds.at(-1)?.includes("2 messages") ?? false, "a pass during the outage");
+  assert.equal(passEnds.at(-1), "warn: Backfill pass ended, 2 messages still missing");
+  h.down = false;
+  await until(() => passEnds.at(-1) === "info: Backfill pass complete", "a pass after it");
+
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  await until(() => h.notices.length > 0, "given up");
+  await delay(5);
+  assert.ok(passEnds.includes("warn: Backfill pass ended, gave up on 1 message"), passEnds.join("\n"));
 });
 
 void test("an incomplete list keeps the anchor", async () => {

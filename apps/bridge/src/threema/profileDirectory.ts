@@ -1,6 +1,7 @@
 import { access, constants, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "pino";
+import { UserFacingError } from "../userMessage.js";
 
 const { R_OK, W_OK, X_OK } = constants;
 
@@ -107,9 +108,8 @@ export async function activatePairedProfile(profileDir: string): Promise<void> {
     } else if (await exists(replacedProfileDir(profileDir))) {
       advice = "No profile is in use right now. Fix the cause and restart the bridge, which then finishes the change.";
     }
-    throw new Error(
-      `Threema has already linked the new device, but its profile could not be put in place: ` +
-        `${(error as Error).message}. ${advice}`,
+    throw new UserFacingError(
+      `Threema has already linked the new device, but the bridge could not put its profile in place. ${advice}`,
       { cause: error }
     );
   }
@@ -147,10 +147,12 @@ async function explainNoAccess(profileDir: string, check: () => Promise<void>): 
   try {
     await check();
   } catch (error) {
-    throw new Error(
+    const explained = new Error(
       `No access to the Threema profile ${profileDir}${describeProcessUser()}: ${(error as Error).message}. ` +
         "Nothing was changed. Give the bridge's user ownership of the whole profiles directory (chown -R) and restart.",
       { cause: error }
     );
+    explained.name = "ProfileAccessError";
+    throw explained;
   }
 }

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import pino from "pino";
+import { openDatabase } from "../src/bootstrap.js";
+import type { BridgeConfig } from "../src/config.js";
+import { databaseConnectionError, listenError } from "../src/startup/StartupError.js";
 
 const bridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = path.resolve(bridgeRoot, "..", "..");
@@ -154,4 +160,78 @@ void test("a YAML error in the config names the position, but does not quote the
     await writeFile(configPath, valid.replace("as_token: ", "as_token: !unknown-tag "));
     assert.ok(!start().output.includes(REAL_TOKENS.as_token), "token value in a parser warning");
   });
+});
+
+void test("a config in which nobody may use the bridge gives a warning", async () => {
+  await withBridge(REAL_TOKENS, async ({ configPath, start }) => {
+    assert.doesNotMatch(start().output, /allowed_user/);
+    const valid = await readFile(configPath, "utf8");
+    await writeFile(configPath, valid.replace("allowed_users:", "allowed_user:"));
+    const { output } = start();
+    assert.match(output, /Unknown keys in the config, check the spelling: bridge\.allowed_user\. The bridge ignores/);
+    assert.match(output, /bridge\.allowed_users is missing or empty in the config, so nobody may use the bridge/);
+  });
+});
+
+void test("a database that cannot be used is reported in one line, without the URL", async () => {
+  await withBridge(REAL_TOKENS, async ({ dir, configPath, start }) => {
+    for (const [uri, reason] of [
+      ["postgresql://user:se#cret@127.0.0.1:1/db", /it is not a valid URL/],
+      ["postgresql://user:se%c3cret@127.0.0.1:1/db", /it is not a valid URL/],
+      ["postgresql://user:secret@127.0.0.1:1/db", /connection refused \(ECONNREFUSED\)/],
+      ["postgresql://user:x@se.cret.invalid:1/db", /host name not found/]
+    ] as const) {
+      const { status, output } = start([], { THREEMA_KEY_STORAGE_PASSWORD: "x", BRIDGE_DB_URI: uri });
+      assert.equal(status, 1, output);
+      const errors = output.split("\n").filter((line) => line.includes('"level":50'));
+      assert.equal(errors.length, 1, output);
+      assert.match(errors[0]!, reason);
+      assert.match(errors[0]!, /Cannot connect to the database \(database\.uri\).*must be URL-encoded/);
+      assert.doesNotMatch(output, /postgresql:|cret|\bat /);
+    }
+
+    await writeFile(configPath, (await readFile(configPath, "utf8")).replace("type: postgres", "type: sqlite"));
+    const sqlite = start([], { THREEMA_KEY_STORAGE_PASSWORD: "x", BRIDGE_DB_URI: dir });
+    assert.equal(sqlite.status, 1);
+    assert.match(sqlite.output, /Cannot open the database file \(database\.uri\)/);
+  });
+});
+
+void test("a database port on which something else accepts connections does not block the start for ever", async (t) => {
+  const sockets: Socket[] = [];
+  const silent = createServer((socket) => void sockets.push(socket.on("error", () => {})));
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    silent.close();
+  });
+  const uri = `postgresql://user:secret@127.0.0.1:${(silent.address() as AddressInfo).port}/db`;
+  const config = { database: { type: "postgres", uri } } as BridgeConfig;
+  await assert.rejects(openDatabase(config, pino({ level: "silent" }), 50), {
+    name: "StartupError",
+    message: /^Cannot connect to the database \(database\.uri\): no answer in time\./
+  });
+});
+
+void test("other database answers and a port that is not free name the setting", async (t) => {
+  const reason = (code: string, message = "secret-host") =>
+    databaseConnectionError(Object.assign(new Error(message), { code })).message;
+  assert.match(reason("28P01"), /the user name or the password is wrong/);
+  assert.match(reason("3D000"), /this database does not exist/);
+  assert.match(reason("ENOTFOUND"), /host name not found \(ENOTFOUND\)/);
+  assert.match(reason("57P03"), /it is still starting or shutting down \(57P03\)/);
+  assert.match(reason("55000"), /it refused the connection \(55000\)/);
+  for (const code of ["57P03", "53300", "42501", "55000"]) assert.doesNotMatch(reason(code), /secret/);
+
+  const other = createServer();
+  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+  t.after(() => other.close());
+  const { port } = other.address() as AddressInfo;
+  const listenOn = async (hostname: string) =>
+    await new Promise((resolve) => void createServer().once("error", resolve).listen(port, hostname));
+  const inUse = listenError(await listenOn("127.0.0.1"), { hostname: "127.0.0.1", port });
+  assert.match(inUse?.message ?? "", new RegExp(`^Port ${port} \\(appservice\\.port\\) is already in use`));
+  const noHost = listenError(await listenOn("no-such-host.invalid"), { hostname: "no-such-host.invalid", port });
+  assert.match(noHost?.message ?? "", /appservice\.hostname, appservice\.port\): (ENOTFOUND|EAI_AGAIN)/);
+  assert.equal(listenError(new Error("something else"), { hostname: "x", port }), undefined);
 });

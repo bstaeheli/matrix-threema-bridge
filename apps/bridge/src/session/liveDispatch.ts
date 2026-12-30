@@ -313,6 +313,7 @@ export function createClientFactory(deps: {
           }
         : undefined,
       commandPrefix: config.bridge.command_prefix,
+      isReconnecting: () => getReconnectSupervisor().isReconnecting(login.loginId),
       onConnectionError: (error) => {
         const target = { ownerMatrixUserId: login.ownerMatrixUserId, loginId: login.loginId };
         if (error instanceof SessionRefusedError) {

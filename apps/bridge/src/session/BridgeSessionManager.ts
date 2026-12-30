@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
+import { UserFacingError } from "../userMessage.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
 import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { assertProfileReplaceable, profileDirs } from "../threema/profileDirectory.js";
@@ -20,6 +21,8 @@ export interface UserBridgeSessionSnapshot {
   readonly loginStatus: UserLogin["status"];
   readonly sessionStatus: UserBridgeSessionStatus;
   readonly lastError?: string;
+  /** Why the session ended for good, written for the user. Every other error is only for the log. */
+  readonly endReason?: string;
 }
 
 export interface BridgeSessionManagerOptions {
@@ -190,10 +193,11 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
 
   /** Like {@link failSession}, for good: with `relink`, the login does not start again until it is paired. */
   public async endSession(loginId: string, reason: string, relink: boolean): Promise<void> {
-    this.failSession(loginId, reason);
+    this.#sessions.get(loginId)?.end(reason);
     if (relink) await this.#logins.updateUserLoginStatus(loginId, "error");
   }
 
+  /** Removes the login with its profile. False if there was no linked account, and no pairing either. */
   public async unpairUser(ownerMatrixUserId: string): Promise<boolean> {
     const login = await this.#logins.getDefaultLogin(ownerMatrixUserId);
     if (login === undefined) {
@@ -202,7 +206,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
 
     // A running pairing would write the profile again.
     const session = this.#sessions.get(login.loginId);
-    await session?.client.stopPairing?.(true);
+    const pairingStopped = (await session?.client.stopPairing?.(true)) === true;
+    const wasLinked = pairingStopped || login.status !== "created"; // the management room already creates a login
 
     // Check first, so that a profile that cannot be deleted completely is not touched at all.
     await assertProfileReplaceable(login.profileDir);
@@ -226,9 +231,12 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
       });
     }
     if (remaining.length > 0) {
-      throw new Error(`The login was removed, but its files could not be deleted: ${remaining.join(", ")}`);
+      throw new UserFacingError(
+        "Your Threema account was removed from the bridge, but some of its files could not be deleted. " +
+          "Ask your bridge administrator to delete them. The bridge log names them."
+      );
     }
-    return true;
+    return wasLinked;
   }
 
   public async getStatus(ownerMatrixUserId: string, loginId?: string): Promise<UserBridgeSessionSnapshot | undefined> {
@@ -329,6 +337,7 @@ export class UserBridgeSession {
   readonly #client: ThreemaBridgeClient;
   #status: UserBridgeSessionStatus = "created";
   #lastError: string | undefined;
+  #endReason: string | undefined;
   #ownThreemaIdentity: string | undefined;
   /** Winds down work that uses this session; awaited by {@link stop}. Safe to call twice. */
   public beforeStop: (() => Promise<void>) | undefined;
@@ -357,6 +366,7 @@ export class UserBridgeSession {
 
     this.#status = "starting";
     this.#lastError = undefined;
+    this.#endReason = undefined;
     try {
       const hasIdentity = await this.#client.hasIdentity();
       this.#assertNotStopped(); // there was no worker yet that a stop could have ended
@@ -386,6 +396,12 @@ export class UserBridgeSession {
     void this.beforeStop?.();
   }
 
+  /** Like {@link fail}, for good. The user reads the reason in the status. */
+  public end(reason: string): void {
+    this.fail(reason);
+    this.#endReason = reason;
+  }
+
   public async stop(): Promise<void> {
     this.stopRequested = true;
     try {
@@ -404,7 +420,8 @@ export class UserBridgeSession {
       profileDir: this.#login.profileDir,
       loginStatus: this.#login.status,
       sessionStatus: this.#status,
-      lastError: this.#lastError
+      lastError: this.#lastError,
+      endReason: this.#endReason
     };
   }
 }

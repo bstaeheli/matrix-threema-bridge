@@ -126,3 +126,26 @@ void test("createAllowedUserMatcher treats special regex characters literally ex
   assert.equal(matcher("@user.name+tag:my.server.com"), true);
   assert.equal(matcher("@userXname+tag:myXserverXcom"), false);
 });
+
+void test("unknown keys are reported with their path, and do not stop the start", async () => {
+  const keysOf = async (file: string, change: (yaml: string) => string = (yaml) => yaml) => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "bridge-config-"));
+    try {
+      const yaml = await readFile(path.join(workspaceRoot, file), "utf8");
+      const configPath = path.join(tempDir, "config.yaml");
+      await writeFile(configPath, change(yaml.replaceAll(/REPLACE_WITH_RANDOM_TOKEN|GENERATE_ME/g, "test-token")));
+      const reported: (readonly string[])[] = [];
+      await loadConfig(configPath, (keys) => reported.push(keys));
+      return reported;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  };
+  const production = "docker/config.production.yaml.example";
+  assert.deepEqual(await keysOf("dev/config/bridge.dev.yaml.example"), []);
+  assert.deepEqual(await keysOf(production), []);
+  assert.deepEqual(
+    await keysOf(production, (yaml) => `${yaml.replace("allowed_users:", "allowed_user:")}\ndoublepuppet: { a: 1 }\n`),
+    [["bridge.allowed_user", "doublepuppet"]]
+  );
+});

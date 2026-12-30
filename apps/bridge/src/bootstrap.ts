@@ -3,9 +3,12 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { Logger } from "pino";
 import type { BridgeConfig } from "./config.js";
+import { databaseConnectionError, StartupError } from "./startup/StartupError.js";
 import { PostgresBridgeDatabase } from "./storage/PostgresBridgeDatabase.js";
 import { SqliteBridgeDatabase } from "./storage/SqliteBridgeDatabase.js";
 import type { SqlExecutor } from "./storage/sql.js";
+import { withTimeout } from "./worker/ChildWorkerClient.js";
+import { describeProcessUser } from "./threema/profileDirectory.js";
 
 export const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const defaultConfigPath = path.join(workspaceRoot, "dev", "config", "bridge.dev.yaml");
@@ -32,10 +35,25 @@ export function hasArgument(name: string): boolean {
 
 export async function openDatabase(
   config: BridgeConfig,
-  logger: Logger
+  logger: Logger,
+  timeoutMs = 30_000
 ): Promise<SqlExecutor & { close(): void | Promise<void>; migrate(): Promise<void> }> {
   if (config.database.type === "sqlite") {
-    return await SqliteBridgeDatabase.open(config.database.uri);
+    try {
+      return await SqliteBridgeDatabase.open(config.database.uri);
+    } catch (error) {
+      throw new StartupError(
+        `Cannot open the database file (database.uri): ${(error as Error).message}. The path must be writable for ` +
+          `the bridge${describeProcessUser()}.`
+      );
+    }
   }
-  return await PostgresBridgeDatabase.connect({ connectionString: config.database.uri, logger });
+  try {
+    const database = await PostgresBridgeDatabase.connect({ connectionString: config.database.uri, logger });
+    // The pool connects only when it is used. Something that is no database may never answer.
+    await withTimeout(database.get("SELECT 1"), timeoutMs, "no answer in time");
+    return database;
+  } catch (error) {
+    throw databaseConnectionError(error);
+  }
 }

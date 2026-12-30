@@ -5,7 +5,8 @@ import type {
   ManagementImageMessage,
   ManagementMessenger
 } from "../management/ManagementCommandHandler.js";
-import type { AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
+import { describeCommandFailure, describeFailure, toError } from "../userMessage.js";
+import { MatrixPortalNotFoundError, type AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
 import type { ManagementRoomManager } from "./ManagementRoomManager.js";
 import type {
   EditTextAsGhostOptions,
@@ -116,6 +117,9 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly getEvent?: (roomId: string, eventId: string) => Promise<{ readonly type: string; readonly sender: string }>;
 }
 
+/** Anybody can invite the bot, so the log must not grow without limit. */
+const MAX_DECLINED_INVITERS = 1_000;
+
 export class MatrixAppServiceRuntime {
   readonly #botUserId: string;
   readonly #isAllowedUser: (matrixUserId: string) => boolean | Promise<boolean>;
@@ -128,6 +132,8 @@ export class MatrixAppServiceRuntime {
   readonly #logger: Pick<Logger, "warn"> | undefined;
   /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
   readonly #readReceiptIntervals = new Map<string, ReadReceiptInterval>();
+  /** Whose invitations were declined, to log it only once for each user. */
+  readonly #declinedInviters = new Set<string>();
   readonly #isMirroredReadReceipt: (matrixUserId: string, eventId: string) => boolean;
   readonly #getEvent: MatrixAppServiceRuntimeOptions["getEvent"];
   readonly #queue = new RoomEventQueue();
@@ -168,6 +174,10 @@ export class MatrixAppServiceRuntime {
 
     // Decline invites from users not allowed to use the bridge — never sit in their rooms.
     if (!(await this.#isAllowedUser(params.inviter))) {
+      if (!this.#declinedInviters.has(params.inviter) && this.#declinedInviters.size < MAX_DECLINED_INVITERS) {
+        this.#declinedInviters.add(params.inviter);
+        this.#logger?.warn({}, `Declined an invitation from ${params.inviter}: not in bridge.allowed_users.`);
+      }
       await mgmt.leaveRoom(params.roomId).catch(() => {});
       return;
     }
@@ -286,17 +296,7 @@ export class MatrixAppServiceRuntime {
 
     const purpose = await this.#purposeOf(event, body);
     if (purpose !== "message") release(); // stop-pairing must not wait for the pairing
-    if (purpose === "unlinked-room") {
-      await this.#failureMessenger
-        ?.sendNotice(
-          event.roomId,
-          `This room is not linked to a Threema chat. To use a command here, send \`${this.#managementCommands.withPrefix(body)}\`.`
-        )
-        .catch((err: unknown) => {
-          this.#logger?.warn({ err, roomId: event.roomId }, "Could not send the hint about the command prefix");
-        });
-      return { kind: "ignored", reason: "unlinked-room" };
-    }
+    if (purpose === "unlinked-room") return await this.#answerInUnlinkedRoom(event.roomId, body);
     if (purpose === "command") {
       try {
         await this.#managementCommands.handle({
@@ -305,9 +305,8 @@ export class MatrixAppServiceRuntime {
           sender: event.sender
         });
       } catch (error) {
-        await this.#failureMessenger
-          ?.sendNotice(event.roomId, `Threema command failed: ${errorMessage(error)}`)
-          .catch(() => {});
+        this.#logger?.warn({ err: toError(error), roomId: event.roomId }, "A command failed");
+        await this.#notify(event.roomId, describeCommandFailure(error));
       }
       return { kind: "management-command" };
     }
@@ -339,7 +338,8 @@ export class MatrixAppServiceRuntime {
       });
     } catch (error) {
       release();
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema delivery failed: ${errorMessage(error)}`);
+      if (error instanceof MatrixPortalNotFoundError) return await this.#answerWithoutPortal(event, body);
+      await this.#notify(event.roomId, describeFailure("message", error));
       throw error;
     }
     if (routed.deduplicated === true) {
@@ -370,6 +370,35 @@ export class MatrixAppServiceRuntime {
     }
   }
 
+  /** Best effort. An error that this is about is thrown by the caller, which gets its details into the log. */
+  async #notify(roomId: string, body: string): Promise<void> {
+    await this.#failureMessenger?.sendNotice(roomId, body).catch((err: unknown) => {
+      this.#logger?.warn({ err: toError(err), roomId }, "Could not send a notice to a room");
+    });
+  }
+
+  async #answerInUnlinkedRoom(roomId: string, body: string): Promise<MatrixAppServiceRuntimeResult> {
+    const command = this.#managementCommands.withPrefix(body);
+    await this.#notify(
+      roomId,
+      `This room is not linked to a Threema chat. To use a command here, send \`${command}\`.`
+    );
+    return { kind: "ignored", reason: "unlinked-room" };
+  }
+
+  /** A message that is neither a command nor for a contact: probably a mistyped command. */
+  async #answerWithoutPortal(
+    { roomId, sender, content }: MatrixAppServiceMessageEvent,
+    body: string
+  ): Promise<MatrixAppServiceRuntimeResult> {
+    const isManagementRoom =
+      content.msgtype === "m.text" &&
+      (await this.#managementRooms?.isManagementRoom(roomId, sender, this.#botUserId).catch(() => false));
+    if (isManagementRoom !== true) return await this.#answerInUnlinkedRoom(roomId, body);
+    await this.#managementCommands.sendUnknownCommand(roomId);
+    return { kind: "management-command" };
+  }
+
   async #handleReaction(
     event: MatrixAppServiceMessageEvent,
     release: () => void
@@ -397,7 +426,9 @@ export class MatrixAppServiceRuntime {
       });
     } catch (error) {
       release();
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema reaction failed: ${errorMessage(error)}`);
+      // For example a reaction to a notice in the management room.
+      if (error instanceof MatrixPortalNotFoundError) return { kind: "ignored", reason: "unlinked-room" };
+      await this.#notify(event.roomId, describeFailure("reaction", error));
       throw error;
     }
     if (routed.deduplicated === true) {
@@ -425,13 +456,14 @@ export class MatrixAppServiceRuntime {
       );
     } catch (error) {
       release();
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema edit failed: ${errorMessage(error)}`);
+      if (error instanceof MatrixPortalNotFoundError) return await this.#answerInUnlinkedRoom(event.roomId, newText);
+      await this.#notify(event.roomId, describeFailure("edit", error));
       throw error;
     }
     if (routed.unknownTarget !== true) return { kind: "matrix-to-threema" };
     release();
     if (!this.#deletedOnArrival.has(targetEventId)) {
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema edit failed: ${NOT_IN_THREEMA}`);
+      await this.#notify(event.roomId, `Not changed in Threema. ${NOT_IN_THREEMA}`);
     }
     return { kind: "ignored", reason: "unsupported-event" };
   }
@@ -456,15 +488,15 @@ export class MatrixAppServiceRuntime {
       );
     } catch (error) {
       release();
-      await this.#failureMessenger?.sendNotice(event.roomId, `Threema redaction failed: ${errorMessage(error)}`);
+      await this.#notify(event.roomId, describeFailure("deletion", error));
       throw error;
     }
     if (routed.handled) return { kind: "matrix-to-threema" };
     release();
     if (routed.unknownTarget === true && !deletedOnArrival && (await this.#isOwnMessage(event, event.redacts))) {
-      await this.#failureMessenger?.sendNotice(
+      await this.#notify(
         event.roomId,
-        `Threema redaction failed: ${NOT_IN_THREEMA} A single edit cannot be deleted in Threema either.`
+        `Not deleted in Threema. ${NOT_IN_THREEMA} A single edit cannot be deleted in Threema either.`
       );
     }
     return { kind: "ignored", reason: "unsupported-event" };
@@ -1421,8 +1453,4 @@ export class MatrixBridgeApplication {
 
 export function isBridgeGhostUser(homeserverDomain: string, matrixUserId: string): boolean {
   return matrixUserId.startsWith("@threema_") && matrixUserId.endsWith(`:${homeserverDomain}`);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

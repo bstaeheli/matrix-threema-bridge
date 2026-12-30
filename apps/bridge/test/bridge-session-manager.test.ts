@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { BridgeSessionManager, BridgeSessionOwnershipError } from "../src/session/BridgeSessionManager.js";
 import { GracefulShutdown } from "../src/session/GracefulShutdown.js";
@@ -306,4 +309,14 @@ void test("runs graceful shutdown tasks in reverse order and reports failures", 
   ]);
   assert.deepEqual(calls, ["second", "first"]);
   assert.throws(() => shutdown.addTask({ name: "late", run: () => undefined }), /Cannot add shutdown tasks/);
+});
+
+void test("unpair without a linked account says so, also if the management room created a login", async (t) => {
+  const profileRoot = await mkdtemp(path.join(tmpdir(), "bridge-profiles-"));
+  t.after(() => rm(profileRoot, { recursive: true, force: true }));
+  const logins = new InMemoryUserLoginStore({ profileRoot });
+  const manager = new BridgeSessionManager({ logins, clientFactory: () => assert.fail("not used") });
+  assert.equal(await manager.unpairUser("@alice:localhost"), false);
+  await manager.getOrCreateDefaultLogin("@alice:localhost");
+  assert.equal(await manager.unpairUser("@alice:localhost"), false);
 });

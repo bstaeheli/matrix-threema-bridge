@@ -3,6 +3,7 @@ import type { BridgeEventStore } from "../storage/events.js";
 import type { Portal, PortalStore } from "../storage/portals.js";
 import { InMemoryReactionStore, MATRIX_SELF_REACTOR, type ReactionStore } from "../storage/reactions.js";
 import type { BackfillMessageMedia, SentThreemaMessage, ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { toError } from "../userMessage.js";
 import { withTimeout } from "../worker/ChildWorkerClient.js";
 import {
   detectHeifType,
@@ -182,6 +183,13 @@ export class MatrixMediaDownloadUnavailableError extends Error {
   }
 }
 
+export class MatrixMediaDownloadError extends Error {
+  public constructor(cause: unknown) {
+    super("Could not load the file from the homeserver", { cause: toError(cause) });
+    this.name = "MatrixMediaDownloadError";
+  }
+}
+
 export class AppServiceTextMessageRouter {
   readonly #portals: PortalStore;
   readonly #clients: ThreemaClientRegistry;
@@ -205,7 +213,16 @@ export class AppServiceTextMessageRouter {
     this.#ownThreemaIdentity = options.ownThreemaIdentity ?? (() => Promise.resolve(undefined));
     this.#getMirroredMarker = options.getMirroredMarker;
     this.#holdReadReceipt = options.holdReadReceipt ?? (() => false);
-    this.#downloadMatrixContent = options.downloadMatrixContent;
+    const download = options.downloadMatrixContent;
+    this.#downloadMatrixContent =
+      download &&
+      (async (mxcUrl) => {
+        try {
+          return await download(mxcUrl);
+        } catch (error) {
+          throw new MatrixMediaDownloadError(error);
+        }
+      });
     this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
     this.#thumbnailTimeoutMs = options.thumbnailTimeoutMs ?? DEFAULT_THUMBNAIL_TIMEOUT_MS;
     this.#mediaTimeoutMs = options.mediaTimeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS;

@@ -19,6 +19,10 @@ const BOT_CHAT = "!bot-chat:localhost";
 const FORMER_PORTAL = "!former-portal:localhost";
 const LOGIN = "login-1";
 const UNLINKED_ROOM = { kind: "ignored", reason: "unlinked-room" };
+const hint = (command: string, roomId = BOT_CHAT) => ({
+  roomId,
+  body: `This room is not linked to a Threema chat. To use a command here, send \`!threema ${command}\`.`
+});
 const COMMANDS = ["pair", "help", "status", "stop-pairing", "unpair", "repair-rooms", "reset-portal"];
 
 /** The first chat with the bot exists, but no management room is stored yet. */
@@ -110,7 +114,7 @@ async function setup() {
       type: "m.room.message",
       content: { msgtype: "m.text", body, ...content }
     });
-  return { send, portals, logins, members, messenger, notices, sentTexts, sentFiles, actions };
+  return { runtime, send, portals, logins, members, messenger, notices, sentTexts, sentFiles, actions };
 }
 
 for (const [kind, roomId] of [
@@ -138,7 +142,7 @@ void test("a reply that starts with a command word goes to Threema", async () =>
 void test("commands with the prefix run in a portal", async () => {
   const { send, notices, sentTexts, actions } = await setup();
   assert.deepEqual(await send(DIRECT, "!threema status"), { kind: "management-command" });
-  assert.match(notices[0]?.body ?? "", /No Threema login exists/);
+  assert.match(notices[0]?.body ?? "", /^Not linked yet/);
   assert.deepEqual(await send(GROUP, "!threema reset-portal"), { kind: "management-command" });
   assert.deepEqual(actions, ["reset-portal"]);
   assert.deepEqual(sentTexts, []);
@@ -154,16 +158,17 @@ void test("the prefix counts in any case, because phones capitalise the first le
 
 for (const body of ["status report.pdf", "!threema unpair"]) {
   void test(`a file with the name or caption "${body}" is never a command`, async () => {
-    const { send, sentFiles, actions } = await setup();
+    const { send, notices, sentFiles, actions } = await setup();
     const file = { msgtype: "m.file", url: "mxc://localhost/file" };
     await send(DIRECT, body, file);
     await send(DIRECT, body, { ...file, filename: "a.pdf" });
-    await assert.rejects(send(BOT_CHAT, body, file), /No Threema portal/);
+    assert.deepEqual(await send(BOT_CHAT, body, file), UNLINKED_ROOM);
 
     assert.deepEqual(sentFiles, [
       { fileName: body, caption: undefined },
       { fileName: "a.pdf", caption: body }
     ]);
+    assert.equal(notices.length, 1);
     assert.deepEqual(actions, []);
   });
 }
@@ -201,18 +206,53 @@ void test("in another chat with the bot, a command word gets a hint how to send 
   await logins.setManagementRoomId(LOGIN, "!never-accepted:localhost");
   for (const word of COMMANDS) assert.deepEqual(await send(BOT_CHAT, ` ${word.toUpperCase()} now`), UNLINKED_ROOM);
 
-  const hint = (command: string) => ({
-    roomId: BOT_CHAT,
-    body: `This room is not linked to a Threema chat. To use a command here, send \`!threema ${command}\`.`
-  });
   assert.deepEqual(
     notices,
     // Not `unpair`: nobody should copy that by accident.
     COMMANDS.map((word) => hint(word === "unpair" ? "help" : word))
   );
   assert.deepEqual([sentTexts, actions], [[], []]);
+});
 
-  await assert.rejects(send(BOT_CHAT, "hello"), /No Threema portal/);
+void test("any other text in another chat with the bot gets the hint too, also as an edit", async () => {
+  const { send, logins, notices, sentTexts } = await setup();
+  await logins.setManagementRoomId(LOGIN, "!never-accepted:localhost");
+  assert.deepEqual(await send(BOT_CHAT, "hello"), UNLINKED_ROOM);
+  const edit = { newContentBody: "status", relatesTo: { rel_type: "m.replace", event_id: "$1" } };
+  assert.deepEqual(await send(BOT_CHAT, "* status", edit), UNLINKED_ROOM);
+  assert.deepEqual(notices, [hint("help"), hint("status")]);
+  assert.deepEqual(sentTexts, []);
+});
+
+void test("text in the management room that is not a command names the help", async () => {
+  const { send, logins, notices, actions } = await setup();
+  for (const stored of [false, true]) {
+    if (stored) await logins.setManagementRoomId(LOGIN, BOT_CHAT);
+    for (const body of ["hello", "pairr", "!threema pairr"]) {
+      assert.deepEqual(await send(BOT_CHAT, body), { kind: "management-command" });
+      assert.deepEqual(notices.splice(0), [
+        { roomId: BOT_CHAT, body: "I don't know this command. Send `!threema help`." }
+      ]);
+    }
+  }
+  assert.deepEqual(actions, []);
+});
+
+void test("the prefix alone works like help, in every room", async () => {
+  const { send, notices, sentTexts } = await setup();
+  for (const roomId of [DIRECT, BOT_CHAT]) {
+    assert.deepEqual(await send(roomId, " !Threema "), { kind: "management-command" });
+    assert.match(notices.pop()?.body ?? "", /^Threema bridge commands/);
+  }
+  assert.deepEqual(sentTexts, []);
+});
+
+void test("a reaction in a room without a Threema chat is ignored", async () => {
+  const { runtime, notices } = await setup();
+  const relatesTo = { rel_type: "m.annotation", event_id: "$notice", key: "👍" };
+  const reaction = { eventId: "$r", roomId: BOT_CHAT, sender: OWNER, type: "m.reaction", content: { relatesTo } };
+  assert.deepEqual(await runtime.handleMatrixEvent(reaction), UNLINKED_ROOM);
+  assert.deepEqual(notices, []);
 });
 
 void test("a hint that cannot be sent does not fail the event", async () => {
@@ -261,7 +301,7 @@ void test("if the portal lookup fails, no command runs and the user is told", as
 void test("if the management room lookup fails, no command runs and the user is told", async () => {
   const { send, logins, notices, actions } = await setup();
   logins.listUserLogins = () => Promise.reject(new Error("database is away"));
-  await assert.rejects(send(BOT_CHAT, "unpair"), /No Threema portal/);
+  assert.deepEqual(await send(BOT_CHAT, "unpair"), UNLINKED_ROOM);
   assert.deepEqual(actions, []);
   assert.equal(notices.length, 1);
 });

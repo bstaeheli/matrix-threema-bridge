@@ -326,3 +326,32 @@ void test("cancelAll removes pending reconnects for all logins", () => {
   supervisor.cancelAll();
   assert.equal(clock.pending.length, 0);
 });
+
+void test("isReconnecting is true until the session is up or the attempts are used up", async () => {
+  const clock = new FakeClock();
+  let fails = true;
+  const seen: boolean[] = [];
+  const supervisor: ReconnectSupervisor = new ReconnectSupervisor({
+    reconnect: () => {
+      seen.push(supervisor.isReconnecting(TARGET.loginId));
+      return fails ? Promise.reject(new Error("offline")) : Promise.resolve();
+    },
+    maxAttempts: 2,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn
+  });
+  assert.equal(supervisor.isReconnecting(TARGET.loginId), false);
+  supervisor.notifyConnectionLost(TARGET);
+  assert.equal(supervisor.isReconnecting(TARGET.loginId), true);
+  await clock.fireNext();
+  assert.equal(supervisor.isReconnecting(TARGET.loginId), true);
+  await clock.fireNext();
+  assert.deepEqual(seen, [true, true]);
+  assert.equal(supervisor.isReconnecting(TARGET.loginId), false, "given up");
+
+  supervisor.cancel(TARGET.loginId);
+  fails = false;
+  supervisor.notifyConnectionLost(TARGET);
+  await clock.fireNext();
+  assert.equal(supervisor.isReconnecting(TARGET.loginId), false, "up again");
+});

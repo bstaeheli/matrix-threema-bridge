@@ -1,4 +1,7 @@
+import { readFile } from "node:fs/promises";
+import { AppServiceRegistration } from "matrix-appservice-bridge";
 import YAML from "yaml";
+import { parseYaml } from "../config.js";
 
 export interface MatrixAppServiceRegistrationOptions {
   readonly id: string;
@@ -70,6 +73,14 @@ export function createMatrixAppServiceRegistration(
 
 export function createMatrixAppServiceRegistrationYaml(options: MatrixAppServiceRegistrationOptions): string {
   return YAML.stringify(createMatrixAppServiceRegistration(options));
+}
+
+export async function loadRegistration(registrationPath: string): Promise<AppServiceRegistration> {
+  const content = parseYaml(await readFile(registrationPath, "utf8"), `registration file ${registrationPath}`);
+  if (typeof content !== "object" || content === null) {
+    throw new Error(`The registration file ${registrationPath} is empty or damaged.`);
+  }
+  return AppServiceRegistration.fromObject(content as Parameters<typeof AppServiceRegistration.fromObject>[0]);
 }
 
 function escapeRegex(value: string): string {

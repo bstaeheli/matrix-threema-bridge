@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
-import type { Logger } from "pino";
+import pino, { type Logger } from "pino";
 import {
   createDesktopBackendBuildWiring,
   extractImportMetaEnvKeys,
@@ -645,6 +645,7 @@ function escapeRegExp(value: string): string {
  * here, before the text reaches Pino:
  *  - `deviceId=` / `deviceGroupId=` query parameters in blob-mirror URLs (e.g. the
  *    `directBlobDownload: fetching <url>` line, which logs both in full at `info`);
+ *  - the path of a WebSocket URL, e.g. the rendezvous path of a pairing;
  *  - standalone 64-char hex Device Group IDs (DGID), e.g. the vendor's `… DGID = <hex>` line.
  *
  * A short prefix of the DGID is kept so log lines can still be correlated without revealing
@@ -653,7 +654,17 @@ function escapeRegExp(value: string): string {
 export function maskRuntimeLogSecrets(text: string): string {
   return text
     .replace(/\b(deviceId|deviceGroupId)=[0-9a-fA-F]+/g, "$1=<redacted>")
+    .replace(/(\bwss?:\/\/[^/\s]+\/)[^\s'"]+/g, "$1<redacted>")
     .replace(/\b[0-9a-fA-F]{64}\b/g, (hex) => `${hex.slice(0, 6)}…<redacted>`);
+}
+
+/** The same error for the log and the user's side of the bridge, with its cause in the stack. */
+export function maskErrorSecrets(error: unknown): Error {
+  const { message, stack } = pino.stdSerializers.err(error instanceof Error ? error : new Error(String(error)));
+  const masked = new Error(maskRuntimeLogSecrets(message));
+  masked.name = error instanceof Error ? error.name : "Error";
+  masked.stack = maskRuntimeLogSecrets(stack);
+  return masked;
 }
 
 function safeStringify(value: unknown): string {

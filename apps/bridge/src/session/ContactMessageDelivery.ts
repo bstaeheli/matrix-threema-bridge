@@ -10,7 +10,7 @@ import type {
   IncomingThreemaMessageEvent,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
-import { HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
+import { describeError, HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
 import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
 
 /** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
@@ -326,7 +326,10 @@ class LoginDelivery {
       if (this.#missing.delete(messageId)) await this.#saveAnchor();
     } catch (err) {
       const { loginId } = this.#login;
-      this.#logger.error({ err, loginId, messageId }, "Sending a Threema message to Matrix failed; it is repeated");
+      this.#logger.error(
+        { ...describeError(err), loginId, messageId },
+        "Sending a Threema message to Matrix failed; it is repeated"
+      );
       const missing = this.#addMissing(message, describeSender(message));
       missing.downloading = false;
       if (wasRefused(err)) this.#countAttempt(missing);
@@ -505,7 +508,10 @@ class LoginDelivery {
         const missing = this.#addMissing(candidate, from);
         missing.downloading = false;
         failures.push({ messageId, missing, err });
-        this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Sending a missing message failed");
+        this.#logger.error(
+          { ...describeError(err), loginId: this.#login.loginId, messageId },
+          "Sending a missing message failed"
+        );
         // Later messages must not overtake this one while the homeserver is away. But if only this
         // message gets no answer (for example a file a proxy cuts off), it must not block them forever.
         if (!gotNoAnswer(err)) continue;
@@ -540,17 +546,23 @@ class LoginDelivery {
       if (complete) this.#unlistedSince = undefined;
     }
     await this.#uninterrupted(this.#saveAnchor());
-    this.#logger.info(
-      {
-        loginId: this.#login.loginId,
-        bridged,
-        missing: this.#missing.size,
-        givenUp: givenUp.length,
-        complete,
-        total: candidates.length
-      },
-      "Backfill pass complete"
-    );
+    const fields = {
+      loginId: this.#login.loginId,
+      bridged,
+      missing: this.#missing.size,
+      givenUp: givenUp.length,
+      listComplete: complete,
+      total: candidates.length
+    };
+    const gaps = [
+      ...(this.#missing.size > 0 ? [`${countMessages(this.#missing.size)} still missing`] : []),
+      ...(givenUp.length > 0 ? [`gave up on ${countMessages(givenUp.length)}`] : []),
+      ...(complete ? [] : ["not all messages could be listed"])
+    ];
+    const text = gaps.length > 0 ? `Backfill pass ended, ${gaps.join(", ")}` : "Backfill pass complete";
+    // A file that is still downloading is missing too, but nothing failed.
+    const failed = failures.length > 0 || !complete || [...this.#missing.values()].some((m) => !m.downloading);
+    this.#logger[failed ? "warn" : "info"](fields, text);
   }
 
   /** So that a restart does not try them again. Only the newest: later passes start after the older ones. */
@@ -703,6 +715,10 @@ class MessageNotReadableError extends Error {}
 /** A stopped session must not touch Matrix or the anchor. */
 function assertRunning(session: RunningSession): void {
   if (session.stopped) throw new Error("Session stopped");
+}
+
+function countMessages(count: number): string {
+  return count === 1 ? "1 message" : `${count} messages`;
 }
 
 function describeSender({ senderName, senderIdentity, groupName }: IncomingThreemaMessageEvent): string {

@@ -13,7 +13,8 @@ import {
   hasArgument,
   openDatabase
 } from "./bootstrap.js";
-import { createMatrixAppServiceRegistrationYaml } from "./matrix/MatrixAppServiceRegistration.js";
+import { forwardLibraryLog } from "./matrix/libraryLog.js";
+import { createMatrixAppServiceRegistrationYaml, loadRegistration } from "./matrix/MatrixAppServiceRegistration.js";
 import {
   isBridgeGhostUser,
   MatrixAppServiceMessenger,
@@ -50,6 +51,8 @@ import { ghostUserIdForConversation } from "./storage/remote-users.js";
 import { findImageRuntimeArtifact, prebuildHeadlessRuntimeArtifact } from "./threema/HeadlessThreemaBackendHost.js";
 import { describeProcessUser } from "./threema/profileDirectory.js";
 import { prewarmMembershipCache, ensureBotProfile } from "./startup/bootSideEffects.js";
+import { checkBridgeReachable, isTokenAccepted } from "./startup/registrationCheck.js";
+import { listenError, StartupError } from "./startup/StartupError.js";
 import { backfillPortalsIntoSpaces, ensureManagementRoomsForRunning } from "./startup/backfill.js";
 
 async function main(): Promise<void> {
@@ -57,7 +60,11 @@ async function main(): Promise<void> {
   const bootstrapLogger = createLogger();
 
   try {
-    const config = await loadConfig(configPath);
+    const config = await loadConfig(configPath, (keys) => {
+      bootstrapLogger.warn(
+        `Unknown keys in the config, check the spelling: ${keys.join(", ")}. The bridge ignores them.`
+      );
+    });
     const logger = createLogger(config.logging.level);
 
     // --generate-registration: write AppService registration YAML and exit
@@ -91,6 +98,16 @@ async function main(): Promise<void> {
       },
       "Matrix-Threema bridge starting"
     );
+
+    if ((config.bridge.allowed_users ?? []).length === 0) {
+      logger.warn(
+        "bridge.allowed_users is missing or empty in the config, so nobody may use the bridge. " +
+          `Add Matrix users, for example "@*:${config.homeserver.domain}", and restart the bridge.`
+      );
+    }
+
+    // The workers inherit it. Not debug: the log of the Threema backend is only checked for secrets down to info.
+    process.env.BRIDGE_LOG_LEVEL ??= /^(debug|trace)$/.test(config.logging.level) ? "info" : config.logging.level;
 
     // --- Key-storage password (fail-fast) ---
     // This secret encrypts every user's Threema key storage at rest. An empty
@@ -288,15 +305,16 @@ async function main(): Promise<void> {
         return await sessionManager.getClient(matrixUserId, login.loginId);
       },
       messenger,
+      logger,
       keyStoragePasswordForUser: () => Promise.resolve(keyStoragePassword),
       statusForUser: async (matrixUserId) => {
         const status = await sessionManager.getStatus(matrixUserId);
         if (status === undefined) return undefined;
         return {
-          loginId: status.loginId,
           loginStatus: status.loginStatus,
           sessionStatus: status.sessionStatus,
-          lastError: status.lastError,
+          endReason: status.endReason,
+          reconnecting: reconnectSupervisor.isReconnecting(status.loginId),
           doublePuppet: await doublePuppet.stateFor(matrixUserId)
         };
       },
@@ -465,11 +483,24 @@ async function main(): Promise<void> {
     });
 
     // --- Start AppService Bridge ---
-    const registrationPath = path.resolve(workspaceRoot, config.appservice.registration);
+    const registration = await loadRegistration(path.resolve(workspaceRoot, config.appservice.registration));
+
+    let homeserverReachable = false;
+    forwardLibraryLog({
+      logger,
+      secrets: [
+        registration.getAppServiceToken(),
+        registration.getHomeserverToken(),
+        config.appservice.as_token,
+        config.appservice.hs_token,
+        config.double_puppet.as_token
+      ],
+      isHomeserverReachable: () => homeserverReachable
+    });
 
     const membershipCache = new MembershipCache();
     bridgeInstance = await runMatrixAppServiceBridge({
-      registration: registrationPath,
+      registration,
       homeserverUrl: config.homeserver.address,
       domain: config.homeserver.domain,
       runtime,
@@ -478,7 +509,10 @@ async function main(): Promise<void> {
       isBridgeManagedUser: (userId) => isGhostUser(userId) || userId === botUserId,
       botUserId,
       membershipCache,
-      transactionGate
+      transactionGate,
+      logger
+    }).catch((error: unknown) => {
+      throw listenError(error, config.appservice) ?? error;
     });
 
     logger.info(
@@ -504,6 +538,16 @@ async function main(): Promise<void> {
       inContainer: process.env.BRIDGE_PREBUILT_RUNTIME === "1",
       logger,
       run: async () => {
+        homeserverReachable = true;
+        const check = {
+          homeserverUrl: config.homeserver.address,
+          homeserverDomain: config.homeserver.domain,
+          registration,
+          botUserId,
+          logger
+        };
+        if (!(await isTokenAccepted(check))) return;
+        void checkBridgeReachable(check);
         await prewarmMembershipCache({
           bridgeInstance: startedBridge,
           membershipCache,
@@ -569,6 +613,11 @@ async function main(): Promise<void> {
       bootstrapLogger.error({ issues: error.issues, configPath }, "Bridge config validation failed");
       process.exitCode = 1;
       return;
+    }
+
+    if (error instanceof StartupError) {
+      bootstrapLogger.error(error.message);
+      process.exit(1);
     }
 
     const hint =
