@@ -9,13 +9,16 @@ import type { OwnEventQueue } from "./OwnEventQueue.js";
 import type { ReconnectSupervisor } from "./ReconnectSupervisor.js";
 import { GracefulShutdown } from "./GracefulShutdown.js";
 
+/** How long a stop waits for messages from Matrix that are not in Threema yet. */
+const FINISH_EVENTS_MS = 5_000;
+
 /** Call this before the listener and the first session start. */
 export function registerShutdownHandlers(deps: {
   logger: Logger;
   bootstrapLogger: Logger;
   getBridgeInstance: () => BridgeInstance | undefined;
   transactionGate: Pick<TransactionGate, "close">;
-  runtime: Pick<MatrixAppServiceRuntime, "cancelDelayedReadReceipts">;
+  runtime: Pick<MatrixAppServiceRuntime, "cancelDelayedReadReceipts" | "finishEvents">;
   database: { close(): void | Promise<void> };
   sessionManager: BridgeSessionManager;
   reconnectSupervisor: ReconnectSupervisor;
@@ -60,6 +63,11 @@ export function registerShutdownHandlers(deps: {
       ownEvents.stop();
       await sessionManager.stopAllSessions();
     }
+  });
+  shutdown.addTask({
+    name: "finish-matrix-events",
+    // The homeserver does not send them again.
+    run: async () => await runtime.finishEvents(FINISH_EVENTS_MS)
   });
   shutdown.addTask({
     name: "close-matrix-listener",

@@ -1446,9 +1446,13 @@
         if (!messageStore) {
           throw new Error(`Message not found for edit: ${conversationTag}/${targetMessageId}`);
         }
-        // editMessage.fromLocal exists only on the OUTBOUND controller; the bridge only ever edits
-        // messages it sent, so the resolved message is outbound. Empty text is dropped by the vendor.
-        await messageStore.get().controller.editMessage.fromLocal({ newText, lastEditedAt: new Date() });
+        const { controller } = messageStore.get();
+        // editMessage.fromLocal exists only on the OUTBOUND controller, and not for deleted messages.
+        if (controller.editMessage?.fromLocal === undefined) {
+          throw new Error("In Threema, you can edit only your own messages, and only if they are not deleted.");
+        }
+        // Empty text is dropped by the vendor.
+        await controller.editMessage.fromLocal({ newText, lastEditedAt: new Date() });
       }
 
       async function deleteMessage(conversationTag, targetMessageId) {

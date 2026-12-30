@@ -15,7 +15,7 @@ void test("the shutdown releases waiting transactions first, and ends the repeat
     bootstrapLogger: logger,
     getBridgeInstance: () => ({ close: step("listener") }),
     transactionGate: { close: step("gate") },
-    runtime: { cancelDelayedReadReceipts: step("receipts") },
+    runtime: { cancelDelayedReadReceipts: step("receipts"), finishEvents: step("events") },
     database: { close: step("database") },
     sessionManager: { stopAllSessions: step("sessions") },
     reconnectSupervisor: { cancelAll: step("reconnects") },
@@ -24,5 +24,14 @@ void test("the shutdown releases waiting transactions first, and ends the repeat
   } as unknown as Parameters<typeof registerShutdownHandlers>[0]);
   handlers.get("SIGTERM")!();
   await exited.promise;
-  assert.deepEqual(calls, ["gate", "listener", "reconnects", "receipts", "own events", "sessions", "database"]);
+  assert.deepEqual(calls, [
+    "gate",
+    "listener",
+    "events",
+    "reconnects",
+    "receipts",
+    "own events",
+    "sessions",
+    "database"
+  ]);
 });

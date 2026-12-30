@@ -21,6 +21,10 @@ import type {
   ThreemaIncomingTextRouter
 } from "./ThreemaIncomingTextRouter.js";
 import type { MirroredMarker } from "./DoublePuppet.js";
+import { RoomEventQueue } from "./RoomEventQueue.js";
+
+const NOT_IN_THREEMA =
+  "The bridge does not know this message in Threema. It was never sent, or it is older than the bridge.";
 
 export interface MatrixAppServiceMessageEvent {
   readonly eventId: string;
@@ -108,6 +112,8 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly logger?: Pick<Logger, "warn">;
   /** True if the bridge itself sent this read receipt for the user (double puppeting). */
   readonly isMirroredReadReceipt?: (matrixUserId: string, eventId: string) => boolean;
+  /** Reads an event that may be redacted, to tell whose message a deletion was for. */
+  readonly getEvent?: (roomId: string, eventId: string) => Promise<{ readonly type: string; readonly sender: string }>;
 }
 
 export class MatrixAppServiceRuntime {
@@ -123,6 +129,10 @@ export class MatrixAppServiceRuntime {
   /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
   readonly #readReceiptIntervals = new Map<string, ReadReceiptInterval>();
   readonly #isMirroredReadReceipt: (matrixUserId: string, eventId: string) => boolean;
+  readonly #getEvent: MatrixAppServiceRuntimeOptions["getEvent"];
+  readonly #queue = new RoomEventQueue();
+  /** Messages that were deleted before they were delivered, until their deletion is. No notices about these. */
+  readonly #deletedOnArrival = new Set<string>();
 
   public constructor(options: MatrixAppServiceRuntimeOptions) {
     this.#botUserId = options.botUserId;
@@ -135,6 +145,7 @@ export class MatrixAppServiceRuntime {
     this.#managementRooms = options.managementRooms;
     this.#logger = options.logger;
     this.#isMirroredReadReceipt = options.isMirroredReadReceipt ?? (() => false);
+    this.#getEvent = options.getEvent;
   }
 
   /**
@@ -206,7 +217,30 @@ export class MatrixAppServiceRuntime {
     }
   }
 
+  /**
+   * The events of a room are handled in the order of the calls, so that none overtakes the message it belongs to
+   * (#147). Commands with the prefix do not wait.
+   */
   public async handleMatrixEvent(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+    const { body } = event.content;
+    if (canBeCommand(event.content) && body !== undefined && this.#managementCommands.hasPrefix(body)) {
+      return await this.#handleInOrder(event, () => {});
+    }
+    return await this.#queue.run(event.roomId, (release) => this.#handleInOrder(event, release));
+  }
+
+  /** For the shutdown: waits for the events that are being handled, or wait for that. */
+  public async finishEvents(timeoutMs: number): Promise<void> {
+    if (!(await this.#queue.finish(timeoutMs))) {
+      this.#logger?.warn({}, "Some Matrix events are lost by the shutdown");
+    }
+  }
+
+  /** `release` lets the next event of the room start before this one is over. */
+  async #handleInOrder(
+    event: MatrixAppServiceMessageEvent,
+    release: () => void
+  ): Promise<MatrixAppServiceRuntimeResult> {
     if (event.type !== "m.room.message" && event.type !== "m.reaction" && event.type !== "m.room.redaction") {
       return { kind: "ignored", reason: "unsupported-event" };
     }
@@ -217,6 +251,7 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "ghost-sender" };
     }
     if (!(await this.#isAllowedUser(event.sender))) {
+      release();
       await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
       return { kind: "ignored", reason: "unauthorized-user" };
     }
@@ -230,25 +265,27 @@ export class MatrixAppServiceRuntime {
     }
 
     if (event.type === "m.reaction") {
-      return await this.#handleReaction(event);
+      return await this.#handleReaction(event, release);
     }
     if (event.type === "m.room.redaction") {
-      return await this.#handleRedaction(event);
+      return await this.#handleRedaction(event, release);
     }
 
     // An m.replace edit rides inside an m.room.message; route it as a Threema edit before the
     // body is treated as a plain message or a management command.
     const relatesTo = event.content.relatesTo;
     if (relatesTo?.rel_type === "m.replace" && typeof relatesTo.event_id === "string") {
-      return await this.#handleEdit(event, relatesTo.event_id);
+      return await this.#handleEdit(event, relatesTo.event_id, release);
     }
 
     const body = event.content.body;
     if (typeof body !== "string") {
+      if (event.content.msgtype === undefined) this.#deletedOnArrival.add(event.eventId);
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
     const purpose = await this.#purposeOf(event, body);
+    if (purpose !== "message") release(); // stop-pairing must not wait for the pairing
     if (purpose === "unlinked-room") {
       await this.#failureMessenger
         ?.sendNotice(
@@ -301,6 +338,7 @@ export class MatrixAppServiceRuntime {
         }
       });
     } catch (error) {
+      release();
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema delivery failed: ${errorMessage(error)}`);
       throw error;
     }
@@ -311,7 +349,7 @@ export class MatrixAppServiceRuntime {
   }
 
   /**
-   * Only text is a command, never a caption or a file name. Without the prefix, it counts only in the
+   * Only text is a command, never a caption, a file name or an edit. Without the prefix, it counts only in the
    * management room: anywhere else it can be a message that just starts with such a word (#139).
    * "unlinked-room" is a command word in a room that is neither the management room nor a portal.
    */
@@ -319,7 +357,7 @@ export class MatrixAppServiceRuntime {
     { roomId, sender, content }: MatrixAppServiceMessageEvent,
     body: string
   ): Promise<"command" | "message" | "unlinked-room"> {
-    if (content.msgtype !== "m.text") return "message";
+    if (!canBeCommand(content)) return "message";
     if (this.#managementCommands.hasPrefix(body)) return "command";
     if (!this.#managementCommands.matches(body)) return "message";
     try {
@@ -332,7 +370,10 @@ export class MatrixAppServiceRuntime {
     }
   }
 
-  async #handleReaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+  async #handleReaction(
+    event: MatrixAppServiceMessageEvent,
+    release: () => void
+  ): Promise<MatrixAppServiceRuntimeResult> {
     if (!this.#features.reactions) {
       return { kind: "ignored", reason: "unsupported-event" };
     }
@@ -355,6 +396,7 @@ export class MatrixAppServiceRuntime {
         emoji: relatesTo.key
       });
     } catch (error) {
+      release();
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema reaction failed: ${errorMessage(error)}`);
       throw error;
     }
@@ -366,7 +408,8 @@ export class MatrixAppServiceRuntime {
 
   async #handleEdit(
     event: MatrixAppServiceMessageEvent,
-    targetEventId: string
+    targetEventId: string,
+    release: () => void
   ): Promise<MatrixAppServiceRuntimeResult> {
     // Prefer the clean m.new_content body; fall back to stripping the "* " reply-fallback prefix.
     const newText = event.content.newContentBody ?? stripEditFallback(event.content.body);
@@ -376,42 +419,66 @@ export class MatrixAppServiceRuntime {
 
     let routed;
     try {
-      routed = await this.#outgoingText.routeMatrixEdit({
-        eventId: event.eventId,
-        roomId: event.roomId,
-        sender: event.sender,
-        targetEventId,
-        newText
-      });
+      routed = await this.#outgoingText.routeMatrixEdit(
+        { eventId: event.eventId, roomId: event.roomId, sender: event.sender, targetEventId, newText },
+        release
+      );
     } catch (error) {
+      release();
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema edit failed: ${errorMessage(error)}`);
       throw error;
     }
-    return routed.unknownTarget === true
-      ? { kind: "ignored", reason: "unsupported-event" }
-      : { kind: "matrix-to-threema" };
+    if (routed.unknownTarget !== true) return { kind: "matrix-to-threema" };
+    release();
+    if (!this.#deletedOnArrival.has(targetEventId)) {
+      await this.#failureMessenger?.sendNotice(event.roomId, `Threema edit failed: ${NOT_IN_THREEMA}`);
+    }
+    return { kind: "ignored", reason: "unsupported-event" };
   }
 
-  async #handleRedaction(event: MatrixAppServiceMessageEvent): Promise<MatrixAppServiceRuntimeResult> {
+  async #handleRedaction(
+    event: MatrixAppServiceMessageEvent,
+    release: () => void
+  ): Promise<MatrixAppServiceRuntimeResult> {
     // Message deletion works regardless of the reaction toggle; reaction-withdraw is naturally
     // gated (no reaction is ever recorded when reactions are off).
     if (typeof event.redacts !== "string") {
       return { kind: "ignored", reason: "unsupported-event" };
     }
+    // It can be in Threema all the same: written there and mirrored, or sent when it was delivered before.
+    const deletedOnArrival = this.#deletedOnArrival.delete(event.redacts);
 
     let routed;
     try {
-      routed = await this.#outgoingText.routeMatrixRedaction({
-        eventId: event.eventId,
-        roomId: event.roomId,
-        sender: event.sender,
-        redactsEventId: event.redacts
-      });
+      routed = await this.#outgoingText.routeMatrixRedaction(
+        { eventId: event.eventId, roomId: event.roomId, sender: event.sender, redactsEventId: event.redacts },
+        release
+      );
     } catch (error) {
+      release();
       await this.#failureMessenger?.sendNotice(event.roomId, `Threema redaction failed: ${errorMessage(error)}`);
       throw error;
     }
-    return routed.handled ? { kind: "matrix-to-threema" } : { kind: "ignored", reason: "unsupported-event" };
+    if (routed.handled) return { kind: "matrix-to-threema" };
+    release();
+    if (routed.unknownTarget === true && !deletedOnArrival && (await this.#isOwnMessage(event, event.redacts))) {
+      await this.#failureMessenger?.sendNotice(
+        event.roomId,
+        `Threema redaction failed: ${NOT_IN_THREEMA} A single edit cannot be deleted in Threema either.`
+      );
+    }
+    return { kind: "ignored", reason: "unsupported-event" };
+  }
+
+  /** A redaction can also be for a reaction, a notice of the bot or a message of a contact. */
+  async #isOwnMessage({ roomId, sender }: MatrixAppServiceMessageEvent, eventId: string): Promise<boolean> {
+    try {
+      const target = await this.#getEvent?.(roomId, eventId);
+      return target?.type === "m.room.message" && target.sender === sender;
+    } catch (err) {
+      this.#logger?.warn({ err, roomId }, "Could not tell whose message was deleted; not reporting that it failed");
+      return false;
+    }
   }
 
   /**
@@ -1265,6 +1332,10 @@ function stripReplyFallback(body: string): string {
   while (i < lines.length && lines[i]!.startsWith("> ")) i++;
   if (i < lines.length && lines[i] === "") i++; // drop the separating blank line
   return lines.slice(i).join("\n");
+}
+
+function canBeCommand({ msgtype, relatesTo }: MatrixAppServiceMessageEvent["content"]): boolean {
+  return msgtype === "m.text" && relatesTo?.rel_type !== "m.replace";
 }
 
 /** Strip the `* ` prefix Matrix clients prepend to an edit's plain-text fallback body. */

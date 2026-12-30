@@ -49,20 +49,20 @@ async function listen(t: TestContext, gate: TransactionGate) {
   });
   const request = async (path: string, init: RequestInit = {}) =>
     (await fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization: "Bearer hs" }, ...init })).status;
-  const deliver = (transaction: string) =>
+  const deliver = (transaction: string, eventIds = [`$${transaction}`]) =>
     request(`/_matrix/app/v1/transactions/${transaction}`, {
       method: "PUT",
       headers: { authorization: "Bearer hs", "content-type": "application/json" },
       body: JSON.stringify({
-        events: [
-          {
-            type: "m.room.message",
-            event_id: `$${transaction}`,
-            room_id: "!room:localhost",
-            sender: "@alice:localhost",
-            content: { msgtype: "m.text", body: "x" }
-          }
-        ]
+        events: eventIds.map((event_id) => ({
+          type: "m.room.message",
+          event_id,
+          room_id: "!room:localhost",
+          sender: "@alice:localhost",
+          content: event_id.startsWith("$edit")
+            ? { msgtype: "m.text", body: "* x", "m.relates_to": { rel_type: "m.replace", event_id: "$1" } }
+            : { msgtype: "m.text", body: "x" }
+        }))
       })
     });
   return { handled, deliver, request, close };
@@ -79,6 +79,18 @@ void test("a transaction waits until the gate opens, while /health answers", asy
   assert.equal(await answer, 200);
   assert.equal(await deliver("2"), 200);
   assert.deepEqual(handled, ["$1", "$2"]);
+});
+
+void test("the events of a transaction that waited keep their order", async (t) => {
+  const gate = new TransactionGate();
+  const { handled, deliver } = await listen(t, gate);
+  const eventIds = Array.from({ length: 100 }, (_, i) => (i % 5 === 4 ? `$edit${i}` : `$${i}`));
+  const answer = deliver("1", eventIds);
+  await delay(50);
+  gate.open();
+  assert.equal(await answer, 200);
+  await delay(100);
+  assert.deepEqual(handled, eventIds);
 });
 
 void test("a transaction that waited too long is refused, and handled when it comes again", async (t) => {

@@ -14,6 +14,8 @@ import {
 } from "./imageContent.js";
 
 const DEFAULT_THUMBNAIL_TIMEOUT_MS = 3_000;
+/** The next messages of the room wait for a file, so it must not take forever. */
+const DEFAULT_MEDIA_TIMEOUT_MS = 2 * 60_000;
 /**
  * Threema recommends at most 512x512 for thumbnails but does not enforce it. Synapse serves the
  * next larger pre-generated size (640x480 or 800x600 by default) for a 512x512 request, and the
@@ -69,6 +71,7 @@ export interface AppServiceTextMessageRouterOptions {
   /** Fetches a preview from the homeserver. Images are sent without one when absent or failing. */
   readonly downloadMatrixThumbnail?: (mxcUrl: string, timeoutMs: number) => Promise<Buffer>;
   readonly thumbnailTimeoutMs?: number;
+  readonly mediaTimeoutMs?: number;
   readonly logger?: { warn(context: object, message: string): void; info(context: object, message: string): void };
 }
 
@@ -191,6 +194,7 @@ export class AppServiceTextMessageRouter {
     ((mxcUrl: string) => Promise<{ readonly data: Buffer; readonly contentType: string }>) | undefined;
   readonly #downloadMatrixThumbnail: AppServiceTextMessageRouterOptions["downloadMatrixThumbnail"];
   readonly #thumbnailTimeoutMs: number;
+  readonly #mediaTimeoutMs: number;
   readonly #logger: AppServiceTextMessageRouterOptions["logger"];
 
   public constructor(options: AppServiceTextMessageRouterOptions) {
@@ -204,6 +208,7 @@ export class AppServiceTextMessageRouter {
     this.#downloadMatrixContent = options.downloadMatrixContent;
     this.#downloadMatrixThumbnail = options.downloadMatrixThumbnail;
     this.#thumbnailTimeoutMs = options.thumbnailTimeoutMs ?? DEFAULT_THUMBNAIL_TIMEOUT_MS;
+    this.#mediaTimeoutMs = options.mediaTimeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS;
     this.#logger = options.logger;
   }
 
@@ -425,9 +430,15 @@ export class AppServiceTextMessageRouter {
   /**
    * Handle a Matrix `m.room.redaction`. Two cases, tried in order: (1) it redacts a reaction the
    * bridge applied on Threema → withdraw it; (2) it redacts a bridged message → delete-for-everyone
-   * on Threema. Returns `handled: false` when the redaction targets something the bridge does not own.
+   * on Threema. Returns `handled: false` when the redaction targets something the bridge does not own, with
+   * `unknownTarget` if it could be a message that is not in Threema.
+   * `onHandedOver` is called as soon as later events cannot overtake it any more: Threema applies a deletion only
+   * once it is connected.
    */
-  public async routeMatrixRedaction(event: MatrixRedactionEvent): Promise<{ readonly handled: boolean }> {
+  public async routeMatrixRedaction(
+    event: MatrixRedactionEvent,
+    onHandedOver?: () => void
+  ): Promise<{ readonly handled: boolean; readonly unknownTarget?: true }> {
     const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
     if (portal === undefined) return { handled: false };
     if (event.sender !== portal.ownerMatrixUserId) return { handled: false };
@@ -457,22 +468,24 @@ export class AppServiceTextMessageRouter {
       event.redactsEventId
     );
     if (targetThreemaMessageId === undefined) {
-      return { handled: false };
+      return { handled: false, unknownTarget: true };
     }
     const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
-    await client.deleteMessage({
+    const deleted = client.deleteMessage({
       conversationId: portal.threemaConversationId,
       threemaMessageId: targetThreemaMessageId
     });
+    onHandedOver?.();
+    await deleted;
     return { handled: true };
   }
 
   /**
    * Apply a Matrix `m.replace` edit on the mapped message's Threema counterpart. Degrades to a
    * no-op when the edited message has no Threema mapping (pre-bridge history). Edits are naturally
-   * idempotent, so no dedup claim is taken.
+   * idempotent, so no dedup claim is taken. For `onHandedOver`, see {@link routeMatrixRedaction}.
    */
-  public async routeMatrixEdit(event: MatrixEditEvent): Promise<RoutedMatrixEdit> {
+  public async routeMatrixEdit(event: MatrixEditEvent, onHandedOver?: () => void): Promise<RoutedMatrixEdit> {
     const portal = await this.#portals.getPortalByMatrixRoomId(event.roomId);
     if (portal === undefined) {
       throw new MatrixPortalNotFoundError(event.roomId);
@@ -491,11 +504,13 @@ export class AppServiceTextMessageRouter {
     }
 
     const client = await this.#clients.getClient(portal.ownerMatrixUserId, portal.loginId);
-    await client.editMessage({
+    const edited = client.editMessage({
       conversationId: portal.threemaConversationId,
       threemaMessageId: targetThreemaMessageId,
       newText: event.newText
     });
+    onHandedOver?.();
+    await edited;
     return { portal };
   }
 
@@ -549,7 +564,11 @@ export class AppServiceTextMessageRouter {
       throw new MatrixMediaDownloadUnavailableError();
     }
 
-    const downloaded = await this.#downloadMatrixContent(event.content.url);
+    const downloaded = await withTimeout(
+      this.#downloadMatrixContent(event.content.url),
+      this.#mediaTimeoutMs,
+      `The file could not be loaded within ${this.#mediaTimeoutMs / 1000} seconds. It was not sent, please send it again.`
+    );
     const isImage = event.content.msgtype === "m.image";
     const imageType = isImage ? detectImageType(downloaded.data) : undefined;
     if (isImage && imageType === undefined && isClearlyNotAnImage(downloaded.data)) {
