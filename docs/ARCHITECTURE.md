@@ -308,6 +308,10 @@ it forks the compiled `dist/worker/worker.js`.
 - **Shutdown:** the parent cancels pending reconnects, then `disconnect()`s each child with a bounded
   graceful timeout that escalates SIGTERM→SIGKILL, then closes the Matrix listener and the database
   (preserving the COR-07 ordering at the parent level).
+- **Loss of the parent:** if the parent is killed, crashes or ends itself after an unexpected error, the IPC
+  channel closes, and each child, also a loading or pairing one, logs that and exits. Otherwise the open
+  connection to Threema would keep it running next to the new child after a restart. A child that is already
+  shutting down gets 3 s to finish. A pairing is lost, as its result needs the parent.
 
 ### Prebuilt runtime artifact (optimization)
 
