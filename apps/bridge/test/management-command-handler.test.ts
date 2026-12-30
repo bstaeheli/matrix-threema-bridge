@@ -188,6 +188,7 @@ void test("handles help, status, and stop-pairing management commands", async ()
   );
 
   assert.match(messenger.notices[0]?.body ?? "", /Threema bridge commands/);
+  assert.doesNotMatch(messenger.notices[0]?.body ?? "", /secondary|login|session|portal room/);
   assert.match(messenger.notices[1]?.body ?? "", /^Threema: Connected\.$/m);
   assert.match(messenger.notices[1]?.body ?? "", /Double puppeting: enabled/);
   assert.equal(messenger.notices[2]?.body, "Threema pairing was stopped.");
@@ -315,7 +316,10 @@ void test("reports missing status and that no pairing is running", async () => {
     sender: "@alice:localhost"
   });
 
-  assert.equal(messenger.notices[0]?.body, "Not linked yet. Send `!threema pair` to link your Threema account.");
+  assert.equal(
+    messenger.notices[0]?.body,
+    "Bridge version: dev\nThreema: Not linked yet. Send `!threema pair` to link your Threema account."
+  );
   assert.equal(messenger.notices[1]?.body, "No Threema pairing is running, or it is already being completed.");
 });
 

@@ -469,6 +469,7 @@ async function main(): Promise<void> {
         readReceipts: config.bridge.features.read_receipts
       },
       managementRooms: managementRoomManager,
+      bridgeState: bridgeStateStore,
       logger,
       isMirroredReadReceipt: (matrixUserId, eventId) => doublePuppet.isMirroredReadReceipt(matrixUserId, eventId)
     });

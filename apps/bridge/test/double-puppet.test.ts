@@ -215,7 +215,9 @@ for (const [cause, fail] of [
 ] as const) {
   void test(`a temporary failure is not reported, and the next action tries again (${cause})`, async () => {
     let up = false;
+    const { logger, warnings } = createRecordingLogger();
     const { service } = createService({
+      logger,
       notifyOwner: () => assert.fail("no notice expected"),
       whoami: (request) => (up ? acceptedWhoami(request) : fail()),
       handler: () => jsonResponse(200, { event_id: "$e" })
@@ -223,6 +225,8 @@ for (const [cause, fail] of [
     const react = () => service.sendReactionAsOwner(OWNER, "!room:localhost", "$target", "👍");
     await assert.rejects(react(), HomeserverUnavailableError);
     assert.equal(await service.stateFor(OWNER), "failed");
+    assert.ok(warnings.length > 0);
+    assert.doesNotMatch(JSON.stringify(warnings), /does not let the bridge act/);
     up = true;
     assert.deepEqual(await react(), { matrixEventId: "$e" });
     assert.equal(await service.stateFor(OWNER), "enabled");

@@ -74,10 +74,22 @@ export function describeFailure(action: keyof typeof ACTIONS, error: unknown): s
   if (error instanceof Error && /^Sent (group )?media message could not be located/.test(error.message)) {
     return `The bridge got no confirmation from Threema. Check in the Threema app ${check}.`;
   }
-  if (error instanceof Error && error.message.includes("outgoing delete message task for an inbound message")) {
+  if (isDeletionOfInboundMessage(error)) {
     return "Removed only in Matrix. In Threema you can delete only your own messages for everyone.";
   }
   return `${failed} ${reasonOf(error) ?? GENERAL}`;
+}
+
+const EXPECTED_REFUSALS = ["UserFacingError", "UnsupportedMatrixMessageError", "MatrixMediaUrlMissingError"];
+
+/** What Threema or the bridge never does, or not now. The user was told, and for the log a line without a stack is enough. */
+export function isExpectedRefusal(error: unknown): error is Error {
+  if (isDeletionOfInboundMessage(error)) return true;
+  return error instanceof Error && EXPECTED_REFUSALS.includes(error.name) && error.cause === undefined;
+}
+
+function isDeletionOfInboundMessage(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("outgoing delete message task for an inbound message");
 }
 
 export function describeCommandFailure(error: unknown): string {

@@ -5,6 +5,8 @@ import type {
   ManagementImageMessage,
   ManagementMessenger
 } from "../management/ManagementCommandHandler.js";
+import type { BridgeStateStore } from "../storage/bridge-state.js";
+import type { Portal } from "../storage/portals.js";
 import { describeCommandFailure, describeFailure, toError } from "../userMessage.js";
 import { withTimeout } from "../worker/ChildWorkerClient.js";
 import { MatrixPortalNotFoundError, type AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
@@ -85,6 +87,7 @@ export type MatrixAppServiceRuntimeResult =
         | "bridge-sender"
         | "ghost-sender"
         | "unauthorized-user"
+        | "not-the-owner"
         | "duplicate-event"
         | "unlinked-room";
     }
@@ -111,12 +114,17 @@ export interface MatrixAppServiceRuntimeOptions {
   readonly features?: MatrixAppServiceFeatureFlags;
   /** Provisions/tracks bridge-owned unencrypted management rooms (#43). Omit to disable handling. */
   readonly managementRooms?: ManagementRoomManager;
+  /** Remembers across restarts which rooms got the notice for other people. */
+  readonly bridgeState: BridgeStateStore;
   readonly logger?: Pick<Logger, "warn">;
   /** True if the bridge itself sent this read receipt for the user (double puppeting). */
   readonly isMirroredReadReceipt?: (matrixUserId: string, eventId: string) => boolean;
   /** Reads an event that may be redacted, to tell whose message a deletion was for. */
   readonly getEvent?: (roomId: string, eventId: string) => Promise<{ readonly type: string; readonly sender: string }>;
 }
+
+/** In `bridge_state`, followed by the room ID. */
+const OTHER_PEOPLE_NOTICE_KEY = "other_people_notice:";
 
 /** Anybody can invite the bot, so the log must not grow without limit. */
 const MAX_DECLINED_INVITERS = 1_000;
@@ -132,6 +140,9 @@ export class MatrixAppServiceRuntime {
   readonly #notices = new Set<Promise<void>>();
   readonly #features: MatrixAppServiceFeatureFlags;
   readonly #managementRooms: ManagementRoomManager | undefined;
+  readonly #bridgeState: BridgeStateStore;
+  /** Portals whose notice for other people was sent, or tried, since the start. */
+  readonly #otherPeopleNotices = new Set<string>();
   readonly #logger: Pick<Logger, "warn"> | undefined;
   /** Running read-receipt intervals per room and sender (m.receipt fires frequently). */
   readonly #readReceiptIntervals = new Map<string, ReadReceiptInterval>();
@@ -152,6 +163,7 @@ export class MatrixAppServiceRuntime {
     this.#failureMessenger = options.failureMessenger;
     this.#features = options.features ?? { reactions: true, readReceipts: true };
     this.#managementRooms = options.managementRooms;
+    this.#bridgeState = options.bridgeState;
     this.#logger = options.logger;
     this.#isMirroredReadReceipt = options.isMirroredReadReceipt ?? (() => false);
     this.#getEvent = options.getEvent;
@@ -268,9 +280,25 @@ export class MatrixAppServiceRuntime {
     if (this.#isGhostUser(event.sender)) {
       return { kind: "ignored", reason: "ghost-sender" };
     }
+
+    let portal: Portal | undefined;
+    let lookupError: unknown;
+    try {
+      portal = await this.#outgoingText.getPortal(event.roomId);
+    } catch (error) {
+      lookupError = error;
+    }
+    if (portal !== undefined && portal.ownerMatrixUserId !== event.sender) {
+      release();
+      // A deletion can also come from a moderator.
+      if (event.type !== "m.room.redaction") await this.#tellOtherPeople(portal);
+      return { kind: "ignored", reason: "not-the-owner" };
+    }
     if (!(await this.#isAllowedUser(event.sender))) {
       release();
-      await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
+      if (lookupError === undefined) {
+        await this.#failureMessenger?.sendNotice(event.roomId, "You are not authorized to use this Threema bridge.");
+      }
       return { kind: "ignored", reason: "unauthorized-user" };
     }
 
@@ -302,11 +330,12 @@ export class MatrixAppServiceRuntime {
       return { kind: "ignored", reason: "unsupported-event" };
     }
 
-    const purpose = await this.#purposeOf(event, body);
+    const purpose = await this.#purposeOf(event, body, portal !== undefined || lookupError !== undefined);
     if (purpose !== "message") release(); // stop-pairing must not wait for the pairing
     if (purpose === "unlinked-room") return await this.#answerInUnlinkedRoom(event.roomId, body);
     if (purpose === "command") {
       try {
+        if (lookupError !== undefined) throw toError(lookupError); // it could be somebody else's portal
         await this.#managementCommands.handle({
           body,
           roomId: event.roomId,
@@ -363,13 +392,13 @@ export class MatrixAppServiceRuntime {
    */
   async #purposeOf(
     { roomId, sender, content }: MatrixAppServiceMessageEvent,
-    body: string
+    body: string,
+    mayBePortal: boolean
   ): Promise<"command" | "message" | "unlinked-room"> {
     if (!canBeCommand(content)) return "message";
     if (this.#managementCommands.hasPrefix(body)) return "command";
-    if (!this.#managementCommands.matches(body)) return "message";
+    if (mayBePortal || !this.#managementCommands.matches(body)) return "message";
     try {
-      if (await this.#outgoingText.isPortal(roomId)) return "message";
       const isManagementRoom = await this.#managementRooms?.isManagementRoom(roomId, sender, this.#botUserId);
       return isManagementRoom === true ? "command" : "unlinked-room";
     } catch (err) {
@@ -378,15 +407,42 @@ export class MatrixAppServiceRuntime {
     }
   }
 
-  /** Best effort. An error that this is about is thrown by the caller, which gets its details into the log. */
-  async #notify(roomId: string, body: string): Promise<void> {
+  /**
+   * Best effort, false if it failed. An error that this is about is thrown by the caller, which gets its details
+   * into the log.
+   */
+  async #notify(roomId: string, body: string): Promise<boolean> {
+    let sent = true;
     const notice = this.#failureMessenger?.sendNotice(roomId, body).catch((err: unknown) => {
+      sent = false;
       this.#logger?.warn({ err: toError(err), roomId }, "Could not send a notice to a room");
     });
-    if (notice === undefined) return;
+    if (notice === undefined) return false;
     this.#notices.add(notice);
     await notice;
     this.#notices.delete(notice);
+    return sent;
+  }
+
+  /**
+   * One notice per room, whoever writes there: another bridge in the room can pass it on to its network (#170).
+   * Never rejects. If it cannot be sent, the next try is after a restart.
+   */
+  async #tellOtherPeople({ ownerMatrixUserId, loginId, matrixRoomId }: Portal): Promise<void> {
+    if (this.#otherPeopleNotices.has(matrixRoomId)) return;
+    this.#otherPeopleNotices.add(matrixRoomId);
+    const key = `${OTHER_PEOPLE_NOTICE_KEY}${matrixRoomId}`;
+    try {
+      if ((await this.#bridgeState.get(ownerMatrixUserId, loginId, key)) !== undefined) return;
+      const sent = await this.#notify(
+        matrixRoomId,
+        "Only the owner of this room can write to Threema here. Messages and reactions of other people are not sent " +
+          "to Threema. This notice appears only once."
+      );
+      if (sent) await this.#bridgeState.set(ownerMatrixUserId, loginId, key, new Date().toISOString());
+    } catch (err) {
+      this.#logger?.warn({ err, roomId: matrixRoomId }, "Could not remember the notice for other people in a room");
+    }
   }
 
   async #answerInUnlinkedRoom(roomId: string, body: string): Promise<MatrixAppServiceRuntimeResult> {

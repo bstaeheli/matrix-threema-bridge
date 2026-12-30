@@ -245,6 +245,12 @@
       }
     }
 
+    // An own file from Matrix has no blob ID until it is uploaded. There is nothing to download, and as it is the
+    // echo of what the bridge sent, nothing to deliver.
+    function isUploading(view) {
+      return view.direction === 1 && view.blobId === undefined;
+    }
+
     // Wait for the message store's view.state to transition to 'synced' (blob downloaded),
     // then call blob() which will just read from the filesystem.
     // Falls back to direct HTTP blob download if the internal mechanism hangs.
@@ -287,6 +293,7 @@
       // Fallback: direct blob download
       const msg = messageStore.get();
       const view = msg.view;
+      if (isUploading(view)) return undefined;
       hlog("info", "[headless] blob state after wait:", view.state, "- attempting direct download");
       const bytes = await directBlobDownload(view, null);
       if (bytes) {
@@ -1152,7 +1159,7 @@
           }
           media = await fetchMedia(msgStore);
           if (!media || media === "downloading") {
-            hlog("warn", "[headless] observer: media not available", messageId, "own:", isOwn);
+            if (!isUploading(msgStore.get().view)) hlog("warn", "[headless] observer: media not available", messageId, "own:", isOwn);
             return;
           }
         } else {

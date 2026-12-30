@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import { AppServiceRegistration, Bridge, Logger as LibraryLogger } from "matrix-appservice-bridge";
 import { describeError } from "../src/matrix/homeserverErrors.js";
 import { forwardLibraryLog } from "../src/matrix/libraryLog.js";
@@ -71,7 +72,11 @@ void test("only real problems of the Matrix library get into the log of the brid
   reachable = true;
   const refused = await request(0, "");
   assert.match(refused, /ECONNREFUSED/);
-  assert.doesNotMatch(refused, /\n\s+at /, "without the stack of the library");
+  assert.match(
+    refused,
+    /^error MatrixHttpClient \(REQ-\d+\) Error: connect ECONNREFUSED \S+:\d+$/,
+    "one line, no fields"
+  );
   assert.match((describeError(thrown) as { reason: string }).reason, /^connect ECONNREFUSED \S+:\d+$/);
   const parts = [new Error("connect ECONNREFUSED ::1:5432"), new Error("connect ECONNREFUSED 127.0.0.1:5432")];
   const both = Object.assign(new AggregateError(parts), { code: "ECONNREFUSED" });
@@ -81,6 +86,18 @@ void test("only real problems of the Matrix library get into the log of the brid
   assert.deepEqual(describeError({ code: "ECONNRESET" }), { reason: "ECONNRESET" });
   const bug = new TypeError("x is undefined");
   assert.deepEqual(describeError(bug), { err: bug }, "other errors keep their stack");
+
+  log.length = 0;
+  // Node.js gives such an error for a name with several addresses.
+  new LibraryLogger("MatrixHttpClient").error(`(REQ-9) ${inspect(both)}`);
+  assert.match(log.pop()!.text, /^\(REQ-9\) AggregateError.* connect ECONNREFUSED ::1:5432$/);
+  new LibraryLogger("MatrixHttpClient").error(`(REQ-9) <html>\n  <p>secret-token</p>\n${"x".repeat(1000)}</html>`);
+  const page = log.pop()!.text;
+  assert.match(page, /^\(REQ-9\) <html> <p><redacted><\/p> x+…$/);
+  assert.ok(page.length <= 301);
+  new LibraryLogger("Appservice").error("Error registering user: User ID is in use");
+  new LibraryLogger("Appservice").error("BodyReadable {\n  _events: {}\n}"); // its body is in the line before
+  assert.deepEqual(log, [], "these say nothing");
 
   new LibraryLogger("bridge").warn("Rejected an edit", { room: "!room:x" });
   new LibraryLogger("bridge").error("Failed to handle ephemeral activity", new Error("the reason"));

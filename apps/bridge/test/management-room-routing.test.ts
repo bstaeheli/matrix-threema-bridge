@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { MatrixAppServiceRuntime } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { ManagementRoomManager, type ManagementRoomService } from "../src/matrix/ManagementRoomManager.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
@@ -67,6 +68,7 @@ async function setup() {
   });
   const warnings: string[] = [];
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: BOT,
     isAllowedUser: (id) => id === OWNER,
     isGhostUser: (id) => id.startsWith("@threema_"),

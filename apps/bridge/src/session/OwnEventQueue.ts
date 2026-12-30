@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
-import { HomeserverUnavailableError, wasRefused } from "../matrix/homeserverErrors.js";
+import { describeError, HomeserverUnavailableError, wasRefused } from "../matrix/homeserverErrors.js";
 
 const DEFAULT_RETRY_DELAY_MS = 1_000;
 /** Longest pause between two attempts, in units of the first one (1 min). */
@@ -119,7 +119,10 @@ export class OwnEventQueue {
           return;
         }
         if (signal.aborted) return;
-        this.#options.logger.warn({ err, ownerMatrixUserId, attempt }, "Own Threema event not in Matrix yet");
+        this.#options.logger.warn(
+          { ...describeError(err), ownerMatrixUserId, attempt },
+          "Own Threema event not in Matrix yet"
+        );
         const timeLeft = deadline - Date.now();
         // Checked after the attempt: an event that waited behind others for that long gets one too.
         if (timeLeft <= 0) {
@@ -157,7 +160,10 @@ export class OwnEventQueue {
             `${dropped} of your messages or reactions from the Threema app. Your contacts received them.`
         );
       } catch (err) {
-        this.#options.logger.warn({ err, ownerMatrixUserId }, "Could not report dropped own Threema events yet");
+        this.#options.logger.warn(
+          { ...describeError(err), ownerMatrixUserId },
+          "Could not report dropped own Threema events yet"
+        );
         continue;
       }
       queue.dropped -= dropped;

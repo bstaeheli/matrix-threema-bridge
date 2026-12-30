@@ -178,30 +178,28 @@ export class ManagementCommandHandler {
       roomId,
       [
         "Threema bridge commands:",
-        `${this.#commandPrefix} help - show this help`,
-        `${this.#commandPrefix} status - show your login/session status`,
-        `${this.#commandPrefix} pair - start Threema secondary-device pairing`,
-        `${this.#commandPrefix} unpair - remove Threema session and login`,
-        `${this.#commandPrefix} stop-pairing - stop your running pairing`,
-        `${this.#commandPrefix} repair-rooms - invite bridge bot to all existing portal rooms`,
-        `${this.#commandPrefix} reset-portal - (run inside a portal room) drop it so the next message opens a fresh room`
+        `${this.#commandPrefix} help - show the available commands`,
+        `${this.#commandPrefix} status - show whether Threema is connected, and what to do if not`,
+        `${this.#commandPrefix} pair - link your Threema account (shows the QR code)`,
+        `${this.#commandPrefix} stop-pairing - stop the linking that is running; an existing link stays`,
+        `${this.#commandPrefix} unpair - unlink your Threema account and stop bridging`,
+        `${this.#commandPrefix} repair-rooms - bring the bridge bot back into the rooms of your Threema chats`,
+        `${this.#commandPrefix} reset-portal - send it in the room of a Threema chat: ends the bridging of this room, ` +
+          "and the next message from Threema opens a new one"
       ].join("\n")
     );
   }
 
   async #sendStatus(event: ManagementCommandEvent): Promise<void> {
     const status = await this.#statusForUser(event.sender);
-    if (status === undefined) {
-      await this.#messenger.sendNotice(event.roomId, this.#notLinked());
-      return;
-    }
-
     await this.#messenger.sendNotice(
       event.roomId,
       [
         `Bridge version: ${this.#bridgeVersion}`,
-        `Threema: ${this.#describeSession(status)}`,
-        ...(status.doublePuppet === undefined ? [] : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`])
+        `Threema: ${status === undefined ? this.#notLinked() : this.#describeSession(status)}`,
+        ...(status?.doublePuppet === undefined
+          ? []
+          : [`Double puppeting: ${DOUBLE_PUPPET_STATUS[status.doublePuppet]}`])
       ].join("\n")
     );
   }
@@ -237,7 +235,9 @@ export class ManagementCommandHandler {
     if (await this.#unpairUser(event.sender)) {
       await this.#messenger.sendNotice(
         event.roomId,
-        `✅ Threema session removed. You can pair again with \`${this.#commandPrefix} pair\`.`
+        "✅ Threema session removed. If the Threema app on your phone still lists this bridge as a linked device, " +
+          "remove it there too: a phone can link only two computers. " +
+          `You can pair again with \`${this.#commandPrefix} pair\`.`
       );
       return;
     }

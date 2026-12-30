@@ -26,6 +26,9 @@ name of your homeserver. If you remove it there, the bridge stops the session an
 management room. `!threema status` shows it too. Send `!threema pair` to link it again; your rooms and
 messages stay.
 
+`!threema unpair` removes the link only on the bridge. If the app still lists the bridge afterwards, remove it there
+too, because a phone can link only two computers.
+
 ## What to expect after pairing
 
 - The bridge creates the portal room of a 1:1 or group chat when a contact sends the first new message
@@ -71,7 +74,8 @@ See [FEATURES.md](FEATURES.md) for the full capability matrix and current limita
 
 Send these in the management room (your DM with `@threemabot`). The default prefix is
 `!threema`. In the management room you can leave it out, for example `status`. In all other rooms, a
-message is a command only with the prefix. In a portal room, a message without it goes to your contact.
+message is a command only with the prefix. In a portal room, a message without it goes to your contact, and
+commands of other people are ignored.
 
 | Command                | What it does                                                    |
 | ---------------------- | --------------------------------------------------------------- |
@@ -85,8 +89,8 @@ message is a command only with the prefix. In a portal room, a message without i
 
 ## If something does not work
 
-- **"Your Threema session is still starting"**: the bridge connects to Threema by itself at the moment, for example
-  after an interruption. Nothing was sent. Send it again once `!threema status` says "Connected".
+- **"Your Threema session is still starting"** or **"interrupted, the bridge is reconnecting"**: the bridge connects
+  to Threema by itself at the moment. Nothing was sent. Send it again once `!threema status` says "Connected".
 - **"Your Threema session is not active"**: the bridge is not connected to Threema for you, and nothing was sent.
   Send `!threema status`. It says what you have to do.
 - **"The connection keeps failing"** in `!threema status`: the bridge reaches Threema, but each connection ends again
@@ -119,6 +123,8 @@ take longer, so do not send one right before a stop or an update.
 
 ## Important to know
 
+- **Only you can write to Threema in your portal rooms.** If you invite other people there, their messages and
+  reactions stay in Matrix. The bridge says so once in each room.
 - **Keep bridge rooms unencrypted.** The bridge has no end-to-end encryption yet, so it
   cannot read encrypted rooms. The management room and all portal rooms must stay
   unencrypted; if a room turns on encryption the bot can no longer operate there.

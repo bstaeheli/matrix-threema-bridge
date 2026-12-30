@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
 import { ManagementRoomManager, type ManagementRoomService } from "../src/matrix/ManagementRoomManager.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { MatrixAppServiceRuntime, type MatrixAppServiceMessageEvent } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
@@ -70,6 +71,7 @@ async function setup() {
   } as unknown as ThreemaBridgeClient;
 
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: BOT,
     isAllowedUser: (id) => id === OWNER || id === OTHER_USER,
     isGhostUser: (id) => id.startsWith("@threema_"),
@@ -142,7 +144,7 @@ void test("a reply that starts with a command word goes to Threema", async () =>
 void test("commands with the prefix run in a portal", async () => {
   const { send, notices, sentTexts, actions } = await setup();
   assert.deepEqual(await send(DIRECT, "!threema status"), { kind: "management-command" });
-  assert.match(notices[0]?.body ?? "", /^Not linked yet/);
+  assert.match(notices[0]?.body ?? "", /^Threema: Not linked yet/m);
   assert.deepEqual(await send(GROUP, "!threema reset-portal"), { kind: "management-command" });
   assert.deepEqual(actions, ["reset-portal"]);
   assert.deepEqual(sentTexts, []);
@@ -280,13 +282,6 @@ void test("a portal stays a portal if the bot was invited to it again and adopte
   await send(DIRECT, "unpair the trailer");
   assert.deepEqual(sentTexts, ["unpair the trailer"]);
   assert.deepEqual(actions, []);
-});
-
-void test("another user's command word in a portal is refused, not run", async () => {
-  const { send, notices, sentTexts, actions } = await setup();
-  await assert.rejects(send(DIRECT, "unpair", {}, OTHER_USER), /does not belong to owning Matrix user/);
-  assert.equal(notices.length, 1);
-  assert.deepEqual([sentTexts, actions], [[], []]);
 });
 
 void test("if the portal lookup fails, no command runs and the user is told", async () => {

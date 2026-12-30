@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
-import { AppServiceTextMessageRouter, MatrixEventOwnershipError } from "../src/matrix/AppServiceTextMessageRouter.js";
+import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
 import {
   MatrixAppServiceMessenger,
   MatrixAppServiceRoomService,
@@ -14,6 +14,7 @@ import {
   type MatrixEventContent,
   type MatrixUploadContentOptions
 } from "../src/matrix/MatrixAppServiceRuntime.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager, BridgeSessionOwnershipError } from "../src/session/BridgeSessionManager.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
@@ -204,6 +205,7 @@ void test("proves G6 multi-user isolation across session ownership, portal routi
 
   const application = new MatrixBridgeApplication({
     runtime: new MatrixAppServiceRuntime({
+      bridgeState: new InMemoryBridgeStateStore(),
       botUserId: "@bridgebot:localhost",
       isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
       managementCommands: new ManagementCommandHandler({
@@ -244,15 +246,15 @@ void test("proves G6 multi-user isolation across session ownership, portal routi
   assert.deepEqual(aliceClient.sentTexts, [{ conversationId: "contact:ALICE-OUTGOING", text: "hello from alice" }]);
   assert.deepEqual(bobClient.sentTexts, [{ conversationId: "contact:BOB-OUTGOING", text: "hello from bob" }]);
 
-  await assert.rejects(
-    application.handleMatrixEvent({
+  assert.deepEqual(
+    await application.handleMatrixEvent({
       eventId: "$cross-route",
       roomId: "!alice-portal:localhost",
       sender: "@bob:localhost",
       type: "m.room.message",
       content: { msgtype: "m.text", body: "should fail" }
     }),
-    MatrixEventOwnershipError
+    { kind: "ignored", reason: "not-the-owner" }
   );
   assert.deepEqual(aliceClient.sentTexts, [{ conversationId: "contact:ALICE-OUTGOING", text: "hello from alice" }]);
   assert.deepEqual(bobClient.sentTexts, [{ conversationId: "contact:BOB-OUTGOING", text: "hello from bob" }]);

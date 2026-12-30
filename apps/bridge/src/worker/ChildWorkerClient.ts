@@ -879,11 +879,13 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   #notLoadedError(): Error {
     // Shown to the user in the room of the message that could not be sent.
     const status = `\`${this.#commandPrefix} status\``;
-    return new UserFacingError(
-      this.#child === undefined && !this.#isReconnecting()
-        ? `Your Threema session is not active. Send ${status} to see why.`
-        : `Your Threema session is still starting. Please try this again once ${status} says "Connected".`
-    );
+    if (this.#child === undefined && !this.#isReconnecting()) {
+      return new UserFacingError(`Your Threema session is not active. Send ${status} to see why.`);
+    }
+    const state = this.#isReconnecting()
+      ? "Your Threema session is interrupted, the bridge is reconnecting." // the words of the status command
+      : "Your Threema session is still starting.";
+    return new UserFacingError(`${state} Please try this again once ${status} says "Connected".`);
   }
 
   #clearChildState(): void {

@@ -95,6 +95,7 @@ function setup({
   const functions = [
     ["withTimeout", 4],
     ["__dispatchInbound", 4],
+    ["isUploading", 4],
     ["waitForBlobAndFetch", 4],
     ["fetchMedia", 4],
     ["findInboundText", 4],
@@ -249,6 +250,23 @@ for (const own of [false, true]) {
     assert.equal(s.directDownloads.length, 0);
   });
 }
+
+slowTest("an own file whose upload is still running is not downloaded, and gives no warning", async () => {
+  const s = setup({ own: true, directDownload: fallback });
+  s.view.fileData = {}; // as it was sent from here
+  s.receive();
+  await pass(10 * SECOND);
+  assert.deepEqual([s.dispatched, s.directDownloads, s.logs], [[], [], []]);
+});
+
+slowTest("an own file from the phone is still fetched directly if upstream's download fails", async () => {
+  const s = setup({ own: true, directDownload: fallback });
+  s.view.blobId = new Uint8Array(16);
+  s.receive();
+  s.fail();
+  await pass(10 * SECOND);
+  assert.deepEqual(contents(s.dispatched), [["1", "fallback"]]);
+});
 
 slowTest("a file deleted while it is fetched directly is not delivered", async () => {
   const direct = Promise.withResolvers<Buffer>();

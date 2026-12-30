@@ -9,11 +9,15 @@ const BOB = "@bob:x";
 
 function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: number } = {}) {
   const logs: string[] = [];
+  const contexts: unknown[] = [];
   const notices: { owner: string; body: string }[] = [];
   const done: string[] = [];
   const attempts: Record<string, number[]> = {};
   const homeserver = { fail: undefined as (() => Error) | undefined, noticesFail: 0 };
-  const log = (_context: unknown, message?: string) => void logs.push(message ?? "");
+  const log = (context: unknown, message?: string) => {
+    contexts.push(context);
+    logs.push(message ?? "");
+  };
   const queue = new OwnEventQueue({
     logger: { warn: log, error: log },
     notifyOwner: (owner, body) => {
@@ -35,7 +39,7 @@ function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: nu
       },
       bytes
     );
-  return { queue, logs, notices, done, attempts, homeserver, add };
+  return { queue, logs, contexts, notices, done, attempts, homeserver, add };
 }
 
 const unavailable = () => new HomeserverUnavailableError("status 502");
@@ -59,6 +63,16 @@ void test("events wait for the homeserver and keep their order, without delaying
   await until(() => t.done.length === 4);
   assert.deepEqual(t.done, ["bob", "1", "2", "3"]);
   assert.deepEqual(t.notices, []);
+});
+
+void test("an attempt that fails during an outage gives a short line without a stack", async () => {
+  const t = setup({ retryDelayMs: 5 });
+  t.homeserver.fail = unavailable;
+  t.add(ALICE, "1");
+  await until(() => t.contexts.length > 0);
+  t.homeserver.fail = undefined;
+  const reason = "The homeserver did not carry out the request: status 502";
+  assert.deepEqual(t.contexts[0], { reason, ownerMatrixUserId: ALICE, attempt: 0 });
 });
 
 void test("the pauses grow, and are as long as the homeserver asks for", async () => {
