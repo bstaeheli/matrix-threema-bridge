@@ -38,6 +38,9 @@ messages stay.
 - If your homeserver is away for a while, messages from your contacts appear once it is back. If it refuses
   a single message several times (for example a file that is too large), the bridge gives up and tells you
   in the management room who sent it and when. You can read it in the Threema app.
+- Messages that you write in Threema yourself, on your phone or another device, while the bridge is stopped do not
+  appear in Matrix, not even with double puppeting
+  ([#87](https://github.com/bstaeheli/matrix-threema-bridge/issues/87)). In Threema, nothing is missing.
 
 ### What you do on your own phone
 
