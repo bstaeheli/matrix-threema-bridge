@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import pino from "pino";
 import { createDeferredIntentProvider, type BridgeInstance } from "../src/matrix/createDeferredIntentProvider.js";
+import { HomeserverWatch } from "../src/matrix/HomeserverWatch.js";
 import { CREATION_ID_CONTENT_KEY, MatrixAppServiceRoomService } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
@@ -267,7 +268,7 @@ void test("a chat whose room cannot be looked up waits, and the other chats go o
     bridgeState: new InMemoryBridgeStateStore(),
     logger: pino({ level: "silent" }),
     notifyOwner: async () => {},
-    isHomeserverUp: () => Promise.resolve(true),
+    homeserver: new HomeserverWatch({ ask: () => Promise.resolve("ok"), logger: pino({ level: "silent" }) }),
     retryDelayMs: 5
   });
   const stored: BackfillMessage[] = [];
