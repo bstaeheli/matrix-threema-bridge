@@ -111,6 +111,7 @@ export class HeadlessBackendRuntimeLoader {
       onOwnReadReceipt: input.onOwnReadReceipt,
       onOwnMessage: input.onOwnMessage,
       onConnectionError: input.onConnectionError,
+      onConnectionState: input.onConnectionState,
       ...(onLog ? { onLog } : {})
     })) as {
       sendTextMessage?: (identity: string, text: string, quotedMessageId?: string) => Promise<{ messageId: string }>;

@@ -254,6 +254,13 @@ export interface ConnectionErrorEvent {
   readonly error: { readonly message: string; readonly name?: string };
 }
 
+/** Upstream's `ConnectionState`, for the `status` command. */
+export interface ConnectionStateEvent {
+  readonly kind: "event";
+  readonly type: "connectionState";
+  readonly state: number;
+}
+
 export interface PairingStateEvent {
   readonly kind: "event";
   readonly type: "pairingState";
@@ -277,6 +284,7 @@ export type ChildEvent =
   | OwnReadReceiptEvent
   | OwnMessageEvent
   | ConnectionErrorEvent
+  | ConnectionStateEvent
   | PairingStateEvent
   | FatalEvent;
 

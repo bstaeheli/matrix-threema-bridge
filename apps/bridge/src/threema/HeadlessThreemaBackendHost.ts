@@ -144,6 +144,8 @@ export interface BackendLoadInput extends LoadExistingIdentityOptions {
   /** The owner's own Threema message (phone-sent), for double-puppet mirroring (WP8/#60). */
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
+  /** Upstream's `ConnectionState`, now and with each change. */
+  readonly onConnectionState?: (state: number) => void;
 }
 
 export interface BackendPairInput extends StartPairingOptions {

@@ -89,11 +89,19 @@ message is a command only with the prefix. In a portal room, a message without i
   after an interruption. Nothing was sent. Send it again once `!threema status` says "Connected".
 - **"Your Threema session is not active"**: the bridge is not connected to Threema for you, and nothing was sent.
   Send `!threema status`. It says what you have to do.
+- **"The connection keeps failing"** in `!threema status`: the bridge reaches Threema, but each connection ends again
+  soon, for example because one message can never be sent. Until this ends, messages can be missing in both
+  directions. If it takes longer than a few minutes, ask your administrator to restart the bridge.
+- **`!threema status` says "Connected", but nothing arrives**: the bridge may not have noticed yet that the connection
+  was cut, or the upload of a file hangs. Try `!threema status` again after a few minutes.
 - **"Threema session stopped" or "Threema session ended"**: the bridge does not try again by itself. The message
   says whether you have to link your account again with `!threema pair`, or whether your administrator has to act.
   Your rooms and messages stay.
 - **"The file could not be loaded from your homeserver"**: the file was not sent to Threema. Send it again. If it
   keeps failing, ask your administrator: the homeserver does not give the file to the bridge.
+- **"too long for Threema" or "too large for Threema"**: nothing was sent. Threema takes files up to 100 MiB, and
+  texts or captions up to about 7000 characters. Umlauts and emojis count as several characters.
+  In a caption, quotes and line breaks count twice, and the file name counts too.
 - **"Threema was just interrupted"**: your message may have arrived all the same. Look in the Threema app before
   you send it again.
 - **"Something went wrong in the bridge"**: try again. If that does not help, tell your administrator when it

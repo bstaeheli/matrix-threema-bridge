@@ -122,6 +122,8 @@ void test("no message if the second ping works, or if the homeserver has no ping
       [502, { errcode: "M_CONNECTION_FAILED" }],
       [200, {}]
     ],
+    // Synapse, while it sends waiting messages again: the bridge did answer the ping.
+    [[502, { errcode: "M_CONNECTION_FAILED", error: "AlreadyCalled: Tried to cancel an already-called event." }]],
     [[404, { errcode: "M_UNRECOGNIZED" }]],
     [[404, "<html>not found</html>"]],
     [[405, {}]]

@@ -1,8 +1,11 @@
 import type { Logger } from "pino";
+import type { ThreemaConnectionStatus } from "../session/ConnectionTracker.js";
 
 export type ReactionAction = "apply" | "withdraw";
 
 export interface ThreemaBridgeClient {
+  /** Undefined if it is not known. */
+  readonly connectionStatus?: ThreemaConnectionStatus | undefined;
   hasIdentity(): Promise<boolean>;
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
   startPairing(options: StartPairingOptions): Promise<PairingResult>;
@@ -228,6 +231,7 @@ export interface ThreemaDesktopAdapterOptions {
   readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
   readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
   readonly onConnectionError?: (error: Error) => void;
+  readonly onConnectionState?: (state: number) => void;
   readonly backendHost?: {
     loadExistingIdentity(
       options: LoadExistingIdentityOptions & {
@@ -241,6 +245,7 @@ export interface ThreemaDesktopAdapterOptions {
         readonly onOwnReadReceipt?: (receipt: IncomingThreemaOwnReadReceiptEvent) => void | Promise<void>;
         readonly onOwnMessage?: (message: IncomingThreemaOwnMessageEvent) => void | Promise<void>;
         readonly onConnectionError?: (error: Error) => void;
+        readonly onConnectionState?: (state: number) => void;
       }
     ): Promise<LoadedThreemaIdentity>;
     startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;

@@ -88,6 +88,8 @@ async function pingProblem(options: RegistrationCheckOptions): Promise<string | 
     case "M_CONNECTION_TIMEOUT":
       return "no answer in time";
     case "M_CONNECTION_FAILED":
+      // From Synapse after the bridge has answered, if it is just sending waiting messages again.
+      if (String(error).startsWith("AlreadyCalled:")) return undefined;
       return connectionReason(String(error));
     case "M_URL_NOT_SET":
       return "its copy of registration.yaml has no url";

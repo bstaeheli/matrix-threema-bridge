@@ -2,6 +2,7 @@ import type { Logger } from "pino";
 import type { DoublePuppetState } from "../matrix/DoublePuppet.js";
 import { PairingStoppedError, type PairingState, type ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import type { UserBridgeSessionStatus } from "../session/BridgeSessionManager.js";
+import type { ThreemaConnectionStatus } from "../session/ConnectionTracker.js";
 import type { UserLoginStatus } from "../storage/user-logins.js";
 import { describePairingFailure } from "../userMessage.js";
 
@@ -47,6 +48,18 @@ export interface ManagementCommandHandlerOptions {
 const SCAN_PATH =
   "Settings → Threema 2.0 for Desktop (Beta) → Add device. On Android, open Settings from the main menu (⋮).";
 
+const INTERRUPTED = "Interrupted, the bridge is reconnecting. You do not have to do anything.";
+
+const CONNECTION_STATUS: Record<ThreemaConnectionStatus | "unknown", string> = {
+  connected: "Connected.",
+  interrupted: INTERRUPTED,
+  failing:
+    "The connection keeps failing, so messages can be missing in both directions. If this does not end within a few " +
+    "minutes, ask your bridge administrator to restart the bridge. After that, a notice in the chat names the " +
+    "messages from Matrix that Threema never confirmed.",
+  unknown: "The session is running, but the bridge does not know the state of the connection. Try again in a moment."
+};
+
 const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
   enabled: "enabled",
   failed: "enabled, but the homeserver does not let the bridge act as you (see the bridge log)",
@@ -56,6 +69,8 @@ const DOUBLE_PUPPET_STATUS: Record<DoublePuppetState, string> = {
 export interface ManagementUserStatus {
   readonly loginStatus: UserLoginStatus;
   readonly sessionStatus: UserBridgeSessionStatus;
+  /** Of a running session. Undefined if it is not known. */
+  readonly connection?: ThreemaConnectionStatus | undefined;
   /** Why the session ended for good, written for the user. */
   readonly endReason?: string;
   readonly reconnecting?: boolean;
@@ -196,10 +211,10 @@ export class ManagementCommandHandler {
   }
 
   /** One sentence for the state, and what to do if it is not connected. */
-  #describeSession({ loginStatus, sessionStatus, endReason, reconnecting }: ManagementUserStatus): string {
-    if (sessionStatus === "running") return "Connected.";
+  #describeSession({ loginStatus, sessionStatus, connection, endReason, reconnecting }: ManagementUserStatus): string {
+    if (sessionStatus === "running") return CONNECTION_STATUS[connection ?? "unknown"];
     if (endReason !== undefined) return `Stopped. ${endReason}`;
-    if (reconnecting === true) return "Interrupted, the bridge is reconnecting. You do not have to do anything.";
+    if (reconnecting === true) return INTERRUPTED;
     if (sessionStatus === "starting") return "Connecting, please wait a moment.";
     if (loginStatus === "created" || loginStatus === "pairing") return this.#notLinked();
     // After a restart, only the login status tells that the session ended for good.
