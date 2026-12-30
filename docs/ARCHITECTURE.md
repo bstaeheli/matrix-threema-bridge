@@ -186,7 +186,8 @@ it forks the compiled `dist/worker/worker.js`.
 ### Lifecycle (exactly one backend load per child)
 
 - **Boot** (`startStoredSessions`): for each `paired` login the parent forks a session child; the child
-  loads the identity once, connects, and emits `ready`.
+  loads the identity once, connects, and emits `ready`. The logins start one after the other, but one that
+  takes more than 30 s does not hold up the next one.
 - **Outbound** (Matrix→Threema): `getClient(owner, login)` → that login's `ChildWorkerClient` →
   `sendText`/… → IPC → the child adapter.
 - **Inbound** (Threema→Matrix): child `incomingMessage` event → the parent's per-login
@@ -196,13 +197,17 @@ it forks the compiled `dist/worker/worker.js`.
   with exponential backoff and a retry cap — a fresh single load, never an in-process reload, isolated
   to that login. A deliberate `disconnect()` is suppressed from this path so it does not self-trigger.
   A session that dies soon after each start keeps its backoff, so the cap applies to it too.
-  When the cap is reached, the user gets one message in the management room.
+  When the cap is reached, the user gets one message in the management room. A session whose start fails
+  (`onStartFailed`), also at the bridge start, is handled in the same way. A new child is forked only after
+  the failed one has exited, so that two never use the same profile.
 - **Refusal** (`apps/bridge/src/session/sessionRefusal.ts`): if Threema refuses a session for good (for
   example because the device was removed in the app), it is not reconnected. The worker stops, the user
   gets one message in the management room, and the login gets the status `error`, so it does not start
   again until it is paired. The profile stays. If only the protocol version is not supported, or if
   Threema detected another device with the same ID, the status stays `paired` and the next bridge start
-  tries again. If the homeserver is away, sending the message is repeated for about an hour.
+  tries again. If the homeserver is away, sending the message is repeated for about an hour. The same
+  applies if the profile cannot be used: the key storage password is wrong, or the key storage is damaged
+  or missing. The status stays `paired`, because the bridge administrator may be able to correct that.
 - **Contacts' messages** (`apps/bridge/src/session/ContactMessageDelivery.ts`): one object per login brings
   them to Matrix, each one once. Live messages are sent directly. What was received while the worker was
   not running (#90), and what could not be sent (#124), is sent in a *pass* over Threema's message store.
@@ -796,10 +801,11 @@ be started. Until then a request waits for up to 30 s and is then refused with 5
 events, also if the bridge stops meanwhile. The port is bound before the sessions load: it keeps a second bridge
 away from the same Threema profiles, and `/health` answers. Messages from Threema do not wait for the gate.
 
-The sessions load one after the other, so the gate opens for all users at the same time, and management commands
-wait too. A login that hangs is given up after `threema.worker_startup_timeout_seconds` (default 300). In the
-worst case the gate therefore stays closed for this time per login. After a refused request or a downtime, Synapse
-tries again after 2 s, then 4, 8, ... up to 512 s, so messages can arrive that much later than the gate opens.
+The gate opens for all users at the same time, and management commands wait too. A login that hangs is given up
+after `threema.worker_startup_timeout_seconds` (default 300) and then tried again with the gate open. The other
+sessions start meanwhile and bring messages from Threema, but the gate stays closed for this time. After a
+refused request or a downtime, Synapse tries again after 2 s, then 4, 8, ... up to 512 s, so messages can arrive
+that much later than the gate opens.
 
 **Order.** `RoomEventQueue` handles the events of a room one after the other (#147). Otherwise messages could
 overtake each other, and an edit, reaction or deletion could come before the bridge knows the Threema ID of its

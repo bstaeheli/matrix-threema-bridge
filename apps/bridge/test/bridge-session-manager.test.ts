@@ -134,7 +134,7 @@ void test("reports created, stopped, and error session states", async () => {
   });
 
   assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "stopped");
-  await assert.rejects(manager.startSession("@alice:localhost"), /No Threema identity found/);
+  await assert.rejects(manager.startSession("@alice:localhost"), /Threema data of this session was not found/);
   assert.equal((await manager.getStatus("@alice:localhost"))?.sessionStatus, "error");
   assert.equal((await manager.stopSession("@alice:localhost"))?.sessionStatus, "stopped");
 

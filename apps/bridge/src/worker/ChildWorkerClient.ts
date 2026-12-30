@@ -249,8 +249,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // it causes is not surfaced as a connection error (which would wrongly
   // trigger a reconnect of an intentionally-stopped session).
   #stopping = false;
-  /** Settles when a refused child has exited; it may use the profile until then. */
-  #refusedChildExit: Promise<void> | undefined;
+  /** Settles when a child that is being ended has exited; it may use the profile until then. */
+  #childExit: Promise<void> | undefined;
 
   public constructor(options: ChildWorkerClientOptions) {
     this.#loginId = options.loginId;
@@ -280,7 +280,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   public async hasIdentity(): Promise<boolean> {
-    await this.#refusedChildExit;
+    await this.#childExit;
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
@@ -337,9 +337,12 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         resolve(identity);
       };
 
+      // The caller learns from the rejection that the start failed, so the end of the child is no news.
+      let failed = false;
       const settleReject = (err: Error): void => {
         if (settled) return;
         settled = true;
+        failed = true;
         clearTimeout(startupTimeout);
         reject(err);
       };
@@ -418,7 +421,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               }
               const refused = this.#endIfRefused(err);
               if (refused !== undefined) settleReject(refused);
-              else if (!this.#stopping) this.#onConnectionError?.(err);
+              else if (!this.#stopping && !failed) this.#onConnectionError?.(err);
               break;
             }
 
@@ -446,7 +449,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
         if (!settled) {
           // Exited before ready — reject the load promise.
-          this.#teardownChild();
+          endpoint.dispose();
+          this.#clearChildState();
           settleReject(
             new Error(
               `ChildWorkerClient: worker for loginId=${this.#loginId} exited before becoming ready ` +
@@ -461,7 +465,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
           // Surface an unexpected exit as a connection error so the parent can
           // re-fork (WI-5). Suppress it when WE initiated the disconnect — that
           // exit is expected and must not trigger a reconnect.
-          if (!this.#stopping) {
+          if (!this.#stopping && !failed) {
             this.#onConnectionError?.(
               new Error(
                 `ChildWorkerClient: worker for loginId=${this.#loginId} exited unexpectedly ` +
@@ -569,7 +573,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   public async disconnect(): Promise<void> {
     if (this.#child === undefined || this.#endpoint === undefined) {
-      await this.#refusedChildExit;
+      await this.#childExit;
       return;
     }
 
@@ -581,7 +585,11 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     // call is a no-op.
     this.#stopping = true;
     this.#clearChildState();
+    this.#childExit = this.#endChild(child, endpoint);
+    await this.#childExit;
+  }
 
+  async #endChild(child: ChildHandle, endpoint: RpcEndpoint): Promise<void> {
     // Best-effort graceful disconnect, bounded so a hung child can't stall
     // shutdown (the disconnect RPC would otherwise wait forever).
     try {
@@ -743,7 +751,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // Pairing succeeded; wait for the child to exit so its connection is
         // closed before the caller forks a session child (COR-08).
         await exited;
-        await this.#refusedChildExit;
+        await this.#childExit;
         if (discarded) {
           await this.#discardFailedPairing();
           throw new PairingStoppedError();
@@ -798,8 +806,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     if (this.#stopping) return refused;
     this.#stopping = true;
     this.#endpoint?.dispose();
-    if (this.#child !== undefined) this.#refusedChildExit = this.#terminateChild(this.#child);
-    this.#clearChildState();
+    this.#teardownChild();
     this.#onConnectionError?.(refused);
     return refused;
   }
@@ -816,7 +823,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
 
   #teardownChild(): void {
     this.#endpoint?.dispose();
-    this.#child?.kill("SIGTERM");
+    if (this.#child !== undefined) this.#childExit = this.#terminateChild(this.#child);
     this.#clearChildState();
   }
 }

@@ -32,9 +32,10 @@ import { TransactionGate } from "./matrix/TransactionGate.js";
 import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
-import { ReconnectSupervisor } from "./session/ReconnectSupervisor.js";
+import { ReconnectSupervisor, type ReconnectTarget } from "./session/ReconnectSupervisor.js";
 import { sendSessionDownNotice } from "./session/sessionNotice.js";
-import { endRefusedSession } from "./session/sessionRefusal.js";
+import { endRefusedSession, reportFailedStart, type SessionRefusal } from "./session/sessionRefusal.js";
+import { unpairLogin } from "./session/unpairLogin.js";
 import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
 import { OwnEventQueue } from "./session/OwnEventQueue.js";
 import { createClientFactory } from "./session/liveDispatch.js";
@@ -179,6 +180,19 @@ async function main(): Promise<void> {
 
     const ownEvents = new OwnEventQueue({ logger, notifyOwner });
 
+    const onSessionRefused = (target: ReconnectTarget, refusal: SessionRefusal): void => {
+      void endRefusedSession({
+        target,
+        refusal,
+        reconnectSupervisor,
+        sessionManager,
+        managementRooms: managementRoomManager,
+        messenger,
+        commandPrefix: config.bridge.command_prefix,
+        logger
+      });
+    };
+
     const clientFactory = createClientFactory({
       config,
       logger,
@@ -187,26 +201,16 @@ async function main(): Promise<void> {
       ownEvents,
       getReconnectSupervisor: () => reconnectSupervisor,
       onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
-      onSessionRefused: (target, refusal) => {
-        void endRefusedSession({
-          target,
-          refusal,
-          reconnectSupervisor,
-          sessionManager,
-          managementRooms: managementRoomManager,
-          messenger,
-          commandPrefix: config.bridge.command_prefix,
-          logger
-        });
-      }
+      onSessionRefused
     });
 
-    const sessionManager = new BridgeSessionManager({
+    const sessionManager: BridgeSessionManager = new BridgeSessionManager({
       logins: userLoginStore,
       clientFactory,
       logger,
       keyStoragePasswordForLogin: () => Promise.resolve(keyStoragePassword),
-      onSessionStarting: (login) => contactMessages.onSessionStarting(login)
+      onSessionStarting: (login) => contactMessages.onSessionStarting(login),
+      onStartFailed: (target, error) => reportFailedStart(target, error, { reconnectSupervisor, onSessionRefused })
     });
 
     reconnectSupervisor = new ReconnectSupervisor({
@@ -305,7 +309,7 @@ async function main(): Promise<void> {
         logger.info({ loginId, matrixUserId }, "Pairing completed, session started");
       },
       unpairUser: async (matrixUserId) => {
-        return await sessionManager.unpairUser(matrixUserId);
+        return await unpairLogin(matrixUserId, { sessionManager, reconnectSupervisor });
       },
       repairRoomsForUser: async (matrixUserId) => {
         const logins = await userLoginStore.listUserLogins(matrixUserId);
@@ -522,12 +526,8 @@ async function main(): Promise<void> {
     if (!transactionGate.open()) return; // the bridge is stopping
     logger.info("Accepting Matrix events");
     const running = restoredSessions.filter((s) => s.sessionStatus === "running");
-    const failed = restoredSessions.filter((s) => s.sessionStatus === "error");
     if (running.length > 0) {
       logger.info({ count: running.length }, "Restored stored Threema sessions");
-    }
-    for (const f of failed) {
-      logger.error({ loginId: f.loginId, error: f.lastError }, "Failed to restore Threema session");
     }
 
     // --- Backfill: file each login's pre-existing portals into its personal space (#27) ---
