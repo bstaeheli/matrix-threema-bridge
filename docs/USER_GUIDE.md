@@ -15,8 +15,8 @@ their Threema account. If you operate the server yourself, set it up first with 
 2. Send `!threema pair`. The bot replies with a QR code.
 3. In the Threema app on your phone, go to **Settings → Threema 2.0 for Desktop (Beta) → Add
    device** and scan the QR code. (On Android, open **Settings** from the main menu, ⋮.)
-4. Wait for confirmation. The bridge then creates a portal room for each of your Threema
-   1:1 and group conversations.
+4. Wait for confirmation. The pairing itself creates no rooms for your chats: each one appears with the
+   first new message, see [What to expect after pairing](#what-to-expect-after-pairing).
 
 Pairing links the bridge as a **secondary device** on your Threema account, exactly like
 Threema Desktop. Your phone remains the primary device.
@@ -28,13 +28,19 @@ messages stay.
 
 ## What to expect after pairing
 
-- A portal room appears for each Threema 1:1 and group conversation.
+- The bridge creates the portal room of a 1:1 or group chat when a contact sends the first new message
+  there. No command opens rooms for your other chats.
+- Messages from before the pairing do not appear in Matrix, because the phone does not pass them on to
+  linked devices.
 - Messages bridge **both directions**: text and media (images, video, audio, files) with
   captions, plus reactions and read receipts.
 - Messages your contacts sent while the bridge was offline are backfilled on restart.
 - If your homeserver is away for a while, messages from your contacts appear once it is back. If it refuses
   a single message several times (for example a file that is too large), the bridge gives up and tells you
   in the management room who sent it and when. You can read it in the Threema app.
+- Messages that you write in Threema yourself, on your phone or another device, while the bridge is stopped do not
+  appear in Matrix, not even with double puppeting
+  ([#175](https://github.com/bstaeheli/matrix-threema-bridge/issues/175)). In Threema, nothing is missing.
 
 ### What you do on your own phone
 
@@ -42,6 +48,9 @@ Messages, reactions and read receipts that you make in the Threema app on your o
 Matrix only if **double puppeting** is enabled. Without it, they are missing in the portal rooms, and
 you have to accept the invitation to each new portal room yourself. Everything your contacts send, and
 everything you send from Matrix, works either way.
+
+With double puppeting, a message from your own phone also opens the portal room of a 1:1 chat, but not of a
+group ([#121](https://github.com/bstaeheli/matrix-threema-bridge/issues/121)).
 
 If the homeserver is unavailable, the bridge repeats your messages and reactions for up to 10 minutes. If some are
 still missing after that, the management room shows how many. Your contacts have received them in any case. Many
@@ -68,7 +77,7 @@ message is a command only with the prefix. In a portal room, a message without i
 | `!threema status`      | Show connection state and the running bridge version.           |
 | `!threema stop-pairing`| Stop your running pairing. An existing link stays intact.       |
 | `!threema unpair`      | Unlink your Threema account and stop bridging.                  |
-| `!threema repair-rooms`| Recreate/repair your portal rooms.                              |
+| `!threema repair-rooms`| Bring the bridge bot back into your existing portal rooms. It does not create rooms. |
 | `!threema reset-portal`| Send it in a portal room: ends the bridging of this room. The next message from Threema opens a new one; until then you cannot write to that chat from Matrix. |
 
 ## Important to know
