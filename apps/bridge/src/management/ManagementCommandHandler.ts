@@ -213,7 +213,7 @@ export class ManagementCommandHandler {
     if (sessionStatus === "running") return CONNECTION_STATUS[connection ?? "unknown"];
     if (endReason !== undefined) return `Stopped. ${endReason}`;
     if (reconnecting === true) return INTERRUPTED;
-    if (sessionStatus === "starting") return "Connecting, please wait a moment.";
+    if (sessionStatus === "starting") return "Still starting, please wait a moment.";
     if (loginStatus === "created" || loginStatus === "pairing") return this.#notLinked();
     // After a restart, only the login status tells that the session ended for good.
     if (loginStatus === "error") {

@@ -133,6 +133,8 @@ void test("dispatchIncomingThreemaMessage: group media without groupName → rou
   assert.equal(calls.length, 0, "no route called for group media without groupName");
 });
 
+let clientCount = 0;
+
 /** The client of a session whose worker process is `child`. */
 async function startClient(calls: unknown[][]) {
   const child = Object.assign(new EventEmitter(), { send: () => {}, kill: () => {} });
@@ -181,7 +183,7 @@ async function startClient(calls: unknown[][]) {
     onMessageGivenUp: (loginId: string) => calls.push(["given up", loginId]),
     spawnChild: () => child as unknown as ChildHandle
   } as unknown as Parameters<typeof createClientFactory>[0])({
-    profileDir: "/fake",
+    profileDir: `/fake-${++clientCount}`, // the worker never exits, which blocks its profile
     ownerMatrixUserId: "@alice:localhost",
     loginId: "alice"
   });

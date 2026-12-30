@@ -158,7 +158,22 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
   const react = (target: string, key: string) =>
     deliver("m.reaction", { relatesTo: { rel_type: "m.annotation", event_id: target, key } });
   const redact = (target: string) => deliver("m.room.redaction", {}, { redacts: target });
-  return { runtime, sent, notices, messenger, threema, events, mappings, deliver, text, file, edit, react, redact };
+  return {
+    runtime,
+    logins,
+    sent,
+    notices,
+    messenger,
+    threema,
+    events,
+    mappings,
+    deliver,
+    text,
+    file,
+    edit,
+    react,
+    redact
+  };
 }
 
 type Delivered = { readonly done: Promise<unknown> };
@@ -406,4 +421,40 @@ void test("a stop waits for the messages that are waiting, but not for long", as
   const startedAt = Date.now();
   await runtime.finishEvents(50);
   assert.ok(Date.now() - startedAt < 500);
+});
+
+for (const kind of ["edit", "deletion"] as const) {
+  void test(`a stop waits for the notice about an ${kind} that fails meanwhile, but not for long`, async () => {
+    const { runtime, sent, notices, threema, text, edit, redact } = await setup();
+    const original = text("1");
+    await all(original);
+    const change = () => (kind === "edit" ? edit(original.eventId, "2") : redact(original.eventId));
+    const connection = Promise.withResolvers<void>();
+    threema.connected = connection.promise;
+    change();
+    const next = text("next");
+    setTimeout(() => connection.reject(new Error("the worker has ended")), 100);
+    await runtime.finishEvents(1_000);
+    assert.equal(notices.length, 1);
+    assert.ok(sent.includes("next"), "the next event does not wait");
+    await all(next);
+
+    threema.connected = new Promise(() => {});
+    change();
+    const startedAt = Date.now();
+    await runtime.finishEvents(50);
+    assert.ok(Date.now() - startedAt < 500);
+  });
+}
+
+void test("a stop waits for the answer to a message in a room without a chat", async () => {
+  const { runtime, notices, logins, text } = await setup();
+  const listLogins = logins.listUserLogins.bind(logins);
+  logins.listUserLogins = async (user) => {
+    await delay(30); // the database
+    return await listLogins(user);
+  };
+  text("hello", { roomId: BOT_CHAT });
+  await runtime.finishEvents(1_000);
+  assert.equal(notices.length, 1);
 });

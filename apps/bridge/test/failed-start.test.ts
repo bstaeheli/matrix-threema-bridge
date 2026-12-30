@@ -15,7 +15,9 @@ import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js
 import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
 
-type Start = "ready" | "hang" | "crash" | "killed" | "spawn error" | { readonly fatal: string };
+type Start = "ready" | "slow" | "hang" | "crash" | "killed" | "spawn error" | { readonly fatal: string };
+/** How long the start of a "slow" worker takes. */
+const SLOW_MS = 300;
 
 /** A worker process that does what `start` says and ends `exitMs` after SIGTERM. */
 class FakeWorker extends EventEmitter implements ChildHandle {
@@ -27,6 +29,7 @@ class FakeWorker extends EventEmitter implements ChildHandle {
     super();
     setImmediate(() => {
       if (start === "ready") this.emit("message", { kind: "event", type: "ready" });
+      else if (start === "slow") setTimeout(() => this.emit("message", { kind: "event", type: "ready" }), SLOW_MS);
       else if (start === "crash") this.#exit(1, null);
       else if (start === "killed") this.#exit(137, null);
       else if (start === "spawn error") {
@@ -58,7 +61,7 @@ async function setup(
     maxAttempts = 3,
     exitMs = 0,
     startupTimeoutMs = 60,
-    startWaitMs = 5_000,
+    startLimitMs = 10_000,
     lost = [] as string[],
     prepareMs = () => 0
   } = {}
@@ -104,7 +107,7 @@ async function setup(
   const manager: BridgeSessionManager = new BridgeSessionManager({
     logins,
     logger,
-    startWaitMs,
+    startLimitMs,
     onSessionStarting: async () => {
       events.push("prepare");
       await sleep(prepareMs());
@@ -118,6 +121,7 @@ async function setup(
         loginId,
         profileDir,
         startupTimeoutMs,
+        logger,
         disconnectTimeoutMs: 20,
         finishSendingTimeoutMs: 20,
         killGraceMs: 50,
@@ -233,8 +237,134 @@ void test("a refusal at a later attempt ends the attempts", async (t) => {
   assert.equal(s.notices.length, 1);
 });
 
-void test("a login that hangs does not hold up the next one, and nothing is accepted before both are done", async (t) => {
-  const s = await setup(t, { hangs: ["hang", "ready"], works: ["ready"] }, { startupTimeoutMs: 400, startWaitMs: 20 });
+void test("a worker process that could not be started is not waited for, nor logged as one that does not end", async (t) => {
+  const s = await setup(t, { alice: ["spawn error"] }, { maxAttempts: 0 });
+  await s.manager.startStoredSessions();
+  await sleep(150); // SIGKILL would come after 50 ms, the end of the wait after 100 ms
+  assert.doesNotMatch(s.logged.join(""), /SIGKILL/);
+  assert.equal((await s.status("alice"))?.endReason, undefined);
+});
+
+void test("no new worker starts as long as the old one exists, and the user learns why", async (t) => {
+  const s = await setup(t, { alice: ["hang", "ready"], bob: ["ready"] }, { exitMs: 700 });
+  await s.manager.startStoredSessions();
+  await s.until(async () => (await s.status("alice"))?.endReason !== undefined);
+  assert.match((await s.status("alice"))!.endReason!, /^The process of your previous Threema session has not ended/);
+  const client = await s.manager.getClient("@alice:localhost", "alice");
+  await assert.rejects(client.startPairing({ keyStoragePassword: "x" }), /has not ended yet.*try this again/);
+  assert.equal(s.workers.alice!.length, 1);
+  assert.equal((await s.status("bob"))?.sessionStatus, "running");
+
+  await s.until(async () => (await s.status("alice"))?.sessionStatus === "running");
+  assert.equal((await s.status("alice"))?.endReason, undefined);
+  assert.equal(s.overlaps(), 0);
+  assert.equal(s.workers.alice!.length, 2);
+  assert.deepEqual(s.notices, [], "not given up, however long it takes");
+  assert.match(s.logged.join(""), /does not end/);
+});
+
+/** Starts the stored sessions, and tells what they do when the bridge accepts events from Matrix. */
+async function startUntilAccepting(s: Awaited<ReturnType<typeof setup>>, names: readonly string[]) {
+  const accepting = Promise.withResolvers<number>();
+  const startedAt = performance.now();
+  let calls = 0;
+  const all = s.manager.startStoredSessions(() => {
+    calls++;
+    accepting.resolve(performance.now() - startedAt);
+  });
+  const afterMs = await accepting.promise;
+  const states = await Promise.all(names.map(async (name) => (await s.status(name))?.sessionStatus));
+  return { afterMs, states, all, calls: () => calls };
+}
+
+const stillLoading = (s: Awaited<ReturnType<typeof setup>>) =>
+  s.logged
+    .map((line) => JSON.parse(line) as { level: number; loginId?: string; msg: string })
+    .filter(({ msg }) => msg.startsWith("A Threema session is still loading"))
+    .map(({ level, loginId }) => [level, loginId]);
+
+for (const hanging of [["hangs"], ["hangs", "hangs2", "hangs3", "hangs4"]]) {
+  void test(`the bridge accepts events after the limit while ${hanging.length} session(s) hang`, async (t) => {
+    const names = [...hanging, "works", "works2"];
+    const starts = Object.fromEntries(
+      names.map((name): [string, Start[]] => [name, [name.startsWith("w") ? "ready" : "hang"]])
+    );
+    const s = await setup(t, starts, { startupTimeoutMs: 1_500, startLimitMs: 600, maxAttempts: 0 });
+    const { afterMs, states, all, calls } = await startUntilAccepting(s, names);
+    assert.ok(afterMs >= 590 && afterMs < 1_000, `after ${afterMs} ms`);
+    assert.deepEqual(states, [...hanging.map(() => "starting"), "running", "running"]);
+    assert.deepEqual(
+      stillLoading(s),
+      hanging.map((name) => [40, name])
+    );
+
+    const client = await s.manager.getClient("@hangs:localhost", "hangs");
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(client.sendTextMessage({ conversationId: "x", text: "x" }), /session is still starting/);
+    }
+    assert.deepEqual(
+      (await all).map(({ sessionStatus }) => sessionStatus),
+      [...hanging.map(() => "error"), "running", "running"]
+    );
+    assert.equal(calls(), 1);
+  });
+}
+
+void test("a session that is only slow holds up the events until it runs, if that is before the limit", async (t) => {
+  const s = await setup(t, { slow: ["slow"], works: ["ready"] }, { startupTimeoutMs: 5_000 });
+  const { afterMs, states, all, calls } = await startUntilAccepting(s, ["slow", "works"]);
+  assert.ok(afterMs >= 290 && afterMs < 2_000, `after ${afterMs} ms`);
+  assert.deepEqual(states, ["running", "running"]);
+  await all;
+  assert.equal(calls(), 1);
+  assert.deepEqual(stillLoading(s), []);
+});
+
+void test("a session that is slower than the limit runs later without another attempt", async (t) => {
+  const s = await setup(t, { slow: ["slow"] }, { startupTimeoutMs: 5_000, startLimitMs: 100 });
+  const { states, all } = await startUntilAccepting(s, ["slow"]);
+  assert.deepEqual(states, ["starting"]);
+  assert.equal((await all)[0]?.sessionStatus, "running");
+  assert.equal(s.workers.slow!.length, 1);
+});
+
+void test("however many sessions hang, a slow one after them runs before the limit", async (t) => {
+  const names = ["h1", "h2", "h3", "h4", "h5", "slow"];
+  const starts = Object.fromEntries(
+    names.map((name): [string, Start[]] => [name, [name === "slow" ? "slow" : "hang"]])
+  );
+  const s = await setup(t, starts, { startupTimeoutMs: 2_000, startLimitMs: 1_200, maxAttempts: 0 });
+  const { states } = await startUntilAccepting(s, names);
+  assert.equal(states.at(-1), "running");
+});
+
+void test("a session is starting also before it has a worker", async (t) => {
+  const s = await setup(t, { alice: ["ready"] }, { startLimitMs: 50, prepareMs: () => 200 });
+  const { states, all } = await startUntilAccepting(s, ["alice"]);
+  assert.deepEqual([states, s.workers.alice!.length], [["starting"], 0]);
+  const client = await s.manager.getClient("@alice:localhost", "alice");
+  const send = async () => await client.sendTextMessage({ conversationId: "x", text: "x" });
+  await assert.rejects(send(), /session is still starting/);
+  assert.equal((await all)[0]?.sessionStatus, "running");
+  await s.manager.stopSession("@alice:localhost");
+  await assert.rejects(send(), /session is not active/);
+});
+
+void test("a session that its user removes while it is loading is not logged as a failure", async (t) => {
+  const s = await setup(t, { alice: ["hang"] }, { startupTimeoutMs: 5_000, startLimitMs: 50 });
+  const { all } = await startUntilAccepting(s, ["alice"]);
+  assert.equal(await s.manager.unpairUser("@alice:localhost"), true);
+  await all;
+  assert.doesNotMatch(s.logged.join(""), /Failed to restore/);
+});
+
+void test("without stored sessions, the bridge accepts events at once", async (t) => {
+  const { afterMs } = await startUntilAccepting(await setup(t, {}), []);
+  assert.ok(afterMs < 1_000);
+});
+
+void test("a login that hangs does not hold up the next one", async (t) => {
+  const s = await setup(t, { hangs: ["hang", "ready"], works: ["ready"] }, { startupTimeoutMs: 400, startLimitMs: 80 });
   const starting = s.manager.startStoredSessions();
   await s.until(async () => (await s.status("works"))?.sessionStatus === "running");
   assert.equal((await s.status("hangs"))?.sessionStatus, "starting");

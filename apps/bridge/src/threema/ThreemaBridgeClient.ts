@@ -6,6 +6,8 @@ export type ReactionAction = "apply" | "withdraw";
 export interface ThreemaBridgeClient {
   /** Undefined if it is not known. */
   readonly connectionStatus?: ThreemaConnectionStatus | undefined;
+  /** Set by the session from the preparation of a start on, for the answer to what the user sends meanwhile. */
+  isStarting?: boolean;
   hasIdentity(): Promise<boolean>;
   loadExistingIdentity(options: LoadExistingIdentityOptions): Promise<LoadedThreemaIdentity>;
   startPairing(options: StartPairingOptions): Promise<PairingResult>;
@@ -385,6 +387,14 @@ export class PairingInProgressError extends Error {
   public constructor(loginId: string) {
     super(`Threema pairing is in progress for loginId=${loginId}`);
     this.name = "PairingInProgressError";
+  }
+}
+
+/** Two processes must never use the same profile. The old one can hang in the kernel, for example with a broken disk. */
+export class WorkerStillRunningError extends Error {
+  public constructor() {
+    super("The process of your previous Threema session has not ended yet.");
+    this.name = "WorkerStillRunningError";
   }
 }
 
