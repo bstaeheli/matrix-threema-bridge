@@ -266,6 +266,7 @@ void test("a chat whose room cannot be looked up waits, and the other chats go o
     getIncomingText: () => router,
     eventStore,
     bridgeState: new InMemoryBridgeStateStore(),
+    changes: { add: async () => {}, delete: async () => {}, list: async () => [] },
     logger: pino({ level: "silent" }),
     notifyOwner: async () => {},
     homeserver: new HomeserverWatch({ ask: () => Promise.resolve("ok"), logger: pino({ level: "silent" }) }),

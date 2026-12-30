@@ -171,6 +171,31 @@ export const MIGRATIONS: readonly Migration[] = [
       // re-filed into the personal space across restarts instead of being recreated.
       await executor.run(`ALTER TABLE user_logins ADD COLUMN management_room_id TEXT`);
     }
+  },
+  {
+    version: 6,
+    name: "contact-changes-table",
+    async up(executor) {
+      // Reactions, edits and deletions by contacts that are not in Matrix yet (#169), so that they survive a
+      // restart. The new text of an edit is not stored.
+      await executor.run(
+        `CREATE TABLE IF NOT EXISTS contact_changes (
+          change_id TEXT PRIMARY KEY,
+          owner_matrix_user_id TEXT NOT NULL,
+          login_id TEXT NOT NULL,
+          threema_conversation_id TEXT NOT NULL,
+          threema_message_id TEXT NOT NULL,
+          sender_identity TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          emoji TEXT,
+          created_at TEXT NOT NULL
+        )`
+      );
+      await executor.run(
+        `CREATE INDEX IF NOT EXISTS contact_changes_login_idx
+         ON contact_changes (owner_matrix_user_id, login_id, created_at)`
+      );
+    }
   }
 ];
 

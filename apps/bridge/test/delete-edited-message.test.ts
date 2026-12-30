@@ -30,7 +30,7 @@ async function setup() {
   const failing = new Map<string, number>();
   /** Everything asked of the homeserver for the deletion, in order. */
   const calls: string[] = [];
-  const hs = { readFailures: 0, sendMs: 0, requests: 0 };
+  const hs = { readFailures: 0, readError: new Error("M_UNKNOWN"), sendMs: 0, requests: 0 };
   const targetOf = (event: Event) => (event.content["m.relates_to"] as { event_id?: string } | undefined)?.event_id;
   const send = (sender: string, content: Record<string, unknown>) => {
     const event_id = `$${timeline.length}/+:x`;
@@ -44,7 +44,7 @@ async function setup() {
       const [, room, target] = /^\/_matrix\/client\/v1\/rooms\/([^/]+)\/relations\/([^/]+)\/m\.replace$/.exec(path)!;
       assert.equal(decodeURIComponent(room!), ROOM);
       calls.push("read");
-      if (hs.readFailures-- > 0) throw new Error("M_UNKNOWN");
+      if (hs.readFailures-- > 0) throw hs.readError;
       const eventId = decodeURIComponent(target!);
       const edits = redacted.includes(eventId)
         ? []
@@ -84,7 +84,8 @@ async function setup() {
   });
   const edit = (newText: string, media?: { fileName: string }) =>
     router.routeIncomingEdit({ ...common, targetThreemaMessageId: "1", newText, ...(media && { media }) });
-  const remove = () => router.routeIncomingDelete({ ...common, targetThreemaMessageId: "1" });
+  const remove = (mayLeaveEdits = false) =>
+    router.routeIncomingDelete({ ...common, targetThreemaMessageId: "1", mayLeaveEdits });
   return { timeline, redacted, failing, calls, hs, send, warnings, router, edit, remove };
 }
 
@@ -121,13 +122,15 @@ void test("an edit that is still being sent when the deletion arrives is redacte
   assert.deepEqual([...t.redacted].sort(), ids(t).sort());
 });
 
-void test("a failed redaction is logged without content and does not stop the others", async () => {
+void test("a failed redaction does not stop the others; the original waits for a repeat, unless edits may stay", async () => {
   const t = await setup();
   await sendText(t);
   await t.edit("secret 1");
   await t.edit("secret 2");
-  t.failing.set(ids(t)[1]!, 2);
-  await t.remove();
+  t.failing.set(ids(t)[1]!, 4);
+  await assert.rejects(t.remove());
+  assert.deepEqual([t.redacted, t.warnings], [[ids(t)[2]], []]);
+  await t.remove(true);
   assert.deepEqual(t.redacted, [ids(t)[2], ids(t)[0]]);
   assert.equal(t.warnings.length, 1);
   assert.doesNotMatch(JSON.stringify(t.warnings), /secret/);
@@ -147,14 +150,33 @@ void test("a short error is repeated once, before the original is redacted", asy
   assert.deepEqual(t.warnings, []);
 });
 
-void test("the original is redacted even if its edits cannot be read", async () => {
+void test("if the edits cannot be read, the original waits for a repeat, unless edits may stay", async () => {
   const t = await setup();
   await sendText(t);
   await t.edit("secret 1");
+  t.hs.readFailures = 4;
+  await assert.rejects(t.remove());
+  assert.deepEqual([t.redacted, t.warnings], [[], []]);
+  await t.remove(true);
+  assert.deepEqual(t.redacted, [ids(t)[0]]);
+  assert.equal(t.warnings.length, 1);
+});
+
+void test("if the homeserver refuses to list the edits, the original is redacted at once", async () => {
+  const t = await setup();
+  await sendText(t);
   t.hs.readFailures = 2;
+  t.hs.readError = Object.assign(new Error("M_FORBIDDEN"), { errcode: "M_FORBIDDEN", statusCode: 403 });
   await t.remove();
   assert.deepEqual(t.redacted, [ids(t)[0]]);
   assert.equal(t.warnings.length, 1);
+});
+
+void test("a deletion fails if the original cannot be redacted", async () => {
+  const t = await setup();
+  await sendText(t);
+  t.failing.set(ids(t)[0]!, 4);
+  for (const mayLeaveEdits of [false, true]) await assert.rejects(t.remove(mayLeaveEdits), /M_UNKNOWN/);
 });
 
 void test("a message without edits is redacted as before, and nobody else's events are touched", async () => {

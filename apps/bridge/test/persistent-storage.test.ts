@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { PostgresBridgeDatabase } from "../src/storage/PostgresBridgeDatabase.js";
 import { SqlBridgeEventStore } from "../src/storage/SqlBridgeEventStore.js";
+import { SqlContactChangeStore, type ContactChange } from "../src/storage/SqlContactChangeStore.js";
 import { SqlPortalStore } from "../src/storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "../src/storage/SqlRemoteUserStore.js";
 import { SqlUserLoginStore } from "../src/storage/SqlUserLoginStore.js";
@@ -50,6 +51,7 @@ void test(
         dialect: "postgres",
         openDatabase: () => PostgresBridgeDatabase.connect({ connectionString, schema })
       });
+      await exerciseContactChanges(() => PostgresBridgeDatabase.connect({ connectionString, schema }));
     } finally {
       const cleanupDatabase = await PostgresBridgeDatabase.connect({ connectionString });
       await cleanupDatabase.run(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
@@ -58,6 +60,68 @@ void test(
     }
   }
 );
+
+void test("SQLite database keeps the changes by contacts that are not in Matrix yet", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "matrix-threema-bridge-changes-"));
+  try {
+    await exerciseContactChanges(() => SqliteBridgeDatabase.open(path.join(tempDir, "bridge.sqlite")));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+/** A new database, and one of v0.7.4 (schema version 5) with data. */
+async function exerciseContactChanges(openDatabase: () => Promise<PersistentTestDatabase>): Promise<void> {
+  const base = { ownerMatrixUserId: "@alice:localhost", loginId: "login-1", threemaMessageId: "18446744073709551615" };
+  const newer: ContactChange = {
+    ...base,
+    changeId: "a",
+    threemaConversationId: "group-ECHOECHO-0011223344556677",
+    senderIdentity: "ECHOECHO",
+    kind: "apply",
+    emoji: "👩‍🚀",
+    createdAt: new Date("2026-12-30T10:00:00.001Z")
+  };
+  const older: ContactChange = {
+    ...newer,
+    changeId: "b",
+    kind: "delete",
+    emoji: undefined,
+    createdAt: new Date("2026-12-30T10:00:00.000Z")
+  };
+  let database = await openDatabase();
+  await database.migrate();
+  for (const from of ["a new database", "version 5"]) {
+    if (from === "version 5") {
+      await database.run("DROP TABLE contact_changes");
+      await database.run("DELETE FROM schema_migrations WHERE version = 6");
+      await new SqlPortalStore({ executor: database }).createPortal({
+        ownerMatrixUserId: "@alice:localhost",
+        loginId: "login-1",
+        threemaConversationId: "contact-ECHOECHO",
+        matrixRoomId: "!before-v6:localhost",
+        conversationType: "direct"
+      });
+      await database.migrate();
+      const portal = await new SqlPortalStore({ executor: database }).getPortalByMatrixRoomId("!before-v6:localhost");
+      assert.equal(portal?.loginId, "login-1", "the data is still there");
+    }
+    const store = new SqlContactChangeStore({ executor: database });
+    await store.add(newer);
+    await store.add(older);
+    await store.add({ ...older, changeId: "c", loginId: "login-2" });
+    await database.close();
+
+    database = await openDatabase();
+    await database.migrate();
+    const reopened = new SqlContactChangeStore({ executor: database });
+    assert.deepEqual(await reopened.list("@alice:localhost", "login-1"), [older, newer], from);
+    await reopened.delete("b");
+    assert.deepEqual(await reopened.list("@alice:localhost", "login-1"), [newer]);
+    assert.deepEqual(await reopened.list("@bob:localhost", "login-1"), []);
+  }
+  await database.close();
+}
 
 void test("SQL user login store preserves explicit duplicate and missing-login errors", async () => {
   const database = await SqliteBridgeDatabase.open(":memory:");

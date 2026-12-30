@@ -35,6 +35,9 @@ export function describeError(err: unknown): { readonly err: unknown } | { reado
   return { err };
 }
 
+/** The message itself is the problem: it cannot be read from Threema or from Matrix. */
+export class MessageNotReadableError extends Error {}
+
 /** Worth another try later. The message never contains the token or the answer. */
 export class HomeserverUnavailableError extends Error {
   public constructor(

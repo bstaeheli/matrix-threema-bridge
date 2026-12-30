@@ -16,7 +16,7 @@ const V4_USER_LOGIN_COLUMNS = ["own_threema_identity", "space_room_id"] as const
 /** Column added to user_logins by the v5 `add-login-management-room` migration. */
 const V5_USER_LOGIN_COLUMNS = ["management_room_id"] as const;
 /** The full set of production migration versions currently expected after migrate(). */
-const ALL_VERSIONS = [1, 2, 3, 4, 5] as const;
+const ALL_VERSIONS = [1, 2, 3, 4, 5, 6] as const;
 
 async function columnNames(database: SqlExecutor, table: string): Promise<Set<string>> {
   const rows = await database.all<{ readonly name: string }>(`PRAGMA table_info(${table})`);
