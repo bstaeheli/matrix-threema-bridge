@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
+import type { HomeserverWatch } from "../matrix/HomeserverWatch.js";
 import { describeError, HomeserverUnavailableError, wasRefused } from "../matrix/homeserverErrors.js";
 
 const DEFAULT_RETRY_DELAY_MS = 1_000;
@@ -12,6 +13,7 @@ export interface OwnEventQueueOptions {
   readonly logger: Pick<Logger, "warn" | "error">;
   /** Shows the owner a text in the management room. */
   readonly notifyOwner: (ownerMatrixUserId: string, body: string) => Promise<void>;
+  readonly homeserver: Pick<HomeserverWatch, "isUp">;
   readonly retryDelayMs?: number;
   readonly maxAgeMs?: number;
 }
@@ -24,13 +26,15 @@ interface OwnerQueue {
   waiting: number;
   /** The last attempt failed. */
   failing: boolean;
+  /** Nothing is dropped for its age before this time, because the homeserver was away. */
+  keepUntil: number;
   dropped: number;
 }
 
 /**
- * Brings the reactions that owners make in the Threema app to Matrix, one after the other per owner. While the
- * homeserver is unavailable, one is repeated for a limited time: unlike messages, they cannot be found again later,
- * so they only exist in memory here (#125).
+ * Brings the reactions that owners make in the Threema app to Matrix, one after the other per owner. One that
+ * fails is repeated for a limited time, in which the time without the homeserver does not count. Unlike messages,
+ * they cannot be found again later, so they only exist in memory here (#125).
  */
 export class OwnEventQueue {
   readonly #options: OwnEventQueueOptions;
@@ -38,6 +42,8 @@ export class OwnEventQueue {
   readonly #maxAgeMs: number;
   readonly #owners = new Map<string, OwnerQueue>();
   readonly #stopping = new AbortController();
+  /** Number of events whose message is not in Matrix yet. */
+  #early = 0;
 
   public constructor(options: OwnEventQueueOptions) {
     this.#options = options;
@@ -48,7 +54,7 @@ export class OwnEventQueue {
   public add(ownerMatrixUserId: string, task: OwnEventTask): void {
     let queue = this.#owners.get(ownerMatrixUserId);
     if (queue === undefined) {
-      queue = { tail: Promise.resolve(), waiting: 0, failing: false, dropped: 0 };
+      queue = { tail: Promise.resolve(), waiting: 0, failing: false, keepUntil: 0, dropped: 0 };
       this.#owners.set(ownerMatrixUserId, queue);
     }
     if (queue.waiting >= MAX_WAITING) {
@@ -64,9 +70,20 @@ export class OwnEventQueue {
     });
   }
 
+  /** Like {@link add}, but only once `ready` is fulfilled. No other event waits for that. Rejects if `ready` does. */
+  public async addAfter(ready: Promise<void>, ownerMatrixUserId: string, task: OwnEventTask): Promise<void> {
+    this.#early++;
+    try {
+      await ready;
+    } finally {
+      this.#early--;
+    }
+    this.add(ownerMatrixUserId, task);
+  }
+
   /** For the shutdown: nothing is sent any more, and no pause is waited for. */
   public stop(): void {
-    const waiting = Array.from(this.#owners.values(), (queue) => queue.waiting).reduce((a, b) => a + b, 0);
+    const waiting = Array.from(this.#owners.values(), (queue) => queue.waiting).reduce((a, b) => a + b, this.#early);
     if (waiting > 0) this.#options.logger.warn({ waiting }, "Own Threema events are lost by the shutdown");
     this.#stopping.abort();
   }
@@ -85,12 +102,13 @@ export class OwnEventQueue {
           this.#options.logger.error({ err, ownerMatrixUserId }, "Matrix refused an own Threema event");
           return;
         }
+        if (!(await this.#options.homeserver.isUp())) queue.keepUntil = Date.now() + this.#maxAgeMs;
         if (signal.aborted) return;
         this.#options.logger.warn(
           { ...describeError(err), ownerMatrixUserId, attempt },
           "Own Threema event not in Matrix yet"
         );
-        const timeLeft = deadline - Date.now();
+        const timeLeft = Math.max(deadline, queue.keepUntil) - Date.now();
         // Checked after the attempt: an event that waited behind others for that long gets one too.
         if (timeLeft <= 0) {
           this.#drop(ownerMatrixUserId, queue, "it could not be sent for too long");

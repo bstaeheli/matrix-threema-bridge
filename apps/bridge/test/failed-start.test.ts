@@ -520,6 +520,25 @@ void test("unpairing ends a retry that read the login just before its deletion",
   assert.deepEqual(s.notices, []);
 });
 
+void test("the session starts again if the login cannot be deleted, unless it was already down for good", async (t) => {
+  const s = await setup(t, { alice: ["ready"] });
+  await s.manager.startStoredSessions();
+  const remove = t.mock.method(s.logins, "deleteUserLogin", () => Promise.reject(new Error("no database")));
+  const deps = { sessionManager: s.manager, reconnectSupervisor: s.supervisor };
+  await assert.rejects(unpairLogin("@alice:localhost", deps), /no database/);
+  await sleep(50);
+  assert.equal((await s.status("alice"))?.sessionStatus, "running");
+  assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, 1);
+
+  await s.manager.endSession("alice", "refused", false);
+  await assert.rejects(unpairLogin("@alice:localhost", deps), /no database/);
+  await sleep(50);
+  assert.equal(s.workers.alice!.length, 2);
+  remove.mock.restore();
+  assert.equal(await unpairLogin("@alice:localhost", deps), true);
+  assert.equal(s.workers.alice!.filter((worker) => worker.alive).length, 0);
+});
+
 for (const [name, start, unpairFails, forks, notices] of [
   ["works", "crash", undefined, 1, 0],
   ["fails, the login stays", "crash", "before the login is removed", 4, 1],

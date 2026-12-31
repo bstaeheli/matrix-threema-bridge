@@ -100,6 +100,9 @@ type OwnerRequest = [
   roomId?: string
 ];
 
+/** "invited": for the first time, and they never answered. "out": also if it cannot be told. */
+export type RoomEntry = "joined" | "invited" | "out";
+
 export interface DoublePuppetServiceOptions {
   readonly enabled: boolean;
   /** Identifies this bridge in the events that it sends as an owner. */
@@ -112,11 +115,8 @@ export interface DoublePuppetServiceOptions {
   readonly logger?: Logger;
   /** Sends a notice to the management room of the owner. A failure is only logged. */
   readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
-  /**
-   * True if the owner was invited to the room and never answered. False if they left it or were banned, also if
-   * they were invited again since then, and if it cannot be told. Fails if there is no answer.
-   */
-  readonly isFirstInvitation?: (ownerMatrixUserId: string, roomId: string) => Promise<boolean>;
+  /** Whether the owner is in the room. Fails if there is no answer. */
+  readonly getRoomEntry?: (ownerMatrixUserId: string, roomId: string) => Promise<RoomEntry>;
   /** Injectable for tests; defaults to global fetch. */
   readonly fetchImpl?: FetchLike;
 }
@@ -163,10 +163,12 @@ export class DoublePuppetService {
   readonly #uploaded = new WeakMap<BackfillMessageMedia, string>();
   /** Owners the homeserver lets the bridge act as. */
   readonly #accepted = new Set<string>();
+  /** Joins that are not over yet, by `<owner>|<room ID>`. They never reject. */
+  readonly #joins = new Map<string, Promise<unknown>>();
   /** Owners who know that the homeserver refuses it. */
   readonly #notified = new Set<string>();
   readonly #notifyOwner: DoublePuppetServiceOptions["notifyOwner"];
-  readonly #isFirstInvitation: DoublePuppetServiceOptions["isFirstInvitation"];
+  readonly #getRoomEntry: DoublePuppetServiceOptions["getRoomEntry"];
   /** When the latest read receipts were sent as an owner, by `<owner>|<event ID>`, oldest first. */
   readonly #sentReadReceipts = new Map<string, number>();
 
@@ -178,7 +180,7 @@ export class DoublePuppetService {
     this.#state = options.state;
     this.#logger = options.logger;
     this.#notifyOwner = options.notifyOwner;
-    this.#isFirstInvitation = options.isFirstInvitation;
+    this.#getRoomEntry = options.getRoomEntry;
     this.#fetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
   }
 
@@ -327,12 +329,13 @@ export class DoublePuppetService {
 
   /** Join a room as the owner (portal/space auto-join). Returns true when the join succeeded. */
   public async joinRoomAsOwner(ownerMatrixUserId: string, roomId: string): Promise<boolean> {
-    return (
-      (await this.#request(ownerMatrixUserId, "POST", "client", `/join/${encodeURIComponent(roomId)}`, {
-        kind: "json",
-        value: {}
-      })) !== undefined
-    );
+    const path = `/join/${encodeURIComponent(roomId)}`;
+    const join = this.#request(ownerMatrixUserId, "POST", "client", path, { kind: "json", value: {} });
+    const key = `${ownerMatrixUserId}|${roomId}`;
+    this.#joins.set(key, join);
+    const joined = (await join) !== undefined;
+    if (this.#joins.get(key) === join) this.#joins.delete(key);
+    return joined;
   }
 
   /**
@@ -478,11 +481,13 @@ export class DoublePuppetService {
    * Request as the owner against `/_matrix/{client,media}/v3`. Returns the response JSON, or undefined if the
    * homeserver does not let the owner do that (single-puppet fallback). Throws a {@link HomeserverRefusedError} if it
    * refused this very request, for example because it is too large, and a {@link HomeserverUnavailableError} otherwise.
-   * With a `roomId`, an owner who did not get into this room yet joins it first.
+   * With a `roomId`, it waits for the automatic join of this room, and an owner who did not get into the room yet
+   * joins it first.
    */
   async #sendMessage(...request: OwnerRequest): Promise<unknown> {
     const [ownerMatrixUserId, method, apiBase, path, body, roomId] = request;
     if (!this.#enabled) return undefined;
+    if (roomId !== undefined) await this.#joins.get(`${ownerMatrixUserId}|${roomId}`);
     if (!this.#accepted.has(ownerMatrixUserId)) {
       const state = await this.#check(ownerMatrixUserId);
       if (state === "no-answer") throw new HomeserverUnavailableError("it did not confirm the owner");
@@ -507,7 +512,7 @@ export class DoublePuppetService {
     if (!unauthorized && !wasRefused({ statusCode: status, errcode })) {
       throw new HomeserverUnavailableError(`status ${status} ${errcode ?? ""}`.trim(), retryAfterMs, status);
     }
-    if (status === 403 && roomId !== undefined && (await this.#joinIfNeverJoined(ownerMatrixUserId, roomId))) {
+    if (status === 403 && roomId !== undefined && (await this.#isInRoomNow(ownerMatrixUserId, roomId))) {
       return await this.#sendMessage(ownerMatrixUserId, method, apiBase, path, body); // without roomId: only once
     }
     // Status + errcode only — never echo headers or bodies (they could carry a token).
@@ -523,16 +528,17 @@ export class DoublePuppetService {
 
   /**
    * The automatic join after the room was created can fail or take a while, and the homeserver refuses everything
-   * until then. An owner who left the room, or was banned from it, must not be pulled back in.
+   * until then. An owner who left the room, or was banned from it, must not be pulled back in. One who is in the room
+   * may have got in after the refusal. They do not join again, as that would replace their name in this room.
    */
-  async #joinIfNeverJoined(ownerMatrixUserId: string, roomId: string): Promise<boolean> {
-    let isFirstInvitation: boolean | undefined;
+  async #isInRoomNow(ownerMatrixUserId: string, roomId: string): Promise<boolean> {
+    let entry: RoomEntry | undefined;
     try {
-      isFirstInvitation = await this.#isFirstInvitation?.(ownerMatrixUserId, roomId);
+      entry = await this.#getRoomEntry?.(ownerMatrixUserId, roomId);
     } catch (error) {
       throw new HomeserverUnavailableError(`membership of the owner unknown, ${describeError(error).errName}`);
     }
-    if (isFirstInvitation !== true) return false;
+    if (entry !== "invited") return entry === "joined";
     const path = `/join/${encodeURIComponent(roomId)}`;
     return (await this.#send(ownerMatrixUserId, "POST", "client", path, { kind: "json", value: {} })) !== undefined;
   }

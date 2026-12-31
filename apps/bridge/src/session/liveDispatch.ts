@@ -104,8 +104,8 @@ export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
-  contactMessages: Pick<ContactMessageDelivery, "deliver" | "deliverChange" | "catchUp" | "afterMessage">;
-  ownEvents: Pick<OwnEventQueue, "add">;
+  contactMessages: Pick<ContactMessageDelivery, "deliver" | "deliverChange" | "afterMessage">;
+  ownEvents: Pick<OwnEventQueue, "addAfter">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
   onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
@@ -176,18 +176,30 @@ export function createClientFactory(deps: {
                 { loginId: login.loginId, tag: reaction.conversationTag, action: reaction.action },
                 "Mirroring own Threema reaction to Matrix as owner"
               );
-              ownEvents.add(login.ownerMatrixUserId, async () => {
-                await contactMessages.catchUp(login, reaction.conversationTag);
-                await getIncomingText().routeOwnReaction({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaConversationId: reaction.conversationTag,
-                  senderThreemaIdentity: reaction.senderIdentity,
-                  targetThreemaMessageId: reaction.targetMessageId,
-                  emoji: reaction.emoji,
-                  action: reaction.action
+              const messageHere = contactMessages.afterMessage(
+                login,
+                reaction.targetMessageId,
+                () => Promise.resolve(),
+                Infinity
+              );
+              ownEvents
+                .addAfter(messageHere, login.ownerMatrixUserId, () =>
+                  getIncomingText().routeOwnReaction({
+                    ownerMatrixUserId: login.ownerMatrixUserId,
+                    loginId: login.loginId,
+                    threemaConversationId: reaction.conversationTag,
+                    senderThreemaIdentity: reaction.senderIdentity,
+                    targetThreemaMessageId: reaction.targetMessageId,
+                    emoji: reaction.emoji,
+                    action: reaction.action
+                  })
+                )
+                .catch((error) => {
+                  logger.error(
+                    { err: error, login: login.loginId, messageId: reaction.targetMessageId },
+                    "Own Threema reaction dropped; it stays missing in Matrix"
+                  );
                 });
-              });
             }
           : undefined,
       onOwnReadReceipt:

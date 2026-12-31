@@ -64,6 +64,7 @@ async function setup() {
   const intent = {
     ensureRegistered: async () => {},
     join: async () => {},
+    sendStateEvent: async () => {},
     sendEvent: async (_room: string, _type: string, content: Record<string, unknown>) => {
       await new Promise((resolve) => setTimeout(resolve, hs.sendMs));
       return send(GHOST, content);

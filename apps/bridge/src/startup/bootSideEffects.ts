@@ -4,6 +4,7 @@ import { BOT_AVATAR_CONTENT_TYPE, BOT_AVATAR_FILENAME, BOT_AVATAR_PNG, BOT_DISPL
 import type { MembershipCache } from "../matrix/MatrixAppServiceBridgeServer.js";
 import type { BridgeInstance } from "../matrix/createDeferredIntentProvider.js";
 import type { createDeferredIntentProvider } from "../matrix/createDeferredIntentProvider.js";
+import { responseOf } from "../matrix/homeserverErrors.js";
 
 type IntentProvider = ReturnType<typeof createDeferredIntentProvider>;
 
@@ -57,12 +58,14 @@ export async function ensureBotProfile(args: {
     // Read the current profile so we only write what's missing/changed. A
     // homeserver returns 404 when the bot has no profile row yet (fresh
     // install — the common case): treat that as an empty profile and fall
-    // through to set both fields, rather than aborting the whole step.
+    // through to set both fields, rather than aborting the whole step. A 404 without a Matrix error code is
+    // from a proxy, and the bot may have a picture that was set by hand.
     let currentProfile: { readonly displayname?: string; readonly avatar_url?: string } = {};
     try {
       currentProfile = await botIntent.getProfileInfo();
     } catch (error) {
-      if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
+      const { status, errcode } = responseOf(error);
+      if (status !== 404 || errcode === undefined) throw error;
     }
 
     if (currentProfile.displayname !== desiredDisplayName) {

@@ -214,8 +214,16 @@ export class MatrixAppServiceRuntime {
     }
 
     // Looks unencrypted: join, then double-check (encryption may have been enabled post-invite).
-    await mgmt.joinRoom(params.roomId).catch(() => {});
-    if (await mgmt.isRoomEncrypted(params.roomId)) {
+    let isEncrypted: boolean;
+    try {
+      await mgmt.joinRoom(params.roomId);
+      isEncrypted = await mgmt.isRoomEncrypted(params.roomId);
+    } catch (err) {
+      const text = "Could not find out whether a room is encrypted; not using it as the management room";
+      this.#logger?.warn({ err: toError(err), roomId: params.roomId }, text);
+      isEncrypted = true;
+    }
+    if (isEncrypted) {
       await mgmt.leaveRoom(params.roomId).catch(() => {});
       await mgmt.ensureManagementRoom({ ownerMatrixUserId: params.inviter });
       return;
@@ -237,6 +245,10 @@ export class MatrixAppServiceRuntime {
     if (mgmt === undefined) return;
 
     const members = await mgmt.getJoinedMembers(params.roomId).catch(() => [] as readonly string[]);
+    if (!members.includes(this.#botUserId)) {
+      this.#logger?.warn(params, "Not leaving an encrypted room: its members cannot be read, or the bot is not in it");
+      return; // it can be a former portal
+    }
     // A former portal carries ghost members; do not disturb it.
     if (members.some((member) => this.#isGhostUser(member))) return;
     if (await mgmt.encryptsNewRooms()) return;
@@ -840,6 +852,8 @@ export interface MatrixAppServiceIntent {
   getJoinedRooms?(): Promise<readonly string[]>;
   uploadContent?(data: string | Buffer, options: MatrixUploadContentOptions): Promise<{ readonly content_uri: string }>;
   register?(): Promise<void>;
+  /** Registers the user unless that is known to be done. */
+  ensureRegistered?(): Promise<void>;
   setDisplayName?(displayName: string): Promise<void>;
   setAvatarUrl?(url: string): Promise<void>;
   getProfileInfo?(): Promise<{ readonly displayname?: string; readonly avatar_url?: string }>;
@@ -964,7 +978,13 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   /** By portal: the creation that got no answer, so its room may exist. */
   readonly #unansweredCreations = new Map<
     string,
-    { readonly ghostMatrixUserId: string; readonly id: string; readonly at: number }
+    {
+      readonly ghostMatrixUserId: string;
+      readonly id: string;
+      readonly at: number;
+      /** Since when the homeserver answers the search, but one of the rooms cannot be read. */
+      unreadableSince?: number | undefined;
+    }
   >();
 
   public constructor(options: {
@@ -1032,17 +1052,24 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   ): Promise<string> {
     const unanswered = this.#unansweredCreations.get(portalKey);
     if (unanswered !== undefined) {
-      const existing = await this.#findCreatedRoom(unanswered.ghostMatrixUserId, unanswered.id);
-      if (existing === undefined && Date.now() - unanswered.at < CREATION_MAY_RUN_MS) {
+      const { unreadableSince = Date.now() } = unanswered;
+      unanswered.unreadableSince = undefined;
+      const { roomId, failure } = await this.#findCreatedRoom(unanswered.ghostMatrixUserId, unanswered.id);
+      if (failure !== undefined) {
+        // Usually soon over. But a room that can never be read must not hold up the chat for ever.
+        unanswered.unreadableSince = unreadableSince;
+        if (Date.now() - unreadableSince < CREATION_MAY_RUN_MS) throw failure.err;
+      } else if (roomId === undefined && Date.now() - unanswered.at < CREATION_MAY_RUN_MS) {
         throw new Error("The homeserver may still be creating the room");
       }
       this.#unansweredCreations.delete(portalKey);
-      if (existing !== undefined) return existing;
+      if (roomId !== undefined) return roomId;
     }
     const ghostIntent = this.#intents.getIntent(ghostMatrixUserId);
     if (ghostIntent.createRoom === undefined) {
       throw new Error("Matrix AppService intent does not support room creation");
     }
+    await ghostIntent.ensureRegistered?.(); // if this fails, no room was asked for
     const id = randomUUID();
     try {
       const room = await ghostIntent.createRoom({ ...options, creation_content: { [CREATION_ID_CONTENT_KEY]: id } });
@@ -1055,7 +1082,11 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     }
   }
 
-  async #findCreatedRoom(ghostMatrixUserId: string, id: string): Promise<string | undefined> {
+  /** `failure`: not found, but not every room could be read. Rejects if the homeserver does not list the rooms. */
+  async #findCreatedRoom(
+    ghostMatrixUserId: string,
+    id: string
+  ): Promise<{ readonly roomId?: string; readonly failure?: { readonly err: unknown } }> {
     const intent = this.#intents.getIntent(ghostMatrixUserId);
     let failure: { readonly err: unknown } | undefined;
     for (const roomId of (await intent.getJoinedRooms?.()) ?? []) {
@@ -1068,10 +1099,9 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
       }
       if (creation?.[CREATION_ID_CONTENT_KEY] !== id) continue;
       // The homeserver sends the invitations last. Without them, it is not finished, or it broke off.
-      return (await intent.getRoomMembership?.(roomId, this.#botMatrixUserId)) === undefined ? undefined : roomId;
+      return (await intent.getRoomMembership?.(roomId, this.#botMatrixUserId)) === undefined ? {} : { roomId };
     }
-    if (failure !== undefined) throw failure.err;
-    return undefined;
+    return failure === undefined ? {} : { failure };
   }
 
   public async setRoomAvatar(
@@ -1103,9 +1133,10 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     await intent.setRoomAvatar(roomId, "", { [ROOM_AVATAR_SHA256_CONTENT_KEY]: "" });
   }
 
+  /** Fails if the homeserver does not answer. */
   public async getRoomAvatarHash(roomId: string, ghostMatrixUserId: string): Promise<string | undefined> {
     const intent = this.#intents.getIntent(ghostMatrixUserId);
-    const content = await intent.getRoomAvatarContent?.(roomId).catch(() => undefined);
+    const content = await intent.getRoomAvatarContent?.(roomId);
     const hash = content?.[ROOM_AVATAR_SHA256_CONTENT_KEY];
     return typeof hash === "string" ? hash : undefined;
   }
@@ -1509,11 +1540,14 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     return room.room_id;
   }
 
-  /** True if the room carries an m.room.encryption state event (i.e. the bot cannot operate in it). */
+  /**
+   * True if the room carries an m.room.encryption state event (i.e. the bot cannot operate in it). Fails if the
+   * homeserver does not answer.
+   */
   public async isRoomEncrypted(roomId: string): Promise<boolean> {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
     if (intent.getRoomStateContent === undefined) return false;
-    const content = await intent.getRoomStateContent(roomId, "m.room.encryption", "").catch(() => undefined);
+    const content = await intent.getRoomStateContent(roomId, "m.room.encryption", "");
     return content !== undefined;
   }
 
@@ -1527,12 +1561,12 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
     evenIfEncrypted = false
   ): Promise<boolean> {
     const intent = this.#intents.getIntent(this.#botMatrixUserId);
-    if (!evenIfEncrypted && (await this.isRoomEncrypted(roomId))) return false;
     // Fails if the homeserver is away, so that the caller does not replace a good room.
     const botMembership = await intent.getRoomMembership?.(roomId, this.#botMatrixUserId);
     if (botMembership !== "join") return false;
     const ownerMembership = await intent.getRoomMembership?.(roomId, ownerMatrixUserId);
-    return ownerMembership === "join" || ownerMembership === "invite";
+    if (ownerMembership !== "join" && ownerMembership !== "invite") return false;
+    return evenIfEncrypted || !(await this.isRoomEncrypted(roomId));
   }
 
   /** Asks with an empty room, as the homeserver tells it nowhere, and has no way to leave a room out of that. */

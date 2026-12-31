@@ -1,8 +1,17 @@
 import type { Bridge, Intent } from "matrix-appservice-bridge";
+import type { RoomEntry } from "./DoublePuppet.js";
 import { responseOf, wasRefused } from "./homeserverErrors.js";
 
 // BridgeInstance is the resolved return type of runMatrixAppServiceBridge.
 export type BridgeInstance = Bridge;
+
+/** Whatever the homeserver answers, the room is replaced like after any other 403. */
+function cannotJoin(reason: unknown): Error {
+  return Object.assign(new Error("The user cannot join the room", { cause: reason }), {
+    errcode: "M_FORBIDDEN",
+    statusCode: 403
+  });
+}
 
 /**
  * If joining fails, the library throws an error without the reason. Join once more to learn it: a room that
@@ -12,17 +21,26 @@ async function withJoinReason<T>(intent: Intent, roomId: string, action: () => P
   try {
     return await action();
   } catch (err) {
-    if (responseOf(err).errcode !== undefined) throw err;
+    if (responseOf(err).errcode !== undefined) throw wasRefused(err) ? cannotJoin(err) : err;
     try {
       await intent.botSdkIntent.underlyingClient.joinRoom(roomId);
     } catch (reason) {
-      if (!wasRefused(reason)) throw reason;
-      throw Object.assign(new Error("The user cannot join the room", { cause: reason }), {
-        errcode: "M_FORBIDDEN",
-        statusCode: 403
-      });
+      throw wasRefused(reason) ? cannotJoin(reason) : reason;
     }
     throw err; // joined now, so the next attempt can work
+  }
+}
+
+/**
+ * After any failure, the library looks at the power of the user, and may then complain about that, also if the
+ * homeserver did not answer. So send the state once more without it to learn the reason.
+ */
+async function sendState(intent: Intent, roomId: string, type: string, content: object): Promise<void> {
+  try {
+    await intent.sendStateEvent(roomId, type, "", content as Record<string, unknown>);
+  } catch (err) {
+    if (responseOf(err).errcode !== undefined) throw err;
+    await intent.botSdkIntent.underlyingClient.sendStateEvent(roomId, type, "", content);
   }
 }
 
@@ -40,19 +58,28 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           if (transactionId === undefined) return await intent.sendEvent(roomId, eventType, content);
           // The library always makes up a transaction ID of its own, so send this one directly.
           await withJoinReason(intent, roomId, () => intent.join(roomId));
+          const path = [roomId, "send", eventType, transactionId].map(encodeURIComponent).join("/");
+          const { underlyingClient } = intent.botSdkIntent;
+          const send = async () =>
+            (await underlyingClient.doRequest("PUT", `/_matrix/client/v3/rooms/${path}`, null, content)) as {
+              event_id: string;
+            };
           try {
-            const path = [roomId, "send", eventType, transactionId].map(encodeURIComponent).join("/");
-            return (await intent.botSdkIntent.underlyingClient.doRequest(
-              "PUT",
-              `/_matrix/client/v3/rooms/${path}`,
-              null,
-              content
-            )) as { event_id: string };
+            return await send();
           } catch (err) {
-            // Refused, so nothing was sent. The library joins the room again before it repeats the send.
             if ((err as { errcode?: string }).errcode !== "M_FORBIDDEN") throw err;
-            return await withJoinReason(intent, roomId, () => intent.sendEvent(roomId, eventType, content));
           }
+          // Refused, so nothing was sent. The user may have been removed from the room without the library knowing.
+          await withJoinReason(intent, roomId, async () => {
+            try {
+              await underlyingClient.joinRoom(roomId);
+            } catch (err) {
+              if (!wasRefused(err)) throw err;
+              await bridgeInstance.getIntent().invite(roomId, intent.userId);
+              await underlyingClient.joinRoom(roomId);
+            }
+          });
+          return await send();
         },
         async getJoinedRooms() {
           await intent.ensureRegistered();
@@ -96,6 +123,9 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           // user/profile row, which makes later profile writes fail.
           await intent.ensureRegistered(true);
         },
+        async ensureRegistered() {
+          await intent.ensureRegistered();
+        },
         async setDisplayName(displayName: string) {
           await intent.ensureRegistered();
           await intent.setDisplayName(displayName);
@@ -110,21 +140,22 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
         },
         async setRoomName(roomId: string, name: string) {
           await intent.ensureRegistered();
-          await intent.sendStateEvent(roomId, "m.room.name", "", { name });
+          await sendState(intent, roomId, "m.room.name", { name });
         },
         async setRoomAvatar(roomId: string, avatarUrl: string, extraContent?: Readonly<Record<string, unknown>>) {
           await intent.ensureRegistered();
-          // sendStateEvent instead of intent.setRoomAvatar so extraContent (avatar hash) survives.
+          // sendState instead of intent.setRoomAvatar so extraContent (avatar hash) survives.
           // An empty avatarUrl removes the avatar: per spec the url key is omitted then.
           const content = avatarUrl === "" ? { ...extraContent } : { url: avatarUrl, ...extraContent };
-          await intent.sendStateEvent(roomId, "m.room.avatar", "", content);
+          await sendState(intent, roomId, "m.room.avatar", content);
         },
         async getRoomAvatarContent(roomId: string) {
           await intent.ensureRegistered();
           try {
             return (await intent.botSdkIntent.underlyingClient.getRoomStateEvent(roomId, "m.room.avatar", "")) as
               Record<string, unknown> | undefined;
-          } catch {
+          } catch (err) {
+            if (!wasRefused(err)) throw err;
             return undefined; // no avatar set yet
           }
         },
@@ -157,7 +188,7 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
         },
         async join(roomIdOrAlias: string) {
           await intent.ensureRegistered();
-          await intent.join(roomIdOrAlias);
+          await withJoinReason(intent, roomIdOrAlias, () => intent.join(roomIdOrAlias));
         },
         async leave(roomId: string) {
           await intent.ensureRegistered();
@@ -182,10 +213,10 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
           }
         },
         /**
-         * True if the user was invited to the room and nothing happened since then: the invitation replaced no
-         * other membership. Fails if there is no answer; false if it cannot be told for another reason.
+         * "invited" only if nothing happened since then: the invitation replaced no other membership. Fails if there
+         * is no answer; "out" if it cannot be told for another reason.
          */
-        async isFirstInvitation(roomId: string, userId: string): Promise<boolean> {
+        async getRoomEntry(roomId: string, userId: string): Promise<RoomEntry> {
           await intent.ensureRegistered();
           try {
             // The room can be so new that this user is not in it yet either.
@@ -199,14 +230,15 @@ export function createDeferredIntentProvider(getBridge: () => BridgeInstance | u
               readonly content?: { readonly membership?: unknown };
               readonly unsigned?: { readonly replaces_state?: unknown; readonly prev_content?: unknown };
             };
-            return (
+            if (content?.membership === "join") return "joined";
+            const isFirstInvitation =
               content?.membership === "invite" &&
               unsigned !== undefined &&
               unsigned.replaces_state === undefined &&
-              unsigned.prev_content === undefined
-            );
+              unsigned.prev_content === undefined;
+            return isFirstInvitation ? "invited" : "out";
           } catch (err) {
-            if (wasRefused(err)) return false;
+            if (wasRefused(err)) return "out";
             throw err;
           }
         },

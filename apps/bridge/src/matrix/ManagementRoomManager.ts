@@ -102,7 +102,7 @@ export class ManagementRoomManager {
     const roomId = await this.#rooms.createManagementRoom({ name: this.#roomName, ownerMatrixUserId });
     await this.#logins.setManagementRoomId(loginId, roomId);
     await this.#messenger.sendNotice(roomId, this.#welcomeText).catch(() => {});
-    if ((await this.#rooms.isRoomEncrypted(roomId)) && (await this.encryptsNewRooms())) {
+    if ((await this.#rooms.isRoomEncrypted(roomId).catch(() => false)) && (await this.encryptsNewRooms())) {
       const notice =
         "Your homeserver encrypts all new rooms by itself, also this one. So the bridge cannot read what you write " +
         "here, and commands do not work. Please tell the administrator of your homeserver to turn this off and then " +

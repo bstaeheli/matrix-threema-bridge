@@ -36,6 +36,7 @@ class FakeHomeserver {
   /** Paths of sends that are always refused. */
   public refused: RegExp | undefined;
   public joinsDown = false;
+  public registeringDown = false;
   public joinIsCached = false;
   public sendOutcomes: ("lost" | "forbidden")[] = [];
   public joinedRoomsDown = false;
@@ -56,10 +57,15 @@ class FakeHomeserver {
   #intent(userId: string) {
     return {
       userId,
-      ensureRegistered: async () => {},
+      ensureRegistered: async () => {
+        if (this.registeringDown) throw noAnswer();
+      },
       // The library hides why a join failed. Its cache does not know rooms from before the last restart.
       join: async (roomId: string) => {
         if (!this.joinIsCached && (this.joinsDown || this.deleted.has(roomId))) throw new Error("Failed to join room");
+      },
+      invite: async (roomId: string) => {
+        if (this.deleted.has(roomId)) throw notFound();
       },
       uploadContent: async () => `mxc://localhost/${++this.uploads}`,
       createRoom: async ({ options }: { options: { invite: string[]; creation_content: Record<string, unknown> } }) => {
@@ -172,7 +178,7 @@ void test("other messages and senders get transaction IDs of their own, media to
   assert.equal(hs.librarySends.length, 1, "without an ID the library sends as before");
 });
 
-void test("a ghost that is not in its room any more joins again through the library", async () => {
+void test("a ghost that is not in its room any more joins again, and the same request is repeated", async () => {
   const hs = new FakeHomeserver();
   const rooms = hs.roomService();
   hs.sendOutcomes = ["forbidden"];
@@ -182,7 +188,8 @@ void test("a ghost that is not in its room any more joins again through the libr
     text: "a",
     transactionId: "t"
   });
-  assert.equal(sent.matrixEventId, "$library");
+  assert.equal(sent.matrixEventId, "$event-1");
+  assert.deepEqual(hs.librarySends, [], "the library would use a transaction ID of its own");
 });
 
 void test("a new contact gets one room, even if the answer to its creation is lost", async () => {
@@ -256,6 +263,29 @@ void test("a room is not created again if the state of any room cannot be read",
   t.mock.timers.tick(3 * 60_000);
   await assert.rejects(router.routeIncomingText(text), /M_UNKNOWN/);
   assert.equal(hs.rooms.size, 3);
+});
+
+void test("a chat does not wait for ever for a room that can never be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const hs = new FakeHomeserver();
+  hs.brokenRoom = "!broken:localhost";
+  hs.rooms.set(hs.brokenRoom, { creation: {}, members: new Set() });
+  const { router } = hs.router();
+  hs.createOutcomes = ["down"];
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  const search = async (error: RegExp) => {
+    await assert.rejects(router.routeIncomingText(text), error);
+    t.mock.timers.tick(60_000);
+  };
+  t.mock.timers.tick(3 * 60_000);
+  await search(/M_UNKNOWN/);
+  hs.joinedRoomsDown = true;
+  await search(/Timeout/);
+  hs.joinedRoomsDown = false;
+  await search(/M_UNKNOWN/); // the time starts again after an outage
+  await search(/M_UNKNOWN/);
+  assert.equal(hs.rooms.size, 1);
+  assert.equal((await router.routeIncomingText(text))?.portal.matrixRoomId, "!room-2:localhost");
 });
 
 void test("a chat whose room cannot be looked up waits, and the other chats go on", async (t) => {
@@ -338,6 +368,16 @@ void test("without a connection there is no room to wait for", async () => {
   const { router } = hs.router();
   hs.createOutcomes = ["unreachable"];
   await assert.rejects(router.routeIncomingText(text), AggregateError);
+  assert.ok(await router.routeIncomingText(text));
+  assert.equal(hs.rooms.size, 1);
+});
+
+void test("a room that was not asked for is not waited for", async () => {
+  const hs = new FakeHomeserver();
+  const { router } = hs.router();
+  hs.registeringDown = true;
+  await assert.rejects(router.routeIncomingText(text), /Timeout/);
+  hs.registeringDown = false;
   assert.ok(await router.routeIncomingText(text));
   assert.equal(hs.rooms.size, 1);
 });
@@ -433,4 +473,22 @@ void test("a message that is always refused replaces the room once, whatever arr
     await router.routeIncomingText({ ...text, threemaMessageId: `good-${i}` });
   }
   assert.equal(hs.rooms.size, 2);
+});
+
+void test("the bridge can tell a refusal from a missing answer when it changes a group", async () => {
+  const hs = new FakeHomeserver();
+  const rooms = hs.roomService();
+  const ghost = "@threema_echoecho:localhost";
+  hs.rooms.set("!r:localhost", { creation: {}, members: new Set() });
+  const hash = () => rooms.getRoomAvatarHash("!r:localhost", ghost);
+  hs.stateError = Object.assign(new Error("M_NOT_FOUND"), { errcode: "M_NOT_FOUND", statusCode: 404 });
+  assert.equal(await hash(), undefined);
+  hs.stateError = noAnswer();
+  await assert.rejects(hash(), /Timeout/);
+
+  const join = () => rooms.inviteGhostToRoom("!r:localhost", ghost);
+  hs.deleted.add("!r:localhost");
+  await assert.rejects(join(), { errcode: "M_FORBIDDEN" });
+  hs.joinsDown = true;
+  await assert.rejects(join(), /Timeout/);
 });

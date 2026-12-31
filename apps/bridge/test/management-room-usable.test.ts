@@ -21,13 +21,14 @@ function roomService(readState: (type: string, key: string) => unknown, left: st
   return new MatrixAppServiceRoomService({ intents, botMatrixUserId: bot });
 }
 
-const matrixError = (errcode: string) => Object.assign(new Error(errcode), { errcode });
+const matrixError = (errcode: string) => Object.assign(new Error(errcode), { errcode, statusCode: 404 });
 
 void test("a management room is not given up because the homeserver is away", async () => {
   const away = roomService(() => {
     throw new Error("connect ECONNREFUSED");
   });
   await assert.rejects(away.isManagementRoomUsable("!mgmt:localhost", "@alice:localhost"), /not reachable/);
+  await assert.rejects(away.isRoomEncrypted("!mgmt:localhost"), "the caller must know that this is not known");
 });
 
 void test("a management room is not usable if the bot or the owner is not in it", async () => {
@@ -53,7 +54,7 @@ void test("an empty room, which the bot leaves again, shows whether the homeserv
   const encrypting = roomService(() => ({ algorithm: "m.megolm.v1.aes-sha2" }), left);
   assert.equal(await encrypting.encryptsNewRooms(), true);
   const plain = roomService(() => {
-    throw Object.assign(matrixError("M_NOT_FOUND"), { statusCode: 404 });
+    throw matrixError("M_NOT_FOUND");
   }, left);
   assert.equal(await plain.encryptsNewRooms(), false);
   const away = roomService(() => {

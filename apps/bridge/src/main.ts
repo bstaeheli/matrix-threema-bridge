@@ -161,8 +161,8 @@ async function main(): Promise<void> {
       state: bridgeStateStore,
       logger,
       notifyOwner,
-      isFirstInvitation: (ownerMatrixUserId, roomId) =>
-        deferredIntentProvider.getIntent(botUserId).isFirstInvitation(roomId, ownerMatrixUserId)
+      getRoomEntry: (ownerMatrixUserId, roomId) =>
+        deferredIntentProvider.getIntent(botUserId).getRoomEntry(roomId, ownerMatrixUserId)
     });
     void doublePuppet.removeStoredTokens();
 
@@ -181,6 +181,11 @@ async function main(): Promise<void> {
     // closure (used only at runtime); assigned right after sessionManager.
     let reconnectSupervisor: ReconnectSupervisor;
 
+    const homeserver = new HomeserverWatch({
+      ask: () => askHomeserver(config.homeserver.address, registration.getAppServiceToken() ?? ""),
+      logger
+    });
+
     const contactMessages = new ContactMessageDelivery({
       getIncomingText: () => incomingText,
       eventStore,
@@ -189,10 +194,7 @@ async function main(): Promise<void> {
       sendsOwnMessages: config.double_puppet.enabled,
       logger,
       notifyOwner,
-      homeserver: new HomeserverWatch({
-        ask: () => askHomeserver(config.homeserver.address, registration.getAppServiceToken() ?? ""),
-        logger
-      })
+      homeserver
     });
 
     const unsentMessages = new UnsentMessageReporter({
@@ -203,7 +205,7 @@ async function main(): Promise<void> {
       logger
     });
 
-    const ownEvents = new OwnEventQueue({ logger, notifyOwner });
+    const ownEvents = new OwnEventQueue({ logger, notifyOwner, homeserver });
 
     const onSessionRefused = (target: ReconnectTarget, refusal: SessionRefusal): void => {
       void endRefusedSession({
