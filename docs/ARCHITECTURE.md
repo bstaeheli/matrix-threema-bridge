@@ -218,28 +218,48 @@ it forks the compiled `dist/worker/worker.js`.
   tries again. If the homeserver is away, sending the message is repeated for about an hour. The same
   applies if the profile cannot be used: the key storage password is wrong, or the key storage is damaged
   or missing. The status stays `paired`, because the bridge administrator may be able to correct that.
-- **Unsent messages** (`apps/bridge/src/session/unsentMessages.ts`, #164): Threema Desktop saves an outgoing message
-  in its database, but the queue that sends it is only in memory. So a message that is still queued when a worker ends
-  is never sent. After each session start, the bridge names such messages (`sentAt` is empty) in one notice per chat.
-  - It does not send them again. The notice does not claim that they are lost either, as the worker can also end
-    between the confirmation and saving it.
-  - Only messages from before this session start, or given up in this session (see "Messages that fail" below), which
-    come from Matrix (they have a `matrix-to-threema` row in `events`). Messages that the user wrote on the phone have no
-    `sentAt` either until the phone reports it.
-  - A message that was delivered or read counts as sent. The confirmation can be in the backlog of the reflection queue,
-    so the bridge waits for that first, but not longer than 45 s.
-  - The notice has the time and a link to each message, but not its text, which the user may have deleted meanwhile.
-    Messages older than 7 days are only counted in the log.
-  - `reported_unsent_messages` in `bridge_state` has the IDs of the messages that are done. A notice is done once the
-    homeserver has it. If that fails, the bridge tries again after 30 s, later up to every 5 min, with the same
-    transaction ID. If the room refuses the notice, the next session tries again.
-  - Nothing waits for this, neither new messages nor a stop.
-  - The runtime refuses edits and reactions of such a message. It sends a deletion, as some members of a group may have
-    the message. It never uses upstream's own deletion: that one fails without `sentAt`, and keeps the chat locked until
-    Threema has confirmed it.
-  - Reactions, read marks, edits and deletions that were still queued are lost without a notice. So is a message that
-    the worker does not have yet when the bridge ends, for example because its file is still being loaded: the row in
-    `events` has neither the room nor the kind of the event, so it does not tell what is missing.
+- **Unsent messages** (`apps/bridge/src/session/unsentMessages.ts`, #164, #168): Threema Desktop saves an outgoing
+  message in its database, but the queue that sends it is only in memory. So after each session start, the bridge sends
+  the messages again that Threema has not confirmed (`sentAt` is empty).
+  - Only messages from before this session start that come from Matrix (they have a `matrix-to-threema` row in `events`).
+    Messages that the user wrote on the phone have no `sentAt` either until the phone reports it. A message that was
+    delivered or read counts as sent.
+  - They keep their message ID, as they may have arrived: the worker can end between the confirmation and saving it, or
+    only some members of a group got the message. Threema's apps drop a message whose ID they already have.
+  - The bridge reads each event and its edits from the homeserver first. If the message was deleted, it sends the
+    deletion instead. If it was edited, it sends the newest text, then the edit for those who have the old one.
+  - Only `M_NOT_FOUND` and `M_FORBIDDEN` mean that the homeserver does not have the event. After everything else, such as
+    a 404 of a proxy, the message is held back: nothing is sent unchecked. The bridge asks again every 30 s, and as soon
+    as a new message waits. An edit that comes meanwhile is kept in the worker. If there is still no answer when the
+    message is 24 h old, it gets the notice below, even if it was deleted.
+  - The worker queues the old messages once the backlog of the reflection queue is processed, as it can contain the
+    confirmation, but after 45 s at the latest. They go out in the order in which they were saved.
+  - New messages wait behind them in the worker, but not longer than 3 s after a login. They are saved before they
+    wait, so a stop or a crash does not lose them.
+  - Not sent again: messages older than 24 h, those whose event the homeserver does not have (any more), those that a
+    session gave up (see "Messages that fail" below), and those that three sessions tried to send. An attempt counts only
+    with a login at Threema, and is saved (`unsent_attempts` in `bridge_state`) before the message goes out, in case it is
+    what ends the worker. The worker waits up to 5 s until that is saved, but if it fails once, not again in this session.
+  - If the chat has another room since then (`reset-portal`, or its room was encrypted), its unsent messages are not sent
+    again either: the bridge does not know in which room their events are.
+  - One notice per chat names these messages, with the time and a link, but not their text, which the user may have
+    deleted meanwhile. The link is missing for messages from an earlier room of the chat. More than 50 get another
+    notice. Messages older than 7 days are only counted in the log.
+  - A notice is saved (`unsent_notices` in `bridge_state`) before it is sent, and repeated unchanged with the same
+    transaction ID until the homeserver has it, also after a restart: after 30 s, later up to every 5 min. If the chat
+    refuses it or has no room any more, it goes to the management room. After that, `reported_unsent_messages` has the
+    IDs of its messages, which are never sent again. An ID is dropped once Threema does not list the message as unsent
+    any more, but not while some chat or message cannot be read.
+  - The runtime refuses edits and reactions of a message that is not sent again (`MessageNotSentError`, no error in the
+    log). The answer fits the notice, but only the session that gave up a message knows that nothing was sent. After a
+    restart, the answer is that it may not have arrived.
+  - It sends a deletion, as some members of a group may have the message. It never uses upstream's own deletion: that one
+    fails without `sentAt`, and keeps the chat locked until Threema has confirmed it.
+  - Known limits: reactions, read marks, edits and deletions that were still queued are lost without a notice. So is a
+    message that the worker does not have yet when the bridge ends, for example because its file is still being loaded,
+    or that is saved in Threema but whose ID is not saved in `events` yet. If the backlog takes longer than 3 s and a new
+    message waits, a delivered message can be sent again. The age counts at the start of a session, not later. After
+    `unpair`, nothing is sent again, as the profile is deleted.
 - **Messages that fail** (`guardOutgoingTasks` in the runtime file, #167): upstream runs its queue one by one. A task that
   fails ends the connection and stays first in the queue, so one message that always fails would block both directions.
   The runtime wraps the tasks for messages, edits, reactions and deletions, without a change to upstream.
@@ -254,10 +274,12 @@ it forks the compiled `dist/worker/worker.js`.
     on three connections that ended, it may be the reason, so it leaves the queue too. After that, it is tried only on a
     connection that has lasted a minute, one such task at a time, and each connection that ends costs an attempt. If this
     takes more than an hour (without the time when no server is reached), it is given up.
-  - A task that fails after it wrote something also leaves the queue, and the error goes on to upstream.
+  - A task that fails after it wrote something also leaves the queue, and the connection ends. Upstream must not get a
+    `ConnectionClosed` for that: it would wait for the server's answer and count as connected until then, if need be for
+    ever. The error has the mark `endsConnection` instead, which `patchConnectionEnd` accepts in the same two lines.
   - Edits and reactions stay behind their message. If it is given up, they are refused. A deletion cancels everything that
     waits, and is sent only if a recipient may have the message.
-  - What waits is only in memory. A stop does not wait for it, and the notice after the next start names it.
+  - What waits is only in memory. A stop does not wait for it. The next start sends the messages again.
   - A message that is given up gets the notice of "Unsent messages" above (event `messageGivenUp`), whose text says whether
     it can have arrived.
   - Known limits: a hanging upload blocks the queue until Node's `fetch` ends it after 5 min. If a server neither confirms a
@@ -421,9 +443,9 @@ it forks the compiled `dist/worker/worker.js`.
   disconnects, it waits up to 10 s until Threema has what is queued (`finishSending`), because that queue is only in
   memory: messages, reactions, edits and deletions. It does not wait if nothing is queued or if there is no
   connection. A child that hangs is ended with SIGTERM, then SIGKILL. All this takes less than 30 s in the worst case,
-  so `stop_grace_period` should be 30 s. After an earlier kill, for example after Docker's default of 10 s, a notice
-  names the messages that were left (see "Unsent messages" above). Only this shutdown waits: `unpair`, a pairing and
-  a reconnect do not.
+  so `stop_grace_period` should be 30 s. After an earlier kill, for example after Docker's default of 10 s, the next
+  start sends the messages that were left (see "Unsent messages" above). Only this shutdown waits: `unpair`, a pairing
+  and a reconnect do not.
 - **Loss of the parent:** if the parent is killed, crashes or ends itself after an unexpected error, the IPC
   channel closes, and each child, also a loading or pairing one, logs that and exits. Otherwise the open
   connection to Threema would keep it running next to the new child after a restart. A child that is already

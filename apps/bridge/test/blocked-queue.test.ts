@@ -3,198 +3,21 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { transformSync } from "esbuild";
+import {
+  ConnectionClosed,
+  CHAT_SERVER_UNREACHABLE,
+  Deletion,
+  Edit,
+  FileStorageError,
+  Reaction,
+  setup,
+  Task,
+  TO_CHAT_SERVER,
+  TO_MEDIATOR,
+  until,
+  type Handle
+} from "./_outgoing-queue.js";
 import { patchConnectionEnd } from "../src/threema/HeadlessBackendRuntimeLoader.js";
-
-// Bundled source text, not a module (see headless-runtime-backlog.test.ts).
-const source = readFileSync(
-  new URL("../src/threema/runtime/headless-backend-runtime.runtime.ts", import.meta.url),
-  "utf8"
-);
-
-const [CONNECTING, CONNECTED, DISCONNECTED] = [0, 3, 4];
-const TO_CHAT_SERVER = { type: 0 };
-const TO_MEDIATOR = { type: 1 };
-const CHAT_SERVER_UNREACHABLE = 4001;
-
-class ConnectionClosed extends Error {}
-class FileStorageError extends Error {
-  public constructor(public readonly type: string) {
-    super(type);
-  }
-}
-
-interface Handle {
-  _write(message: object): Promise<void>;
-}
-interface QueuedTask {
-  run(handle: object): Promise<unknown>;
-}
-
-class Task {
-  public constructor(
-    protected readonly id: bigint,
-    private readonly steps: (handle: Handle) => Promise<unknown>
-  ) {}
-  public async run(handle: Handle) {
-    return await this.steps(handle);
-  }
-}
-class Message extends Task {
-  public readonly view: { id: bigint; sentAt?: Date; deliveredAt?: Date } = { id: this.id };
-  public type = "text";
-  public readonly controller = { sent: (sentAt: Date) => void (this.view.sentAt = sentAt) };
-  public readonly _messageModelStore = { get: () => this };
-  public readonly _receiverModel = {
-    controller: { conversation: () => ({ get: () => ({ controller: { getMessage: () => this._messageModelStore } }) }) }
-  };
-}
-class Deletion extends Task {
-  public readonly _messageModelStore = { get: () => ({ view: { id: this.id } }) };
-}
-class Edit extends Task {
-  public readonly _messageId = this.id;
-}
-class Reaction extends Task {
-  public readonly _reactedMessageId = this.id;
-}
-
-/** Upstream's queue: one after the other, and a task that fails ends the connection and stays first. */
-function setup(times: object = {}) {
-  let queue: { task: QueuedTask; done: PromiseWithResolvers<unknown> }[] = [];
-  let wake = () => {};
-  let isBetween = false;
-  let subscriber: (state: number) => void = () => {};
-  const setState = (state: number) => subscriber(state);
-  const put = async (task: QueuedTask): Promise<unknown> => {
-    const done = Promise.withResolvers<unknown>();
-    queue.push({ task, done });
-    wake();
-    return await done.promise;
-  };
-  const taskManager = {
-    schedule: (task: QueuedTask): Promise<unknown> => {
-      if (isBetween) throw new Error("the queue has ended");
-      return put(task);
-    }
-  };
-  const code = /^ {4}function guardOutgoingTasks\(.*?^ {4}}$/ms.exec(source)?.[0];
-  assert.ok(code);
-  const scope = {
-    hlog: () => {},
-    ConnectionClosed,
-    FileStorageError,
-    OutgoingConversationMessageTask: Message,
-    OutgoingDeleteMessageTask: Deletion,
-    OutgoingEditMessageTask: Edit,
-    OutgoingMessageReactionTask: Reaction
-  };
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
-  const guard = new Function(...Object.keys(scope), `${code}\nreturn guardOutgoingTasks;`)(...Object.values(scope)) as (
-    manager: object,
-    onLost: () => void,
-    times: object
-  ) => { getLost: (id: bigint) => { written: boolean } | undefined };
-
-  const wire: string[] = [];
-  let lostCount = 0;
-  const manager = {
-    _services: { taskManager },
-    state: {
-      subscribe: (f: (state: number) => void) => {
-        subscriber = f;
-        f(DISCONNECTED);
-      }
-    }
-  };
-  const { getLost } = guard(manager, () => (lostCount += 1), {
-    pausesMs: [15, 15, 15, 15, 15, 15],
-    maxWaitMs: 60_000,
-    stableMs: 30,
-    tickMs: 5,
-    ...times
-  });
-
-  /** `login`: undefined if the servers accept it at once. */
-  function connect(login: Promise<void> = Promise.resolve()) {
-    const subscribers = new Set<(info: { code: number }) => void>();
-    const abort = {
-      aborted: false,
-      subscribe: (f: (info: { code: number }) => void) => {
-        subscribers.add(f);
-        return () => subscribers.delete(f);
-      }
-    };
-    const ended = Promise.withResolvers<never>();
-    ended.promise.catch(() => {});
-    const end = (code = 1006) => {
-      if (abort.aborted) return;
-      abort.aborted = true;
-      for (const f of subscribers) f({ code });
-      ended.reject(new ConnectionClosed("ended"));
-      setState(DISCONNECTED);
-    };
-    const handle = {
-      abort,
-      controller: { csp: { authenticated: login }, d2m: { authenticated: Promise.resolve() } },
-      ended: ended.promise,
-      _write: async () => {
-        if (abort.aborted) throw new ConnectionClosed("ended");
-      }
-    };
-    setState(CONNECTING);
-    void login.then(() => abort.aborted || setState(CONNECTED));
-    let error: unknown;
-    const mine = [...queue]; // a copy, as in upstream
-    queue = mine;
-    void (async () => {
-      try {
-        for (;;) {
-          while (mine.length === 0)
-            await Promise.race([new Promise<void>((resolve) => (wake = resolve)), ended.promise]);
-          const { task, done } = mine[0]!;
-          const result = await task.run(handle);
-          mine.shift();
-          done.resolve(result);
-        }
-      } catch (err) {
-        error = err;
-        end();
-      }
-    })();
-    return { end, error: () => error, isOpen: () => !abort.aborted, subscribers };
-  }
-
-  const send = (name: string) => async (handle: Handle) => {
-    await handle._write(TO_MEDIATOR);
-    await handle._write(TO_CHAT_SERVER);
-    wire.push(name);
-  };
-  const message = (id: bigint, steps = send(`message ${id}`)): Message => {
-    const task: Message = new Message(id, async (handle) => {
-      await steps(handle);
-      task.view.sentAt = new Date();
-    });
-    return task;
-  };
-  return {
-    schedule: (task: QueuedTask) => taskManager.schedule(task),
-    connect,
-    send,
-    message,
-    wire,
-    getLost,
-    lostCount: () => lostCount,
-    queued: () => queue.length,
-    setBetween: (value: boolean) => void (isBetween = value)
-  };
-}
-
-async function until(condition: () => boolean): Promise<void> {
-  for (let i = 0; !condition(); i++) {
-    assert.ok(i < 1000, "timeout");
-    await delay(2);
-  }
-}
 
 const refuse = async () => {
   throw new Error("HTTP 503");
@@ -434,7 +257,7 @@ void describe("a message whose connection ends", () => {
     }
   });
 
-  void test("and that fails after something was sent passes its error on and is tried later", async () => {
+  void test("and that fails after something was sent ends the connection like a lost one, and is tried later", async () => {
     const { schedule, connect, message, send, wire } = setup();
     let attempts = 0;
     const sent = schedule(
@@ -451,6 +274,10 @@ void describe("a message whose connection ends", () => {
     await sent;
     assert.deepEqual([wire, attempts], [["message 2", "one"], 2]);
     assert.ok(next.isOpen());
+    // For a ConnectionClosed, upstream would wait for the server to close the connection, which can take for ever.
+    assert.ok(!(connection.error() instanceof ConnectionClosed));
+    // Without this mark, a message from another device that is being handled would end the worker.
+    assert.equal((connection.error() as { endsConnection?: boolean }).endsConnection, true);
     assert.equal(next.subscribers.size, 0);
   });
 });
@@ -475,7 +302,7 @@ void describe("what refers to a message that waits", () => {
     const file = schedule(message(1n, refuse));
     const edit = schedule(new Edit(1n, send("edit")));
     await assert.rejects(file, /HTTP 503/);
-    await assert.rejects(edit, /^Error: Message was never sent, /);
+    await assert.rejects(edit, /^MessageNotSentError: Message was never sent, /);
     await schedule(new Deletion(1n, send("deletion")));
     assert.deepEqual([wire, lostCount()], [[], 1]);
   });
@@ -597,6 +424,7 @@ for (const file of ["csp/outgoing-csp-messages.ts", "manager.ts"]) {
       throw error;
     }) as (error: Error) => void;
     onError(new ConnectionClosed("ended"));
+    onError(Object.assign(new Error("failed"), { endsConnection: true }));
     assert.throws(() => onError(new Error("other")), /other/);
     assert.throws(() => patchConnectionEnd(patched), /no longer matches/);
   });

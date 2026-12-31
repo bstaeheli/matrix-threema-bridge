@@ -113,6 +113,8 @@ export class HeadlessBackendRuntimeLoader {
       onConnectionError: input.onConnectionError,
       onConnectionState: input.onConnectionState,
       onMessageGivenUp: input.onMessageGivenUp,
+      onUnsentCheckNeeded: input.onUnsentCheckNeeded,
+      onSendingAgain: input.onSendingAgain,
       ...(onLog ? { onLog } : {})
     })) as {
       sendTextMessage?: (identity: string, text: string, quotedMessageId?: string) => Promise<{ messageId: string }>;
@@ -136,6 +138,7 @@ export class HeadlessBackendRuntimeLoader {
       listBackfillCandidates?: LoadedThreemaIdentity["listBackfillCandidates"];
       fetchBackfillMessage?: LoadedThreemaIdentity["fetchBackfillMessage"];
       listUnsentMessages?: LoadedThreemaIdentity["listUnsentMessages"];
+      sendMessagesAgain?: LoadedThreemaIdentity["sendMessagesAgain"];
       finishSending?: () => Promise<void>;
       disconnect?: () => Promise<void>;
       ownThreemaIdentity?: string;
@@ -157,6 +160,7 @@ export class HeadlessBackendRuntimeLoader {
       listBackfillCandidates: result.listBackfillCandidates,
       fetchBackfillMessage: result.fetchBackfillMessage,
       listUnsentMessages: result.listUnsentMessages,
+      sendMessagesAgain: result.sendMessagesAgain,
       finishSending: result.finishSending
     };
   }
@@ -563,7 +567,8 @@ function createVendorDeviceInfoPlugin(): Plugin {
  * fails: when it reflects the "sent" state of a message, and when a message from another device comes in while a task
  * waits for an answer. Both fail if the connection ends at that moment, and the unhandled rejection would end the worker
  * with everything that waits. Nothing is lost by ignoring that: the task fails too and runs again, and the message from
- * the other device was not acknowledged, so the server sends it again.
+ * the other device was not acknowledged, so the server sends it again. `endsConnection`: a task failed for another reason
+ * after it wrote something, see guardOutgoingTasks.
  */
 export function patchConnectionEnd(source: string): string {
   const marker = ".catch(assertUnreachable);";
@@ -572,7 +577,7 @@ export function patchConnectionEnd(source: string): string {
   }
   const patched = source.replace(
     marker,
-    ".catch((error: unknown) => error instanceof EndedConnection ? undefined : assertUnreachable(error as never));"
+    ".catch((error: unknown) => error instanceof EndedConnection || (error as {endsConnection?: boolean} | undefined)?.endsConnection === true ? undefined : assertUnreachable(error as never));"
   );
   return `import {ConnectionClosed as EndedConnection} from '~/common/error';\n${patched}`;
 }

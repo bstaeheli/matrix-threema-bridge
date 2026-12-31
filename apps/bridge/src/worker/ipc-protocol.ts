@@ -19,7 +19,8 @@ import type {
   SendReactionOptions,
   SendTextMessageOptions,
   SentThreemaMessage,
-  UnsentMessage
+  MessageToSendAgain,
+  UnsentMessageList
 } from "../threema/ThreemaBridgeClient.js";
 
 // ---------------------------------------------------------------------------
@@ -108,6 +109,22 @@ export interface ListUnsentCommand {
   readonly id: string;
 }
 
+export interface SendAgainCommand {
+  readonly kind: "command";
+  readonly type: "sendAgain";
+  readonly id: string;
+  readonly messages: readonly MessageToSendAgain[];
+  readonly heldBackIds: readonly string[];
+}
+
+/** The answer to a {@link SendingAgainEvent}. */
+export interface AttemptSavedCommand {
+  readonly kind: "command";
+  readonly type: "attemptSaved";
+  readonly id: string;
+  readonly messageId: string;
+}
+
 export interface FinishSendingCommand {
   readonly kind: "command";
   readonly type: "finishSending";
@@ -140,6 +157,8 @@ export type ParentToChildMessage =
   | ListBackfillCommand
   | FetchBackfillCommand
   | ListUnsentCommand
+  | SendAgainCommand
+  | AttemptSavedCommand
   | FinishSendingCommand
   | DisconnectCommand
   | StartPairingCommand;
@@ -160,7 +179,9 @@ export type CommandResultMap = {
   waitForBacklog: void;
   listBackfill: BackfillCandidateList;
   fetchBackfill: BackfillFetchResult;
-  listUnsent: readonly UnsentMessage[];
+  listUnsent: UnsentMessageList;
+  sendAgain: void;
+  attemptSaved: void;
   finishSending: void;
   disconnect: void;
   startPairing: void;
@@ -267,6 +288,19 @@ export interface MessageGivenUpEvent {
   readonly type: "messageGivenUp";
 }
 
+/** The bridge should decide now about the messages that it holds back: a new one waits for that. */
+export interface UnsentCheckNeededEvent {
+  readonly kind: "event";
+  readonly type: "unsentCheckNeeded";
+}
+
+/** The worker waits a moment for the `attemptSaved` command, then sends the message again. */
+export interface SendingAgainEvent {
+  readonly kind: "event";
+  readonly type: "sendingAgain";
+  readonly messageId: string;
+}
+
 export interface PairingStateEvent {
   readonly kind: "event";
   readonly type: "pairingState";
@@ -292,6 +326,8 @@ export type ChildEvent =
   | ConnectionErrorEvent
   | ConnectionStateEvent
   | MessageGivenUpEvent
+  | UnsentCheckNeededEvent
+  | SendingAgainEvent
   | PairingStateEvent
   | FatalEvent;
 

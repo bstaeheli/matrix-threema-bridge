@@ -28,7 +28,8 @@ import type {
   SentThreemaMessage,
   StartPairingOptions,
   ThreemaBridgeClient,
-  UnsentMessage
+  MessageToSendAgain,
+  UnsentMessageList
 } from "../threema/ThreemaBridgeClient.js";
 import {
   activatePairedProfile,
@@ -46,7 +47,9 @@ import type {
   FetchBackfillCommand,
   FinishSendingCommand,
   ListBackfillCommand,
+  AttemptSavedCommand,
   ListUnsentCommand,
+  SendAgainCommand,
   MarkReadCommand,
   ParentToChildMessage,
   SendMediaCommand,
@@ -176,6 +179,10 @@ export interface ChildWorkerClientOptions {
   readonly onConnectionFailing?: () => void;
   /** {@link ThreemaBridgeClient.listUnsentMessages} names one more message. */
   readonly onMessageGivenUp?: () => void;
+  /** A new message waits for the next {@link ThreemaBridgeClient.sendMessagesAgain}. */
+  readonly onUnsentCheckNeeded?: () => void;
+  /** Must save that the message is sent again; the worker waits for that, but not for long. */
+  readonly onSendingAgain?: (messageId: string) => Promise<void>;
   /** Management command prefix for messages to the user. Default `!threema`. */
   readonly commandPrefix?: string;
   /** True while the bridge tries on its own to bring this session up again. Only for messages to the user. */
@@ -260,6 +267,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #onConnectionFailing: (() => void) | undefined;
   readonly #onMessageGivenUp: (() => void) | undefined;
+  readonly #onUnsentCheckNeeded: (() => void) | undefined;
+  readonly #onSendingAgain: ((messageId: string) => Promise<void>) | undefined;
   readonly #commandPrefix: string;
   readonly #isReconnecting: () => boolean;
   readonly #logger: pino.Logger | undefined;
@@ -302,6 +311,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     this.#onConnectionError = options.onConnectionError;
     this.#onConnectionFailing = options.onConnectionFailing;
     this.#onMessageGivenUp = options.onMessageGivenUp;
+    this.#onUnsentCheckNeeded = options.onUnsentCheckNeeded;
+    this.#onSendingAgain = options.onSendingAgain;
     this.#commandPrefix = options.commandPrefix ?? "!threema";
     this.#isReconnecting = options.isReconnecting ?? (() => false);
     this.#logger = options.logger;
@@ -480,6 +491,14 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
               if (!this.#stopping) this.#onMessageGivenUp?.();
               break;
 
+            case "unsentCheckNeeded":
+              if (!this.#stopping) this.#onUnsentCheckNeeded?.();
+              break;
+
+            case "sendingAgain":
+              void this.#saveAttempt(endpoint, event.messageId);
+              break;
+
             case "pairingState":
               // Not expected in a load-mode worker; ignore.
               break;
@@ -622,15 +641,32 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   }
 
   // ---------------------------------------------------------------------------
-  // listUnsentMessages / finishSending
+  // listUnsentMessages / sendMessagesAgain / finishSending
   // ---------------------------------------------------------------------------
 
-  public listUnsentMessages(): Promise<readonly UnsentMessage[]> {
+  public listUnsentMessages(): Promise<UnsentMessageList> {
     const endpoint = this.#ready ? this.#endpoint : undefined;
     if (endpoint === undefined) {
       return Promise.reject(this.#notLoadedError());
     }
     return endpoint.request<ListUnsentCommand>({ type: "listUnsent" });
+  }
+
+  public sendMessagesAgain(messages: readonly MessageToSendAgain[], heldBackIds: readonly string[]): Promise<void> {
+    const endpoint = this.#ready ? this.#endpoint : undefined;
+    if (endpoint === undefined) {
+      return Promise.reject(this.#notLoadedError());
+    }
+    return endpoint.request<SendAgainCommand>({ type: "sendAgain", messages, heldBackIds });
+  }
+
+  async #saveAttempt(endpoint: RpcEndpoint, messageId: string): Promise<void> {
+    try {
+      await this.#onSendingAgain?.(messageId);
+      await endpoint.request<AttemptSavedCommand>({ type: "attemptSaved", messageId });
+    } catch (err) {
+      this.#logger?.warn({ err, loginId: this.#loginId, messageId }, "Could not save that a message is sent again");
+    }
   }
 
   public async finishSending(): Promise<void> {

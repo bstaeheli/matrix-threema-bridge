@@ -426,61 +426,123 @@
 
     const BACKFILL_MEDIA_TYPES = ["file", "image", "video", "audio"];
 
-    // Upstream keeps the tasks that send messages only in memory. A message that was still waiting when
-    // the last process ended is in the database without sentAt, and nothing ever sends it.
-    // Phone-sent messages have no sentAt either until the phone reports it, so the parent must pick its own.
-    // `getLost` tells about the messages that guardOutgoingTasks gave up.
-    function createUnsentMessages(handle, { getLost }) {
+    // Upstream keeps the tasks that send messages only in memory. A message that was still waiting when the last
+    // process ended is in the database without sentAt, and upstream never sends it. The parent decides which ones are
+    // sent again: messages from the phone have no sentAt either until the phone reports it. Until the parent has
+    // decided about all of them, new messages wait behind them, see guardOutgoingTasks.
+    function createUnsentMessages(handle, guard, onLost) {
       const services = handle.connectionManager._services;
-      const startedAt = Date.now();
       const deletions = new Map(); // they wait for a connection
+      const leftOver = new Set(); // IDs from before this session. Without a time, as the clock can jump back
+      let heldBack; // IDs of those that the parent has not decided about
+      const heldEdits = new Map(); // edits that came meanwhile: ID -> { conversation, newText }
+      const failed = new Set(); // IDs of those that could not be prepared, so they count as given up
 
-      function isLeftOver({ ctx, type, view, controller }) {
-        if (
-          ctx !== 1 || // MessageDirection.OUTBOUND
-          type === "deleted" ||
-          view.sentAt !== undefined ||
-          (view.createdAt.getTime() >= startedAt && !getLost(view.id)) // it is being sent
-        ) {
-          return false;
-        }
-        const arrivedAt = view.deliveredAt ?? view.readAt;
-        if (arrivedAt === undefined) return true;
-        controller.sent(arrivedAt); // the last session ended before it saved that; edits and deletions need it
-        return false;
-      }
-
-      // Oldest first across all conversations.
-      function list() {
-        const unsent = [];
-        for (const convStore of handle.model.conversations.getAll().get()) {
+      // False if something could not be read.
+      function forEachMessage(visit) {
+        let complete = true;
+        for (const conversation of handle.model.conversations.getAll().get()) {
           try {
-            const { controller } = convStore.get();
+            const { controller } = conversation.get();
             const conversationTag = controller.receiver().get().controller.notificationTag;
             if (!conversationTag) continue;
             for (const msgStore of controller.getAllMessages().get()) {
               try {
-                const message = msgStore.get();
-                if (!isLeftOver(message)) continue;
-                const { id, createdAt } = message.view;
-                const messageId = id.toString();
-                const lost = getLost(id);
-                unsent.push({
-                  conversationTag,
-                  messageId,
-                  createdAt,
-                  ...(lost && { givenUp: { mayHaveArrived: lost.written } }),
-                  ...(deletions.has(messageId) && { isBeingDeleted: true }),
-                });
+                visit(msgStore.get(), conversationTag);
               } catch (err) {
+                complete = false;
                 hlog("warn", "[headless] could not look at a message for the unsent ones:", err?.message ?? err);
               }
             }
           } catch (err) {
+            complete = false;
             hlog("warn", "[headless] could not look for unsent messages in a conversation:", err?.message ?? err);
           }
         }
-        return unsent.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+        return complete;
+      }
+
+      const isUnsent = ({ ctx, type, view }) =>
+        ctx === 1 && type !== "deleted" && view.sentAt === undefined; // MessageDirection.OUTBOUND
+
+      const wasComplete = forEachMessage((message) => {
+        if (isUnsent(message)) leftOver.add(message.view.id.toString());
+      });
+      heldBack = new Set(leftOver);
+      guard.setHeldBack(heldBack.size > 0);
+
+      function isLeftOver(message) {
+        const { id } = message.view;
+        if (!isUnsent(message) || guard.isSending(id)) return false;
+        if (!leftOver.has(id.toString()) && !guard.getLost(id)) return false; // from the phone, just now
+        const arrivedAt = message.view.deliveredAt ?? message.view.readAt;
+        if (arrivedAt === undefined) return true;
+        message.controller.sent(arrivedAt); // the last session ended before it saved that; edits and deletions need it
+        return false;
+      }
+
+      // In the order in which they were saved, across all conversations.
+      function list() {
+        const unsent = [];
+        const isComplete = forEachMessage((message, conversationTag) => {
+          if (!isLeftOver(message)) return;
+          const { id, createdAt } = message.view;
+          const messageId = id.toString();
+          const lost = guard.getLost(id) ?? (failed.has(messageId) ? { written: true } : undefined);
+          const item = {
+            conversationTag,
+            messageId,
+            createdAt,
+            ...(lost && { givenUp: { mayHaveArrived: lost.written } }),
+            ...(deletions.has(messageId) && { isBeingDeleted: true }),
+          };
+          unsent.push({ item, uid: message.controller.uid });
+        });
+        const messages = unsent.sort((a, b) => (a.uid < b.uid ? -1 : 1)).map(({ item }) => item);
+        return { messages, complete: wasComplete && isComplete };
+      }
+
+      // True if the message is held back. The parent reads its newest text anyway, before it is sent again.
+      function holdEdit(conversation, messageId, newText) {
+        if (!heldBack.has(messageId)) return false;
+        heldEdits.set(messageId, { conversation, newText });
+        return true;
+      }
+
+      function edit(message, newText) {
+        message.controller.editMessage.fromLocal({ newText, lastEditedAt: new Date() }).catch((err) => {
+          hlog("warn", "[headless] could not send the edit of a message that was unsent:", err?.message ?? err);
+        });
+      }
+
+      // With the same message ID, so that a recipient who has the message already drops it. `messages` in their order;
+      // `heldBackIds` are those that the parent decides about later.
+      function sendAgain(getConversation, messages, heldBackIds) {
+        heldBack = new Set(heldBackIds);
+        for (const { conversationTag, messageId, newText } of messages) {
+          try {
+            const { controller } = getConversation(conversationTag).get();
+            const msgStore = controller.getMessage(BigInt(messageId));
+            const message = msgStore?.get();
+            if (message === undefined || !isLeftOver(message) || deletions.has(messageId)) continue;
+            const text = heldEdits.get(messageId)?.newText ?? newText;
+            if (text !== undefined) message.controller.editMessage.direct({ newText: text, lastEditedAt: new Date() });
+            guard.sendAgain(new OutgoingConversationMessageTask(services, controller.receiver().get(), msgStore));
+            if (text !== undefined) edit(message, text); // for recipients who have the old text already
+          } catch (err) {
+            hlog("warn", `[headless] could not send message ${messageId} again:`, err?.message ?? err);
+            if (!guard.isSending(BigInt(messageId))) failed.add(messageId);
+          }
+        }
+        if (failed.size > 0) onLost();
+        for (const [messageId, { conversation, newText }] of heldEdits) {
+          if (heldBack.has(messageId)) continue;
+          heldEdits.delete(messageId);
+          const message = conversation.get().controller.getMessage(BigInt(messageId))?.get();
+          // Confirmed after all.
+          if (message?.ctx === 1 && message.type !== "deleted" && message.view.sentAt !== undefined) edit(message, newText);
+        }
+        guard.setHeldBack(heldBack.size > 0);
       }
 
       // Upstream's own deletion fails for an unsent message, and keeps the chat locked until Threema has confirmed it,
@@ -506,7 +568,7 @@
         await deletions.get(messageId);
       }
 
-      return { isLeftOver, list, deleteOwnMessage };
+      return { isLeftOver, list, deleteOwnMessage, holdEdit, sendAgain };
     }
 
     // Upstream runs its queue one by one, and a task that fails ends the connection and stays first in the queue. So one
@@ -516,24 +578,42 @@
     // - Fails before it wrote anything (for example the upload of a file): it leaves, and the connection stays.
     // - The connection ends while it runs: it stays first, as in upstream. If it had written something each time, it
     //   leaves after three connections, as it may be the reason. Then it is tried alone, on a stable connection.
-    // - Fails after it wrote something: it leaves, and the error goes on to upstream, which ends the connection.
+    // - Fails after it wrote something: it leaves, and upstream ends the connection. The error must not be a
+    //   ConnectionClosed: upstream would wait for the server's answer, and still count as connected. `endsConnection`
+    //   keeps the worker if a message from another device is being handled, see patchConnectionEnd.
     //
     // What belongs to the same message keeps its order. `onLost` is called for each message that is given up.
+    //
+    // Messages of an earlier session that are sent again (`sendAgain`) wait until the backlog is processed, which can
+    // contain their confirmation. While they wait, or the parent has not decided about all of them (`setHeldBack`), new
+    // messages wait behind them, but at most `gateMs` with a connection. They are saved already, so a stop does not
+    // lose them. `onCheckNeeded`: a new message waits for the parent. `onSendingAgain` resolves once the attempt is saved.
     function guardOutgoingTasks(
       manager,
-      onLost,
+      { onLost, onCheckNeeded, onSendingAgain, backlogProcessed },
       {
         pausesMs = [10, 30, 60, 120, 300, 600].map((s) => s * 1000),
         maxWaitMs = 3600_000,
         stableMs = 60_000,
         tickMs = 1000,
+        gateMs = 3000,
+        backlogMs = 45_000,
+        saveMs = 5000,
       } = {},
     ) {
       const MAX_CUTS = 3;
       const CHAT_SERVER_ENDED = [4000, 4001, 4009]; // CloseCode.CSP_*
       const { taskManager } = manager._services;
       const jobs = new Set(); // in the order in which they came; those without `item` wait outside of the queue
+      const again = []; // jobs of an earlier session that wait for the backlog
+      const gated = []; // new jobs that wait behind those
       const lost = new Map(); // messages that are not sent any more: ID -> { written }
+      let isHeldBack = false;
+      let isBacklogProcessed = false;
+      let isFrozen = false;
+      let canSaveAttempts = true;
+      let againWaitedMs = 0;
+      let gatedWaitedMs = 0;
       let timer;
       let connectedAt;
       let isConnecting = false;
@@ -542,7 +622,12 @@
       manager.state.subscribe((state) => {
         isConnecting = state === 0 || state === 4; // CONNECTING, DISCONNECTED
         connectedAt = state === 3 ? Date.now() : undefined; // CONNECTED
+        gatedWaitedMs = 0; // each connection gets the backlog anew
         if (!isConnecting) reachedServerAt = Date.now();
+      });
+      backlogProcessed.then(() => {
+        isBacklogProcessed = true;
+        openGate();
       });
 
       function describeTask(task) {
@@ -560,7 +645,15 @@
 
       function finish(job, result) {
         jobs.delete(job);
+        for (const list of [again, gated]) if (list.includes(job)) list.splice(list.indexOf(job), 1);
         job.resolve(result);
+      }
+
+      // For an edit or reaction of a message that is not sent (again). Its text must fit the notice about the message.
+      function refusalOf(messageId) {
+        const what = lost.get(messageId)?.written === false ? "sent" : "confirmed";
+        const err = new Error(`Message was never ${what}, so it cannot be changed: ${messageId}`);
+        return Object.assign(err, { name: "MessageNotSentError" });
       }
 
       function giveUp(job, err) {
@@ -572,7 +665,7 @@
         for (const other of [...jobs]) {
           if (other.messageId !== job.messageId || other.kind === "deletion") continue;
           jobs.delete(other);
-          other.reject(new Error(`Message was never sent, so there is no ${other.kind}: ${job.messageId}`));
+          other.reject(refusalOf(job.messageId));
         }
         onLost();
       }
@@ -642,6 +735,25 @@
           return;
         }
 
+        // Once per session, and not before the login: without a connection, nothing was tried.
+        const saveAttempt = async () => {
+          await handle.controller.csp.authenticated;
+          if (!job.isAttemptSaved) {
+            job.isAttemptSaved = true;
+            const saved = onSendingAgain(job.messageId).then(
+              () => true,
+              () => false,
+            );
+            // Not for each message, as that would block both directions.
+            if (canSaveAttempts) {
+              const timeout = new Promise((resolve) => setTimeout(resolve, saveMs, false).unref());
+              canSaveAttempts = await Promise.race([saved, timeout]);
+              if (!canSaveAttempts) hlog("warn", "[headless] could not save that a message is sent again");
+            }
+          }
+          if (handle.abort.aborted) throw new ConnectionClosed("abort", "The connection ended");
+        };
+
         let written = false;
         let wroteToChatServer = false;
         let unsubscribe = () => {};
@@ -672,6 +784,7 @@
         });
 
         try {
+          if (job.isAgain && !isDone(job)) await saveAttempt();
           if (isDone(job)) finish(job);
           else finish(job, await job.task.run(watched));
           unsubscribe(); // not after an error: the end of the connection may be reported later than the error
@@ -682,7 +795,7 @@
           if (jobs.has(job)) {
             retryLater(job, item, err, { isCounted: written || connectedAt !== undefined, endsConnection: written });
           }
-          if (written) throw err;
+          if (written) throw Object.assign(new Error(`The ${job.kind} failed: ${err?.message ?? err}`), { endsConnection: true });
         }
       }
 
@@ -718,8 +831,14 @@
       // ponytail: looks at everything that waits once a second, which is little and rare.
       function tick() {
         timer = undefined;
+        if (isFrozen) return;
         const now = Date.now();
         if (!isConnecting) reachedServerAt = now;
+        if (connectedAt !== undefined) {
+          againWaitedMs = again.length > 0 ? againWaitedMs + tickMs : 0;
+          gatedWaitedMs = gated.length > 0 ? gatedWaitedMs + tickMs : 0;
+          openGate();
+        }
         const isOnline = now - reachedServerAt < 60_000;
         for (const job of [...jobs]) {
           if (job.item || !jobs.has(job)) continue;
@@ -727,7 +846,38 @@
           if (job.waitedMs > maxWaitMs) giveUp(job, job.lastError ?? new Error("It waited for too long"));
           else if (isReady(job, now) && !enqueue(job) && job.isNew) break; // the newer ones stay behind it
         }
-        if ([...jobs].some((job) => !job.item)) startTimer();
+        if (again.length > 0 || gated.length > 0 || [...jobs].some((job) => !job.item)) startTimer();
+      }
+
+      function add(job) {
+        const mustWait = [...jobs].some((other) => other.isNew);
+        jobs.add(job);
+        if (mustWait || !enqueue(job)) startTimer();
+      }
+
+      function openGate() {
+        if (isFrozen) return;
+        const isTimeUp = gatedWaitedMs >= gateMs;
+        if (isBacklogProcessed || isTimeUp || againWaitedMs >= backlogMs) again.splice(0).forEach(add);
+        if (isTimeUp || (!isHeldBack && again.length === 0)) {
+          gated.splice(0).forEach(add);
+          gatedWaitedMs = 0;
+        }
+      }
+
+      // Where a new job waits, if it must not go to the queue yet.
+      function findGate(kind, messageId) {
+        const list = [again, gated].find((waiting) => waiting.some((job) => job.messageId === messageId));
+        if (list !== undefined || kind !== "message") return list;
+        return isHeldBack || again.length > 0 || gated.length > 0 ? gated : undefined;
+      }
+
+      function createJob([kind, messageId], task) {
+        const { promise, resolve, reject } = Promise.withResolvers();
+        promise.catch(() => {});
+        return {
+          kind, messageId, task, promise, resolve, reject, isNew: true, attempts: 0, cuts: 0, waitedMs: 0, written: false,
+        };
       }
 
       const schedule = taskManager.schedule.bind(taskManager);
@@ -737,23 +887,48 @@
         const [kind, messageId] = known;
         if (kind === "deletion") {
           // A message that is still in the queue is sent first, as in upstream.
-          cancel([...jobs].filter((job) => job.messageId === messageId && !(job.kind === "message" && job.item)));
+          cancel(
+            [...jobs, ...again, ...gated].filter(
+              (job) => job.messageId === messageId && !(job.kind === "message" && job.item),
+            ),
+          );
           if (isUnknownToAll(messageId)) return new Promise((resolve) => setTimeout(resolve, 0));
         }
-        const { promise, resolve, reject } = Promise.withResolvers();
-        promise.catch(() => {});
-        const job = { kind, messageId, task, resolve, reject, isNew: true, attempts: 0, cuts: 0, waitedMs: 0, written: false };
-        const mustWait = [...jobs].some((other) => other.isNew);
-        jobs.add(job);
-        if (mustWait || !enqueue(job)) startTimer();
-        return promise;
+        const job = createJob(known, task);
+        const gate = findGate(kind, messageId);
+        if (gate === undefined) {
+          add(job);
+        } else {
+          gate.push(job);
+          startTimer();
+          if (isHeldBack && gated.length === 1 && gated[0] === job) onCheckNeeded();
+        }
+        return job.promise;
       };
 
-      return { getLost: (messageId) => lost.get(messageId) };
+      return {
+        getLost: (messageId) => lost.get(messageId),
+        refusalOf,
+        isSending: (messageId) =>
+          [...jobs, ...again, ...gated].some((job) => job.kind === "message" && job.messageId === messageId),
+        setHeldBack(value) {
+          isHeldBack = value;
+          openGate();
+        },
+        sendAgain(task) {
+          // Some recipients may have it already, so a deletion must be sent and a notice must not say it was not sent.
+          again.push(Object.assign(createJob(describeTask(task), task), { isAgain: true, written: true }));
+          startTimer();
+        },
+        // For a stop: what waits stays for the next start, so that nothing overtakes it now.
+        freeze() {
+          isFrozen = true;
+        },
+      };
     }
 
     // For a stop: resolves once all tasks (messages, edits, deletions, ...) are done, or if that is not possible
-    // in time. The next start does not send the rest.
+    // in time. The next start sends the messages of the rest again.
     function createSendingTracker(manager) {
       const { taskManager } = manager._services;
       let open = 0;
@@ -1622,17 +1797,32 @@
       }
 
       let finishSending;
-      let guard = { getLost: () => undefined };
+      const onLost = () => options.onMessageGivenUp?.();
+      let guard = {
+        getLost: () => undefined,
+        refusalOf: (messageId) => new Error(`Message was never confirmed, so it cannot be changed: ${messageId}`),
+        isSending: () => false,
+        setHeldBack: () => {},
+        sendAgain: () => {
+          throw new Error("outgoing messages are not guarded");
+        },
+        freeze: () => {},
+      };
       try {
         if (capturedHandle) {
           const { connectionManager } = capturedHandle;
           finishSending = createSendingTracker(connectionManager); // first: it counts what is in upstream's queue
-          guard = guardOutgoingTasks(connectionManager, () => options.onMessageGivenUp?.());
+          guard = guardOutgoingTasks(connectionManager, {
+            onLost,
+            onCheckNeeded: () => options.onUnsentCheckNeeded?.(),
+            onSendingAgain: async (messageId) => await options.onSendingAgain?.(messageId.toString()),
+            backlogProcessed: backlog.processed,
+          });
         }
       } catch (err) {
         hlog("warn", "[headless] outgoing messages are neither guarded nor waited for at a stop:", err?.message ?? err);
       }
-      const unsent = capturedHandle ? createUnsentMessages(capturedHandle, guard) : undefined;
+      const unsent = capturedHandle ? createUnsentMessages(capturedHandle, guard, onLost) : undefined;
 
       async function sendTextMessage(recipientIdentity, text, quotedMessageId) {
         if (!capturedHandle) {
@@ -1846,7 +2036,7 @@
         }
         const message = messageStore.get();
         if (unsent?.isLeftOver(message)) {
-          throw new Error(`Message was never sent, so there is no reaction to it: ${conversationTag}/${targetMessageId}`);
+          throw guard.refusalOf(message.view.id);
         }
         if (action === "withdraw") {
           await message.controller.withdrawReaction.fromLocal(emoji);
@@ -1862,7 +2052,8 @@
           throw new Error(`Message not found for edit: ${conversationTag}/${targetMessageId}`);
         }
         if (unsent?.isLeftOver(messageStore.get())) {
-          throw new Error(`Message was never sent, so it cannot be edited: ${conversationTag}/${targetMessageId}`);
+          if (unsent.holdEdit(conversation, targetMessageId, newText)) return;
+          throw guard.refusalOf(messageStore.get().view.id);
         }
         const { controller } = messageStore.get();
         // editMessage.fromLocal exists only on the OUTBOUND controller, and not for deleted messages.
@@ -1893,7 +2084,7 @@
       }
 
       const ownThreemaIdentity = (() => { try { return capturedHandle?.model.user.identity; } catch { return undefined; } })();
-      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, listUnsentMessages: async () => unsent?.list() ?? [], finishSending, ownThreemaIdentity };
+      return { backendEndpoint, recoveryEndpoint: localRecoveryEndpoint, disconnect, sendTextMessage, sendMediaMessage, sendGroupTextMessage, sendGroupMediaMessage, sendReaction, editMessage, deleteMessage, markConversationRead, waitForBacklogProcessed: () => backlog.processed, listBackfillCandidates: async (sinceMs) => listBackfillCandidates(capturedHandle, sinceMs), fetchBackfillMessage: fetchBackfill, listUnsentMessages: async () => unsent?.list() ?? { messages: [], complete: false }, sendMessagesAgain: async (messages, heldBackIds) => unsent?.sendAgain(getConversationByTag, messages, heldBackIds), finishSending: async () => { guard.freeze(); await finishSending?.(); }, ownThreemaIdentity };
     }
 
     export async function startPairingWithHeadlessBackend(options) {

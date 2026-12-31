@@ -149,6 +149,8 @@ async function createMinimalUpstreamFixture(): Promise<string> {
       "    const { loadingState } = services.endpoint.wrap(loadingStateSetup);",
       "    loadingState.updateState({ state: 'fixture-loaded', passwordLength: keyStoragePassword.length });",
       "    factories.keyStorage({ crypto: {}, electron: {}, logging: services.logging, systemInfo: init.systemInfo }, services.logging.logger('key-storage'));",
+      "    const conversations = { getAll: () => ({ get: () => [] }) };",
+      "    services.endpoint.exposeProxy({ model: { conversations }, connectionManager: {} }, {});",
       "    return {};",
       "  }",
       "  static async createFromDeviceJoin(init, factories, services, deviceLinkingSetup) {",

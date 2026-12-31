@@ -38,9 +38,10 @@ too, because a phone can link only two computers.
 - Messages bridge **both directions**: text and media (images, video, audio, files) with
   captions, plus reactions and read receipts.
 - Messages your contacts sent while the bridge was offline are backfilled on restart.
-- If the bridge ends before Threema has confirmed your message, for example in a power failure, it does not send the
-  message again. After the next start, a notice in the chat links to it. Check in the Threema app whether it arrived,
-  and send it again if not.
+- If the bridge ends before Threema has confirmed your message, for example in a power failure, it sends the message
+  again after the next start. If you edited or deleted it in Matrix meanwhile, that counts. Messages that are more than
+  24 hours old are not sent again: a notice in the chat links to them. Check in the Threema app whether they arrived,
+  and send them again if not.
 - If your homeserver is away for a while, messages from your contacts appear once it is back, and so do their
   reactions, edits and deletions. If it refuses
   a single message several times (for example a file that is too large), the bridge gives up and tells you

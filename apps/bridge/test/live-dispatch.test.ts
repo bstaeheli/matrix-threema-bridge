@@ -137,7 +137,10 @@ let clientCount = 0;
 
 /** The client of a session whose worker process is `child`. */
 async function startClient(calls: unknown[][]) {
-  const child = Object.assign(new EventEmitter(), { send: () => {}, kill: () => {} });
+  const child = Object.assign(new EventEmitter(), {
+    send: ({ type, messageId }: { type: string; messageId?: string }) => calls.push(["command", type, messageId]),
+    kill: () => {}
+  });
   const record =
     (name: string) =>
     async (...args: unknown[]) =>
@@ -175,6 +178,12 @@ async function startClient(calls: unknown[][]) {
     onSessionFailed: () => {},
     onSessionRefused: () => {},
     onMessageGivenUp: (loginId: string) => calls.push(["given up", loginId]),
+    onUnsentCheckNeeded: (loginId: string) => calls.push(["check", loginId]),
+    onSendingAgain: async (loginId: string, messageId: string) => {
+      calls.push(["saving", loginId, messageId]);
+      await new Promise((resolve) => setImmediate(resolve));
+      calls.push(["saved"]);
+    },
     spawnChild: () => child as unknown as ChildHandle
   } as unknown as Parameters<typeof createClientFactory>[0])({
     profileDir: `/fake-${++clientCount}`, // the worker never exits, which blocks its profile
@@ -185,7 +194,7 @@ async function startClient(calls: unknown[][]) {
   child.emit("message", { kind: "event", type: "ready" });
   await loading;
   return async (type: string, event: object) => {
-    child.emit("message", { kind: "event", type, event });
+    child.emit("message", { kind: "event", type, event, ...event });
     await new Promise((resolve) => setImmediate(resolve));
   };
 }
@@ -272,4 +281,13 @@ void test("a message that was given up is reported for its login", async () => {
   const emit = await startClient(calls);
   await emit("messageGivenUp", {});
   assert.deepEqual(calls, [["given up", "alice"]]);
+});
+
+void test("the bridge learns that a new message waits, and the worker that an attempt is saved", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  await emit("unsentCheckNeeded", {});
+  await emit("sendingAgain", { messageId: "1" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [["check", "alice"], ["saving", "alice", "1"], ["saved"], ["command", "attemptSaved", "1"]]);
 });

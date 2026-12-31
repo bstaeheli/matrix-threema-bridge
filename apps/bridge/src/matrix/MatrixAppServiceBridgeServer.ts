@@ -73,7 +73,7 @@ export async function runMatrixAppServiceBridge(
     readonly membershipCache?: MembershipCache;
     /** Holds back the homeserver's events until it is opened. Without it they are accepted at once. */
     readonly transactionGate?: TransactionGate;
-    readonly logger?: Pick<Logger, "warn" | "error">;
+    readonly logger?: Pick<Logger, "info" | "warn" | "error">;
   }
 ): Promise<Bridge> {
   // The request must not fail: nobody handles that, and it would look like an unexpected error (#150).
@@ -88,7 +88,9 @@ export async function runMatrixAppServiceBridge(
           options.logger?.warn({ reason: error.message, type, roomId }, "Refused an event from Matrix");
           return;
         }
-        options.logger?.error({ err: toError(error), type, roomId }, "Could not handle an event from Matrix");
+        const err = toError(error);
+        const level = err.name === "MessageNotSentError" ? "info" : "error"; // expected, and the user has an answer
+        options.logger?.[level]({ err, type, roomId }, "Could not handle an event from Matrix");
       })
     );
   };

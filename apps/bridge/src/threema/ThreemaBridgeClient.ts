@@ -39,9 +39,14 @@ export interface ThreemaBridgeClient {
   fetchBackfillMessage(conversationTag: string, messageId: string): Promise<BackfillFetchResult>;
   /**
    * Messages from before this session that Threema has not confirmed, and those that were given up in this session,
-   * oldest first. Some can be from the phone, which reports the confirmation later.
+   * in the order in which they were saved. Some can be from the phone, which reports the confirmation later.
    */
-  listUnsentMessages(): Promise<readonly UnsentMessage[]>;
+  listUnsentMessages(): Promise<UnsentMessageList>;
+  /**
+   * Sends messages of an earlier session again, in this order and with their old IDs, before new ones. `heldBackIds`:
+   * messages that follow later. Until a call without any, new messages wait for a moment, see `onUnsentCheckNeeded`.
+   */
+  sendMessagesAgain(messages: readonly MessageToSendAgain[], heldBackIds: readonly string[]): Promise<void>;
   /** Before a stop: waits up to 10 s until Threema has what is queued, but not without a connection. Never rejects. */
   finishSending?(): Promise<void>;
   /**
@@ -52,6 +57,12 @@ export interface ThreemaBridgeClient {
   disconnect(): Promise<void>;
 }
 
+export interface UnsentMessageList {
+  readonly messages: readonly UnsentMessage[];
+  /** False if some conversation or message could not be read, now or at the start, and may be missing from the list. */
+  readonly complete: boolean;
+}
+
 export interface UnsentMessage {
   readonly conversationTag: string;
   readonly messageId: string;
@@ -60,6 +71,11 @@ export interface UnsentMessage {
   readonly givenUp?: { readonly mayHaveArrived: boolean };
   /** Its deletion is on the way to Threema. */
   readonly isBeingDeleted?: boolean;
+}
+
+export interface MessageToSendAgain extends Pick<UnsentMessage, "conversationTag" | "messageId"> {
+  /** The text or caption after the last edit, if there was one. */
+  readonly newText?: string;
 }
 
 export interface BackfillCandidateList {
@@ -234,6 +250,8 @@ export interface ThreemaDesktopAdapterOptions {
   readonly onConnectionError?: (error: Error) => void;
   readonly onConnectionState?: (state: number) => void;
   readonly onMessageGivenUp?: () => void;
+  readonly onUnsentCheckNeeded?: () => void;
+  readonly onSendingAgain?: (messageId: string) => Promise<void>;
   readonly backendHost?: {
     loadExistingIdentity(
       options: LoadExistingIdentityOptions & {
@@ -249,6 +267,8 @@ export interface ThreemaDesktopAdapterOptions {
         readonly onConnectionError?: (error: Error) => void;
         readonly onConnectionState?: (state: number) => void;
         readonly onMessageGivenUp?: () => void;
+        readonly onUnsentCheckNeeded?: () => void;
+        readonly onSendingAgain?: (messageId: string) => Promise<void>;
       }
     ): Promise<LoadedThreemaIdentity>;
     startPairing(options: StartPairingOptions & { readonly profileDir: string }): Promise<PairingResult>;
@@ -296,6 +316,7 @@ export interface LoadedThreemaIdentity {
   readonly listBackfillCandidates?: ThreemaBridgeClient["listBackfillCandidates"];
   readonly fetchBackfillMessage?: ThreemaBridgeClient["fetchBackfillMessage"];
   readonly listUnsentMessages?: ThreemaBridgeClient["listUnsentMessages"];
+  readonly sendMessagesAgain?: ThreemaBridgeClient["sendMessagesAgain"];
   readonly finishSending?: () => Promise<void>;
 }
 

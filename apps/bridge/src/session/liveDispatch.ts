@@ -111,6 +111,8 @@ export function createClientFactory(deps: {
   onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
   onConnectionFailing: (target: ReconnectTarget) => void;
   onMessageGivenUp: (loginId: string) => void;
+  onUnsentCheckNeeded: (loginId: string) => void;
+  onSendingAgain: (loginId: string, messageId: string) => Promise<void>;
   /** For tests. */
   spawnChild?: ChildWorkerClientOptions["spawnChild"];
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
@@ -127,6 +129,8 @@ export function createClientFactory(deps: {
       logger,
       onConnectionFailing: () => deps.onConnectionFailing(login),
       onMessageGivenUp: () => deps.onMessageGivenUp(login.loginId),
+      onUnsentCheckNeeded: () => deps.onUnsentCheckNeeded(login.loginId),
+      onSendingAgain: async (messageId) => await deps.onSendingAgain(login.loginId, messageId),
       onIncomingMessage: (message) => {
         if (message.senderIdentity === undefined) {
           return;

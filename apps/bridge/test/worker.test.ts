@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Logger } from "pino";
 import type {
   BackfillCandidateList,
   BackfillFetchResult,
@@ -39,7 +40,8 @@ function makeFakeClient(overrides: Partial<ThreemaBridgeClient> = {}): ThreemaBr
       status: "failed",
       reason: "not faked"
     }),
-    listUnsentMessages: async () => [],
+    listUnsentMessages: async () => ({ messages: [], complete: true }),
+    sendMessagesAgain: async () => undefined,
     disconnect: async () => undefined,
     ...overrides
   };
@@ -207,13 +209,32 @@ void test("listBackfill and fetchBackfill commands forward their arguments and r
 
 void test("the listUnsent command returns the unsent messages", async () => {
   const { sent, send } = collectSends();
-  const result = [{ conversationTag: "contact-SENDER01", messageId: "1", createdAt: new Date(1000) }];
+  const messages = [{ conversationTag: "contact-SENDER01", messageId: "1", createdAt: new Date(1000) }];
+  const result = { messages, complete: false };
   const dispatcher = createWorkerDispatcher({
     client: makeFakeClient({ listUnsentMessages: async () => result }),
     send
   });
   await dispatcher.handleCommand({ kind: "command", type: "listUnsent", id: "list" });
   assert.deepEqual(sent, [{ kind: "response", id: "list", ok: true, result }]);
+});
+
+void test("the sendAgain command names the messages, and attemptSaved the one that is saved", async () => {
+  const { sent, send } = collectSends();
+  const calls: unknown[][] = [];
+  const dispatcher = createWorkerDispatcher({
+    client: makeFakeClient({ sendMessagesAgain: async (...args) => void calls.push(args) }),
+    send,
+    onAttemptSaved: (messageId) => calls.push([messageId])
+  });
+  const messages = [{ conversationTag: "contact-SENDER01", messageId: "1", newText: "new" }];
+  await dispatcher.handleCommand({ kind: "command", type: "sendAgain", id: "a", messages, heldBackIds: ["2"] });
+  await dispatcher.handleCommand({ kind: "command", type: "attemptSaved", id: "b", messageId: "1" });
+  assert.deepEqual(calls, [[messages, ["2"]], ["1"]]);
+  assert.deepEqual(sent, [
+    { kind: "response", id: "a", ok: true, result: undefined },
+    { kind: "response", id: "b", ok: true, result: undefined }
+  ]);
 });
 
 void test("disconnect command calls client.disconnect, replies ok, and does NOT exit the process", async () => {
@@ -333,6 +354,23 @@ void test("startPairing command returns an error response (not supported in load
   if (response.kind === "response" && !response.ok) {
     assert.match(response.error.message, /pairing not supported/);
   }
+});
+
+void test("a reaction to a message that was given up is no error in the log, other failures are", async () => {
+  const { sent, send } = collectSends();
+  const levels: string[] = [];
+  const logger = { info: () => levels.push("info"), error: () => levels.push("error") } as unknown as Logger;
+  const options = { conversationId: "contact-TESTID01", targetMessageId: "1", emoji: "x", action: "apply" } as const;
+  for (const name of ["MessageNotSentError", "Error"]) {
+    const sendReaction = () => Promise.reject(Object.assign(new Error("no"), { name }));
+    const dispatcher = createWorkerDispatcher({ client: makeFakeClient({ sendReaction }), send, logger });
+    await dispatcher.handleCommand({ kind: "command", type: "sendReaction", id: name, options });
+  }
+  assert.deepEqual(levels, ["info", "error"]);
+  assert.deepEqual(
+    sent.map((message) => message.kind === "response" && !message.ok && message.error.name),
+    ["MessageNotSentError", "Error"]
+  );
 });
 
 void test("sendReaction command calls client.sendReaction and returns ok with no result", async () => {
