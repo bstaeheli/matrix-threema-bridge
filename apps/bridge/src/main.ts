@@ -34,7 +34,7 @@ import { downloadMatrixThumbnail } from "./matrix/matrixThumbnail.js";
 import { DoublePuppetService } from "./matrix/DoublePuppet.js";
 import { BridgeSessionManager } from "./session/BridgeSessionManager.js";
 import { ReconnectSupervisor, type ReconnectTarget } from "./session/ReconnectSupervisor.js";
-import { sendSessionDownNotice } from "./session/sessionNotice.js";
+import { sendConnectionFailingNotice, sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "./session/sessionRefusal.js";
 import { unpairLogin } from "./session/unpairLogin.js";
 import { UnsentMessageReporter } from "./session/unsentMessages.js";
@@ -227,7 +227,16 @@ async function main(): Promise<void> {
       ownEvents,
       getReconnectSupervisor: () => reconnectSupervisor,
       onSessionFailed: (loginId, reason) => sessionManager.failSession(loginId, reason),
-      onSessionRefused
+      onSessionRefused,
+      onConnectionFailing: (target) => {
+        void sendConnectionFailingNotice(
+          { target, sessionManager, managementRooms: managementRoomManager, messenger, logger },
+          "⚠️ The connection to Threema keeps failing, so messages can be missing in both directions. The bridge " +
+            "keeps trying. If this does not end, ask your bridge administrator to restart the bridge. " +
+            `Send \`${config.bridge.command_prefix} status\` to see whether it works again.`
+        );
+      },
+      onMessageGivenUp: (loginId) => unsentMessages.onMessageGivenUp(loginId)
     });
 
     const sessionManager: BridgeSessionManager = new BridgeSessionManager({

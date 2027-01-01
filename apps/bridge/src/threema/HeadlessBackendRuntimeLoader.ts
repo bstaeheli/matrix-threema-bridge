@@ -112,6 +112,7 @@ export class HeadlessBackendRuntimeLoader {
       onOwnMessage: input.onOwnMessage,
       onConnectionError: input.onConnectionError,
       onConnectionState: input.onConnectionState,
+      onMessageGivenUp: input.onMessageGivenUp,
       ...(onLog ? { onLog } : {})
     })) as {
       sendTextMessage?: (identity: string, text: string, quotedMessageId?: string) => Promise<{ messageId: string }>;
@@ -238,6 +239,7 @@ export class HeadlessBackendRuntimeLoader {
       plugins: [
         createVirtualRuntimeModulePlugin(createVirtualRuntimeSource()),
         createVendorBlobFetchHardeningPlugin(),
+        createVendorConnectionEndPlugin(),
         createVendorDeviceInfoPlugin(),
         createAliasBundlingPlugin(this.#buildWiring.aliases, resolvedAliasSpecifiers, unresolvedAliasSpecifiers),
         createHeadlessExternalDependencyRecorderPlugin(externalDependencySpecifiers, this.#upstreamRoot)
@@ -552,6 +554,40 @@ function createVendorDeviceInfoPlugin(): Plugin {
         contents: patchDeviceInfo(readFileSync(args.path, "utf8")),
         loader: "ts"
       }));
+    }
+  };
+}
+
+/**
+ * In two places, upstream does not wait for something that writes to the connection, and takes it for impossible that it
+ * fails: when it reflects the "sent" state of a message, and when a message from another device comes in while a task
+ * waits for an answer. Both fail if the connection ends at that moment, and the unhandled rejection would end the worker
+ * with everything that waits. Nothing is lost by ignoring that: the task fails too and runs again, and the message from
+ * the other device was not acknowledged, so the server sends it again.
+ */
+export function patchConnectionEnd(source: string): string {
+  const marker = ".catch(assertUnreachable);";
+  if (source.split(marker).length !== 2) {
+    throw new Error("The vendor source no longer matches the patch for the end of the connection");
+  }
+  const patched = source.replace(
+    marker,
+    ".catch((error: unknown) => error instanceof EndedConnection ? undefined : assertUnreachable(error as never));"
+  );
+  return `import {ConnectionClosed as EndedConnection} from '~/common/error';\n${patched}`;
+}
+
+function createVendorConnectionEndPlugin(): Plugin {
+  return {
+    name: "headless-vendor-connection-end",
+    setup(buildContext) {
+      buildContext.onLoad(
+        { filter: /[\\/]protocol[\\/]task[\\/](csp[\\/]outgoing-csp-messages|manager)\.ts$/ },
+        (args) => ({
+          contents: patchConnectionEnd(readFileSync(args.path, "utf8")),
+          loader: "ts"
+        })
+      );
     }
   };
 }

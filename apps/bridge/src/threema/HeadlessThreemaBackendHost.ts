@@ -146,6 +146,8 @@ export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly onConnectionError?: (error: Error) => void;
   /** Upstream's `ConnectionState`, now and with each change. */
   readonly onConnectionState?: (state: number) => void;
+  /** A message of this session could not be sent and is not tried again; `listUnsentMessages` names it. */
+  readonly onMessageGivenUp?: () => void;
 }
 
 export interface BackendPairInput extends StartPairingOptions {

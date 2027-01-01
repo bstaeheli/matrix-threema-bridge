@@ -95,6 +95,8 @@ export function createClientFactory(deps: {
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
   onSessionRefused: (target: ReconnectTarget, refusal: SessionRefusal) => void;
+  onConnectionFailing: (target: ReconnectTarget) => void;
+  onMessageGivenUp: (loginId: string) => void;
   /** For tests. */
   spawnChild?: ChildWorkerClientOptions["spawnChild"];
 }): (login: { profileDir: string; ownerMatrixUserId: string; loginId: string }) => ThreemaBridgeClient {
@@ -109,6 +111,8 @@ export function createClientFactory(deps: {
       tlsPinning: config.threema.tls_pinning,
       startupTimeoutMs: config.threema.worker_startup_timeout_seconds * 1000,
       logger,
+      onConnectionFailing: () => deps.onConnectionFailing(login),
+      onMessageGivenUp: () => deps.onMessageGivenUp(login.loginId),
       onIncomingMessage: (message) => {
         if (message.senderIdentity === undefined) {
           return;

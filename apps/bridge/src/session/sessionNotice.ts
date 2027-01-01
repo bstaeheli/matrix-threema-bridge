@@ -3,7 +3,7 @@ import type { Logger } from "pino";
 import type { ManagementMessenger } from "../management/ManagementCommandHandler.js";
 import { describeError } from "../matrix/homeserverErrors.js";
 import type { ManagementRoomManager } from "../matrix/ManagementRoomManager.js";
-import type { BridgeSessionManager } from "./BridgeSessionManager.js";
+import type { BridgeSessionManager, UserBridgeSessionSnapshot } from "./BridgeSessionManager.js";
 import type { ReconnectTarget } from "./ReconnectSupervisor.js";
 
 export interface SessionNoticeOptions {
@@ -18,24 +18,42 @@ export interface SessionNoticeOptions {
 
 const MAX_ATTEMPTS = 60;
 
-/**
- * Tells the owner once that a session is down. If the homeserver is away, tries again for about an hour,
- * unless the session is up again or the login was removed meanwhile.
- */
+/** Tells the owner once that a session is down. */
 export async function sendSessionDownNotice(options: SessionNoticeOptions, body: string): Promise<void> {
+  await sendSessionNotice(options, body, ({ sessionStatus }) => !["running", "starting"].includes(sessionStatus));
+}
+
+/** Tells the owner once that the connection of a running session does not work. */
+export async function sendConnectionFailingNotice(options: SessionNoticeOptions, body: string): Promise<void> {
+  await sendSessionNotice(
+    options,
+    body,
+    ({ sessionStatus, connection }) => sessionStatus === "running" && connection === "failing"
+  );
+}
+
+/**
+ * In the management room. If the homeserver is away, tries again for about an hour, unless the notice does not
+ * apply any more or the login was removed meanwhile.
+ */
+async function sendSessionNotice(
+  options: SessionNoticeOptions,
+  body: string,
+  applies: (status: UserBridgeSessionSnapshot) => boolean
+): Promise<void> {
   const { ownerMatrixUserId, loginId } = options.target;
   for (let attempt = 1; ; attempt++) {
     try {
       const statuses = await options.sessionManager.listStatuses(ownerMatrixUserId);
-      const status = statuses.find((s) => s.loginId === loginId)?.sessionStatus;
-      if (status === undefined || status === "running" || status === "starting") return;
+      const status = statuses.find((s) => s.loginId === loginId);
+      if (status === undefined || !applies(status)) return;
       const roomId = await options.managementRooms.ensureManagementRoom(options.target);
       await options.messenger.sendNotice(roomId, body);
       return;
     } catch (err) {
       options.logger.error(
         { ...describeError(err), loginId, attempt },
-        "Could not report the end of a Threema session"
+        "Could not tell the user about a problem with the Threema session"
       );
       if (attempt >= MAX_ATTEMPTS) return;
     }

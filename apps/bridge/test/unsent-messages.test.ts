@@ -236,6 +236,101 @@ void describe("messages that Threema never confirmed", () => {
     });
   }
 
+  void test("are named as not sent if they were given up before anything was sent, once each", async () => {
+    const { reporter, unsent, notices, leaveUnsent, restart } = await setup();
+    await leaveUnsent("1");
+    await restart();
+    const giveUp = async (id: string, mayHaveArrived: boolean) => {
+      await leaveUnsent(id);
+      unsent.push({ ...unsent.pop()!, givenUp: { mayHaveArrived } });
+    };
+    await giveUp("2", false);
+    await giveUp("3", true);
+    reporter.onMessageGivenUp("alice");
+    reporter.onMessageGivenUp("alice");
+    reporter.onMessageGivenUp("bob");
+    await delay(20);
+    await restart();
+    const texts = notices.map(({ body }) => body.replace(/\n- .*\//, "\n- ")).slice(1);
+    assert.deepEqual(texts.toSorted(), [
+      "The bridge could not send this message to Threema, and does not try it again:\n- $2\n" +
+        "If you still want to send it, please do it again.",
+      "Threema never confirmed this message, so it may not have arrived:\n- $3\n" +
+        "Check in the Threema app whether it arrived before you send it again."
+    ]);
+  });
+
+  void test("are reported although the bridge saves their event a moment later, but it does not look for ever", async () => {
+    const { reporter, events, unsent, client, notices, restart } = await setup();
+    await restart();
+    let lookups = 0;
+    const list = client.listUnsentMessages;
+    client.listUnsentMessages = async () => {
+      lookups += 1;
+      if (lookups === 2) {
+        const threemaMessageId = "1";
+        await events.recordEvent({
+          ...alice,
+          direction: "matrix-to-threema",
+          matrixEventId: "$1",
+          threemaMessageId
+        });
+      }
+      return await list();
+    };
+    const message = { conversationTag: "contact-ECHOECHO", createdAt: new Date(), givenUp: { mayHaveArrived: false } };
+    unsent.push({ ...message, messageId: "1" }, { ...message, messageId: "unknown" });
+    reporter.onMessageGivenUp("alice");
+    await delay(50);
+    assert.deepEqual([notices.length, lookups], [1, 3]);
+  });
+
+  void test("are not named twice if the homeserver took a notice without an answer and another one is given up", async () => {
+    const { reporter, options, unsent, notices, leaveUnsent, restart, end } = await setup();
+    const { sendNotice } = options;
+    const taken = new Map<string, string>();
+    let isAnswering = false;
+    options.sendNotice = async (roomId, body, transactionId) => {
+      if (!taken.has(transactionId)) await sendNotice(roomId, body, transactionId);
+      taken.set(transactionId, body);
+      if (!isAnswering) throw new Error("no answer");
+    };
+    await leaveUnsent("1");
+    await restart();
+    await leaveUnsent("2");
+    reporter.onMessageGivenUp("alice");
+    await delay(30);
+    isAnswering = true;
+    await delay(200);
+    assert.deepEqual(
+      notices.map(({ body }) => body.match(/\$\d/g)),
+      [["$1"], ["$2"]]
+    );
+    assert.equal(unsent.length, 2);
+    end();
+  });
+
+  void test("are not named while they are being deleted, nor a second time if the deletion fails", async () => {
+    const { reporter, unsent, notices, leaveUnsent, restart, end } = await setup();
+    await leaveUnsent("1");
+    await restart();
+    const [first] = unsent;
+    unsent[0] = { ...first!, isBeingDeleted: true };
+    await leaveUnsent("2");
+    await leaveUnsent("3");
+    unsent[2] = { ...unsent[2]!, isBeingDeleted: true };
+    reporter.onMessageGivenUp("alice");
+    await delay(20);
+    unsent[0] = first!;
+    reporter.onMessageGivenUp("alice");
+    await delay(20);
+    assert.deepEqual(
+      notices.map(({ body }) => body.match(/\$\d/g)),
+      [["$1"], ["$2"]]
+    );
+    end();
+  });
+
   void test("are not reported by a session that has ended, nor twice if the next one starts meanwhile", async () => {
     const { options, client, notices, logged, leaveUnsent, restart, end } = await setup();
     await leaveUnsent("1");
@@ -321,7 +416,7 @@ void describe("unsent messages in the runtime", () => {
   interface UnsentMessages {
     list(): { conversationTag: string; messageId: string }[];
     isLeftOver(message: unknown): boolean;
-    deleteLeftOver(conversation: unknown, messageId: string): Promise<boolean>;
+    deleteOwnMessage(conversation: unknown, messageId: string): Promise<void>;
   }
 
   function setupRuntime(messages: readonly { id: bigint; ctx?: number; type?: string; view?: object }[]) {
@@ -346,7 +441,10 @@ void describe("unsent messages in the runtime", () => {
           receiver: () => ({ get: () => ({ controller: { notificationTag: "contact-ECHOECHO" } }) }),
           getAllMessages: () => ({ get: () => stores }),
           getMessage: (id: bigint) => stores.find((store) => store.get().view.id === id),
-          markMessageAsDeleted: { fromSync: (_: unknown, id: bigint) => void steps.push(`mark ${id}`) }
+          markMessageAsDeleted: {
+            fromSync: (_: unknown, id: bigint) => void steps.push(`mark ${id}`),
+            fromLocal: async (id: bigint) => void steps.push(`upstream ${id}`)
+          }
         }
       })
     };
@@ -377,8 +475,10 @@ void describe("unsent messages in the runtime", () => {
     const create = new Function("hlog", "OutgoingDeleteMessageTask", `${code}\nreturn createUnsentMessages;`)(
       () => {},
       Delete
-    ) as (handle: unknown) => UnsentMessages;
-    return { unsent: create(handle), conversation, steps, stores };
+    ) as (handle: unknown, guard: { getLost: (id: bigint) => { written: boolean } | undefined }) => UnsentMessages;
+    const lost = new Map<bigint, { written: boolean }>();
+    const unsent = create(handle, { getLost: (id) => lost.get(id) });
+    return { unsent, lost, conversation, steps, stores, services: handle.connectionManager._services };
   }
 
   void test("lists own messages from before this start that are not sent, oldest first", () => {
@@ -433,21 +533,58 @@ void describe("unsent messages in the runtime", () => {
     );
   });
 
-  void test("deletes a message that was never sent, which upstream's own deletion cannot", async () => {
+  void test("lists what was given up in this session, and refuses its edits", () => {
+    const createdAt = new Date(Date.now() + HOUR);
+    const { unsent, lost, stores } = setupRuntime([
+      { id: 1n, view: { createdAt } },
+      { id: 2n, view: { createdAt } },
+      { id: 3n, view: { createdAt } }
+    ]);
+    lost.set(1n, { written: false });
+    lost.set(2n, { written: true });
+    const message = { conversationTag: "contact-ECHOECHO", createdAt };
+    assert.deepEqual(unsent.list(), [
+      { ...message, messageId: "1", givenUp: { mayHaveArrived: false } },
+      { ...message, messageId: "2", givenUp: { mayHaveArrived: true } }
+    ]);
+    assert.deepEqual(
+      stores.map((store) => unsent.isLeftOver(store.get())),
+      [true, true, false]
+    );
+  });
+
+  void test("deletes own messages, also unsent ones, without upstream's deletion, which locks the chat", async () => {
     const { unsent, conversation, steps } = setupRuntime([
       { id: 1n },
-      { id: 2n, view: { createdAt: new Date(Date.now() + HOUR) } }
+      { id: 2n, view: { sentAt: new Date() } },
+      { id: 3n, type: "deleted" },
+      { id: 4n, ctx: 0 }
     ]);
-    assert.equal(await unsent.deleteLeftOver(conversation, "2"), false, "still in the queue: a normal deletion");
-    assert.equal(await unsent.deleteLeftOver(conversation, "1"), true);
-    assert.deepEqual(steps, ["delete 1 as sent", "mark 1"]);
+    for (const id of ["1", "2", "3", "4", "5"]) await unsent.deleteOwnMessage(conversation, id);
+    assert.deepEqual(steps, ["delete 1 as sent", "mark 1", "delete 2 as sent", "mark 2", "upstream 4", "upstream 5"]);
   });
 
   void test("deletes only once, if Matrix reports the deletion while Threema is not connected", async () => {
     const { unsent, conversation, steps } = setupRuntime([{ id: 1n }]);
-    const deletions = [unsent.deleteLeftOver(conversation, "1"), unsent.deleteLeftOver(conversation, "1")];
-    assert.deepEqual(unsent.list(), []);
-    assert.deepEqual(await Promise.all(deletions), [true, true]);
+    const deletions = [unsent.deleteOwnMessage(conversation, "1"), unsent.deleteOwnMessage(conversation, "1")];
+    assert.deepEqual(
+      unsent.list().map(({ messageId, isBeingDeleted }) => [messageId, isBeingDeleted]),
+      [["1", true]]
+    );
+    await Promise.all(deletions);
+    assert.deepEqual(steps, ["delete 1 as sent", "mark 1"]);
+  });
+
+  void test("after a deletion that failed, the message is listed again and can be deleted", async () => {
+    const { unsent, conversation, steps, services } = setupRuntime([{ id: 1n }]);
+    const { schedule } = services.taskManager;
+    services.taskManager.schedule = async () => {
+      throw new Error("given up");
+    };
+    await assert.rejects(unsent.deleteOwnMessage(conversation, "1"), /^Error: given up$/);
+    assert.equal(unsent.list().length, 1);
+    services.taskManager.schedule = schedule;
+    await unsent.deleteOwnMessage(conversation, "1");
     assert.deepEqual(steps, ["delete 1 as sent", "mark 1"]);
   });
 });

@@ -178,6 +178,7 @@ async function startClient(calls: unknown[][]) {
     getReconnectSupervisor: () => ({}),
     onSessionFailed: () => {},
     onSessionRefused: () => {},
+    onMessageGivenUp: (loginId: string) => calls.push(["given up", loginId]),
     spawnChild: () => child as unknown as ChildHandle
   } as unknown as Parameters<typeof createClientFactory>[0])({
     profileDir: "/fake",
@@ -262,4 +263,11 @@ void test("a contact's file that is still being downloaded is passed on, an empt
     calls.map(([name]) => name),
     ["deliver"]
   );
+});
+
+void test("a message that was given up is reported for its login", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  await emit("messageGivenUp", {});
+  assert.deepEqual(calls, [["given up", "alice"]]);
 });

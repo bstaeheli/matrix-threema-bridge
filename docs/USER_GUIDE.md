@@ -90,10 +90,17 @@ message is a command only with the prefix. In a portal room, a message without i
 - **"Your Threema session is not active"**: the bridge is not connected to Threema for you, and nothing was sent.
   Send `!threema status`. It says what you have to do.
 - **"The connection keeps failing"** in `!threema status`: the bridge reaches Threema, but each connection ends again
-  soon, for example because one message can never be sent. Until this ends, messages can be missing in both
-  directions. If it takes longer than a few minutes, ask your administrator to restart the bridge.
+  soon. Until this ends, messages can be missing in both directions. If it takes longer than 5 minutes, the bridge
+  tells you in the management room. If it does not end then, ask your administrator to restart the bridge.
 - **`!threema status` says "Connected", but nothing arrives**: the bridge may not have noticed yet that the connection
   was cut, or the upload of a file hangs. Try `!threema status` again after a few minutes.
+- **A message or file does not arrive, but later ones do**: if something cannot be sent, the bridge sends your other
+  messages first and tries again after growing pauses, for about 20 minutes. So it can arrive after messages that you
+  wrote later. If you delete it in Matrix meanwhile, it is not sent.
+- **"The bridge could not send this message to Threema, and does not try it again"**: nothing was sent. If you still want
+  to send it, please do it again.
+- **"Threema never confirmed this message"**: it may have arrived all the same. Look in the Threema app before you send
+  it again. You cannot edit it or react to it any more, but you can delete it.
 - **"Threema session stopped" or "Threema session ended"**: the bridge does not try again by itself. The message
   says whether you have to link your account again with `!threema pair`, or whether your administrator has to act.
   Your rooms and messages stay.
@@ -106,6 +113,9 @@ message is a command only with the prefix. In a portal room, a message without i
   you send it again.
 - **"Something went wrong in the bridge"**: try again. If that does not help, tell your administrator when it
   happened. The details are in the log of the bridge.
+
+When the bridge is stopped, it waits up to 10 seconds for messages that Threema has not received yet. A large file can
+take longer, so do not send one right before a stop or an update.
 
 ## Important to know
 
