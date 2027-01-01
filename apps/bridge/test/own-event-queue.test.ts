@@ -27,18 +27,14 @@ function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: nu
     retryDelayMs: options.retryDelayMs ?? 1,
     maxAgeMs: options.maxAgeMs ?? 5_000
   });
-  const add = (owner: string, name: string, fail = () => homeserver.fail?.(), bytes = 0) =>
-    queue.add(
-      owner,
-      async () => {
-        (attempts[name] ??= []).push(Date.now());
-        await Promise.resolve();
-        const error = fail();
-        if (error !== undefined) throw error;
-        done.push(name);
-      },
-      bytes
-    );
+  const add = (owner: string, name: string, fail = () => homeserver.fail?.()) =>
+    queue.add(owner, async () => {
+      (attempts[name] ??= []).push(Date.now());
+      await Promise.resolve();
+      const error = fail();
+      if (error !== undefined) throw error;
+      done.push(name);
+    });
   return { queue, logs, contexts, notices, done, attempts, homeserver, add };
 }
 
@@ -112,7 +108,7 @@ void test("events are dropped after the time limit, with one notice once the hom
   await delay(150);
   assert.equal(t.notices.length, 1);
   assert.equal(t.notices[0]!.owner, ALICE);
-  assert.match(t.notices[0]!.body, /\b3 of your messages or reactions/);
+  assert.match(t.notices[0]!.body, /\b3 of your reactions/);
   assert.deepEqual(t.done, []);
 
   // A later outage is reported again.
@@ -153,58 +149,4 @@ void test("the shutdown ends all waits, and nothing is sent after it", async () 
   await delay(120);
   assert.deepEqual(t.done, []);
   assert.deepEqual(Object.keys(t.attempts), ["1"]);
-});
-
-const MB = 1024 * 1024;
-
-void test("the files that wait during an outage are limited per owner and altogether", async () => {
-  const t = setup();
-  t.homeserver.fail = unavailable;
-  const file = (owner: string, name: string, bytes: number) => t.add(owner, name, undefined, bytes);
-  for (const owner of [ALICE, BOB, "@carol:x"]) t.add(owner, `text of ${owner}`);
-  await until(() => Object.keys(t.attempts).length === 3); // all have failed once
-  file(ALICE, "a1", 60 * MB);
-  file(ALICE, "a2", 60 * MB); // more than 100 MB for one owner
-  file(ALICE, "a3", 40 * MB);
-  file(BOB, "b1", 80 * MB);
-  file("@carol:x", "c1", 60 * MB); // more than 200 MB altogether
-  file("@carol:x", "c2", 10 * MB);
-  t.add(ALICE, "a4"); // text is not affected
-  t.homeserver.fail = undefined;
-  await until(() => t.done.length === 8 && t.notices.length === 2);
-  assert.deepEqual(t.done.filter((name) => !name.startsWith("text")).sort(), ["a1", "a3", "a4", "b1", "c2"]);
-  assert.deepEqual(t.notices.map(({ owner }) => owner).sort(), [ALICE, "@carol:x"]);
-
-  // What was sent does not count any more.
-  t.homeserver.fail = unavailable;
-  t.add(ALICE, "again");
-  await until(() => t.attempts["again"] !== undefined);
-  file(ALICE, "a5", 100 * MB);
-  t.homeserver.fail = undefined;
-  await until(() => t.done.includes("a5"));
-});
-
-void test("a single file larger than all limits is still sent", async () => {
-  const t = setup();
-  t.homeserver.fail = unavailable;
-  t.add(ALICE, "text");
-  await until(() => t.attempts["text"] !== undefined);
-  t.add(ALICE, "huge", undefined, 1000 * MB);
-  t.homeserver.fail = undefined;
-  await until(() => t.done.includes("huge"));
-  assert.deepEqual(t.notices, []);
-});
-
-void test("many files at once are not dropped while the homeserver works, but if it does not answer", async (context) => {
-  context.mock.timers.enable({ apis: ["Date"] });
-  const t = setup();
-  const answer = Promise.withResolvers<void>();
-  t.queue.add(ALICE, () => answer.promise, 80 * MB);
-  t.add(ALICE, "2", undefined, 80 * MB);
-  t.add(ALICE, "3", undefined, 80 * MB);
-  context.mock.timers.tick(61_000);
-  t.add(ALICE, "4", undefined, 80 * MB);
-  answer.resolve();
-  await until(() => t.notices.length === 1);
-  assert.deepEqual(t.done, ["2", "3"]);
 });

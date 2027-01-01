@@ -178,15 +178,39 @@ const mediaTypes = { BACKFILL_MEDIA_TYPES: ["file", "image", "video", "audio"], 
 
 function list(conversations: unknown[], sinceMs = 0): BackfillCandidateList {
   const handle = { model: { conversations: { getAll: () => value(conversations) } } };
-  return runtimeFunction<(handle: unknown, sinceMs: number) => BackfillCandidateList>(
-    "listBackfillCandidates",
-    mediaTypes
-  )(handle, sinceMs);
+  const describeOwn = runtimeFunction<(view: unknown) => object>("describeOwn", {});
+  return runtimeFunction<(handle: unknown, sinceMs: number) => BackfillCandidateList>("listBackfillCandidates", {
+    ...mediaTypes,
+    describeOwn
+  })(handle, sinceMs);
 }
+
+void test("own messages are listed in the order of the chat, also if they were sent long after they were written", () => {
+  const ownText = (id: number, createdAt: number, ordinal = createdAt) =>
+    value<FakeMessage>({
+      type: "text",
+      view: { id: BigInt(id), direction: 1, createdAt: new Date(createdAt), ordinal, text: "own" }
+    });
+  const messages = [ownText(1, 50), ownText(2, 60, 300), fakeText(3, 200), ownText(4, 250), ownText(5, 400, 90)];
+  const { candidates, complete } = list([fakeConversation("GOOD0001", messages)], 100);
+  assert.equal(complete, true);
+  assert.deepEqual(
+    candidates.map(({ messageId, receivedAt, own }) => [messageId, receivedAt.getTime(), own?.createdAt.getTime()]),
+    [
+      ["5", 90, 400],
+      ["3", 200, undefined],
+      ["4", 250, 250],
+      ["2", 300, 60]
+    ]
+  );
+});
 
 void test("backfill lists every inbound message across conversations, oldest first and without a cap", () => {
   const busy = Array.from({ length: 700 }, (_, i) => fakeText(1000 + i, 5000 + i));
-  const outbound = value({ type: "text", view: { id: 1n, text: "own" } });
+  const outbound = value({
+    type: "text",
+    view: { id: 1n, direction: 1, createdAt: new Date(5), ordinal: 5, text: "own" }
+  });
   const deleted = value({ type: "deleted", view: { id: 2n, receivedAt: new Date(4000) } });
   const { candidates, complete } = list(
     [
@@ -196,7 +220,7 @@ void test("backfill lists every inbound message across conversations, oldest fir
     10
   );
 
-  assert.equal(complete, true, "own and deleted messages are not failures");
+  assert.equal(complete, true, "older and deleted messages are not failures");
   assert.equal(candidates.length, 701);
   assert.deepEqual(candidates[0], { conversationTag: "contact-QUIET001", messageId: "3", receivedAt: new Date(4500) });
 });

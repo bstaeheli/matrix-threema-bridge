@@ -68,7 +68,7 @@ export interface BackfillCandidateList {
   readonly complete: boolean;
 }
 
-export type BackfillCandidate = Pick<BackfillMessage, "conversationTag" | "messageId" | "receivedAt">;
+export type BackfillCandidate = Pick<BackfillMessage, "conversationTag" | "messageId" | "receivedAt" | "own">;
 
 export type BackfillFetchResult =
   | { readonly status: "ok"; readonly message: BackfillMessage }
@@ -107,7 +107,10 @@ export interface BackfillMessage {
   readonly messageId: string;
   /** Decimal Threema message id this text message quotes (reply), if any. */
   readonly quotedMessageId?: string;
+  /** The place in the order of all messages. For an own message, when it was sent, or else written. */
   readonly receivedAt: Date;
+  /** Set for a message of the owner. */
+  readonly own?: { readonly createdAt: Date };
 }
 
 export interface IncomingThreemaGroupMember {
@@ -133,7 +136,10 @@ export interface IncomingThreemaMessageEvent {
   readonly messageId: string;
   /** Decimal Threema message id this text message quotes (reply), if any. */
   readonly quotedMessageId?: string;
+  /** See {@link BackfillMessage.receivedAt}. */
   readonly receivedAt: Date;
+  /** Set for a message of the owner. */
+  readonly own?: { readonly createdAt: Date };
 }
 
 /**
@@ -144,19 +150,8 @@ export interface IncomingThreemaMessageEvent {
  * reflection of bridge-sent (Matrix→Threema) messages; the adapter's pending-echo tracker and the
  * router's events-store backstop both swallow those before they reach the bridge.
  */
-export interface IncomingThreemaOwnMessageEvent {
-  readonly senderIdentity?: string;
-  readonly senderName?: string;
-  readonly senderAvatarBytes?: Uint8Array;
-  readonly body?: string;
-  readonly media?: BackfillMessageMedia;
-  readonly groupName?: string;
-  readonly groupMembers?: readonly IncomingThreemaGroupMember[];
-  readonly groupAvatarBytes?: Uint8Array;
-  readonly conversationTag: string;
-  readonly messageId: string;
-  /** Decimal Threema message id this message quotes (reply), if any. */
-  readonly quotedMessageId?: string;
+export interface IncomingThreemaOwnMessageEvent extends IncomingThreemaMessageEvent {
+  readonly own: { readonly createdAt: Date };
 }
 
 /** A reaction observed on a Threema message (a remote party reacted to a bridged message). */

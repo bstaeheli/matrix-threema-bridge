@@ -45,9 +45,9 @@ too, because a phone can link only two computers.
   reactions, edits and deletions. If it refuses
   a single message several times (for example a file that is too large), the bridge gives up and tells you
   in the management room who sent it and when. You can read it in the Threema app.
-- Messages that you write in Threema yourself, on your phone or another device, while the bridge is stopped do not
-  appear in Matrix, not even with double puppeting
-  ([#175](https://github.com/bstaeheli/matrix-threema-bridge/issues/175)). In Threema, nothing is missing.
+- Messages that you write in Threema yourself, on your phone or another device, while the bridge is stopped appear
+  in Matrix after the next start, if [double puppeting](#what-you-do-on-your-own-phone) was already on. Your reactions
+  from that time do not.
 
 ### What you do on your own phone
 
@@ -59,9 +59,9 @@ everything you send from Matrix, works either way.
 With double puppeting, a message from your own phone also opens the portal room of a 1:1 chat, but not of a
 group ([#121](https://github.com/bstaeheli/matrix-threema-bridge/issues/121)).
 
-If the homeserver is unavailable, the bridge repeats your messages and reactions for up to 10 minutes. If some are
-still missing after that, the management room shows how many. Your contacts have received them in any case. Many
-large files (more than 100 MB together) can be missing earlier.
+If the homeserver is unavailable, your messages appear once it is back, like those of your contacts. The bridge repeats
+your reactions for up to 10 minutes. If some are still missing after that, the management room shows how many. Your
+contacts have received them in any case.
 
 `!threema status` shows whether it is on and works for you. If the homeserver does not
 let the bridge act as you, you also get a notice in the management room. Only the

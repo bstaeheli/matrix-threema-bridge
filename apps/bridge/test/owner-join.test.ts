@@ -163,7 +163,9 @@ async function setup(options: { failedOwnerJoins?: number; ownerJoinMs?: number 
     /** Resolves when the queue is done with the message. */
     return (id: string) =>
       new Promise<void>((done) => {
-        queue.add(OWNER, () => router.routeOwnMessage({ ...chat, threemaMessageId: id, body: id }));
+        queue.add(OWNER, async () => {
+          await router.routeOwnMessage({ ...chat, threemaMessageId: id, body: id, createdAt: new Date() });
+        });
         queue.add(OWNER, () => Promise.resolve(done()));
       });
   };

@@ -27,6 +27,8 @@ const PENDING_ANCHOR_KEY = "offline_backfill_since";
 /** bridge_state key: IDs of the messages that were given up, separated by commas. */
 const GIVEN_UP_KEY = "given_up_messages";
 const MAX_SAVED_GIVEN_UP = 100;
+/** bridge_state key: since when double puppeting is on, in epoch ms. */
+const OWN_SINCE_KEY = "own_messages_since";
 /** How far to look back for a login without any bridged event. */
 const DEFAULT_WINDOW_MS = 7 * 24 * 3600 * 1000;
 /**
@@ -69,6 +71,8 @@ export interface ContactMessageDeliveryOptions {
   readonly bridgeState: BridgeStateStore;
   readonly changes: Pick<SqlContactChangeStore, "add" | "delete" | "list">;
   readonly logger: Logger;
+  /** Double puppeting: the messages that the owner writes in the Threema app are sent too. */
+  readonly sendsOwnMessages: boolean;
   /** Shows the owner a text in the management room. */
   readonly notifyOwner: (ownerMatrixUserId: string, body: string) => Promise<void>;
   /** Asked after a send without an answer: is the homeserver away, or is it about that message? */
@@ -80,8 +84,8 @@ export interface ContactMessageDeliveryOptions {
 type LoginKey = Pick<UserLogin, "ownerMatrixUserId" | "loginId">;
 
 /**
- * Brings the messages of a login's contacts to Matrix, each one once. Live messages are sent directly, once
- * the ones before them are.
+ * Brings the messages of a login's contacts, and those of its owner from the Threema app, to Matrix, each one once.
+ * Live messages are sent directly, once the ones before them are.
  * What was received while the worker was not running (#90), and what could not be sent (#124), is sent in
  * a pass over Threema's message store, which is repeated until nothing is missing.
  */
@@ -120,10 +124,9 @@ export class ContactMessageDelivery {
   }
 
   /**
-   * To be called before something of the owner is sent in a chat: a reaction or an answer to a message needs
-   * that message in Matrix. Waits for the first pass after a start, then tries the missing messages of the chat
-   * once. Throws a {@link HomeserverUnavailableError} if that did not get through to the end, but not if Matrix
-   * refuses them.
+   * To be called before a reaction of the owner is sent in a chat: it needs its message in Matrix. Waits for the
+   * first pass after a start, then tries the missing messages of the chat once. Throws a
+   * {@link HomeserverUnavailableError} if that did not get through to the end, but not if Matrix refuses them.
    */
   public async catchUp(login: LoginKey, conversationId: string): Promise<void> {
     await this.#logins.get(loginKey(login))?.catchUp(conversationId);
@@ -143,11 +146,6 @@ export class ContactMessageDelivery {
    */
   public async deliverChange(login: LoginKey, change: IncomingContactChange): Promise<void> {
     await this.#forLogin(login).deliverChange(change);
-  }
-
-  /** A message of the owner is on its way to Matrix too, until the returned function is called. */
-  public expectOwnMessage(login: LoginKey, messageId: string): () => void {
-    return this.#forLogin(login).expect(messageId);
   }
 
   #forLogin(login: LoginKey): LoginDelivery {
@@ -234,6 +232,10 @@ class LoginDelivery {
   #unlistedSince: number | undefined;
   readonly #missing = new Map<string, MissingMessage>();
   readonly #givenUp = new Set<string>();
+  /** Messages of the owner that are not to be sent. */
+  readonly #skipped = new Set<string>();
+  /** Older messages of the owner are not sent: double puppeting was not on yet. Undefined while it is off. */
+  #ownSince: number | undefined;
   /** The oldest first. */
   readonly #changes = new Set<PendingChange>();
   #changesLoaded = false;
@@ -282,11 +284,31 @@ class LoginDelivery {
     this.#savedAnchor = pending === undefined ? undefined : Number(pending);
     this.#unlistedSince = Math.min(this.#savedAnchor ?? Infinity, this.#unlistedSince ?? Infinity, fresh);
     await this.#saveAnchor();
+    await this.#pinOwnSince();
     if (this.#changesLoaded) return;
     for (const change of await this.#options.changes.list(ownerMatrixUserId, loginId)) {
       void this.#tryChangeOnce(this.#addChange(change));
     }
     this.#changesLoaded = true;
+  }
+
+  async #pinOwnSince(): Promise<void> {
+    const { bridgeState, sendsOwnMessages } = this.#options;
+    const { ownerMatrixUserId, loginId } = this.#login;
+    if (!sendsOwnMessages) {
+      await bridgeState.delete(ownerMatrixUserId, loginId, OWN_SINCE_KEY);
+      return;
+    }
+    const saved = await bridgeState.get(ownerMatrixUserId, loginId, OWN_SINCE_KEY);
+    this.#ownSince = saved === undefined ? Date.now() : Number(saved);
+    if (saved === undefined) {
+      await bridgeState.set(ownerMatrixUserId, loginId, OWN_SINCE_KEY, String(this.#ownSince));
+    }
+  }
+
+  #isWanted({ own, messageId }: BackfillCandidate): boolean {
+    if (this.#givenUp.has(messageId) || this.#skipped.has(messageId)) return false;
+    return own === undefined || (this.#ownSince !== undefined && own.createdAt.getTime() >= this.#ownSince);
   }
 
   /** The session is up. Returns what ends its work. */
@@ -351,6 +373,7 @@ class LoginDelivery {
 
   public async deliver(message: IncomingThreemaMessageEvent): Promise<void> {
     const { conversationTag, messageId, mediaPending } = message;
+    if (message.own !== undefined && !this.#isWanted(message)) return;
     if (mediaPending) {
       await this.#uninterrupted(this.#expectFile(message));
       return;
@@ -365,7 +388,7 @@ class LoginDelivery {
       await (inOrder ? this.#deliverInOrder(message) : this.#deliverNow(message));
     })();
     if (!isLate) this.#sending.set(conversationTag, step);
-    const arrived = this.expect(messageId);
+    const arrived = this.#expect(messageId);
     try {
       await this.#uninterrupted(step);
     } finally {
@@ -385,10 +408,9 @@ class LoginDelivery {
   async #deliverNow(message: IncomingThreemaMessageEvent): Promise<void> {
     const { conversationTag, messageId } = message;
     // The owner has not seen the file that comes now. What they read from here on may be this one.
-    if (this.#missing.has(messageId)) this.#heldReadReceipts.delete(conversationTag);
+    if (this.#missing.has(messageId) && message.own === undefined) this.#heldReadReceipts.delete(conversationTag);
     try {
-      await this.#send(message);
-      this.#bridged++;
+      if (await this.#send(message)) this.#bridged++;
       if (this.#missing.delete(messageId)) await this.#saveAnchor();
     } catch (err) {
       const { loginId } = this.#login;
@@ -418,9 +440,13 @@ class LoginDelivery {
     await this.#saveAnchor();
   }
 
-  async #send(message: IncomingThreemaMessageEvent): Promise<void> {
-    await dispatchIncomingThreemaMessage({ incomingText: this.#options.getIncomingText(), ...this.#login, message });
+  /** Returns false if the message is skipped. */
+  async #send(message: IncomingThreemaMessageEvent): Promise<boolean> {
+    const incomingText = this.#options.getIncomingText();
+    const sent = await dispatchIncomingThreemaMessage({ incomingText, ...this.#login, message });
+    if (!sent) this.#skipped.add(message.messageId);
     this.#waiting.get(message.messageId)?.();
+    return sent;
   }
 
   #addMissing({ messageId, conversationTag, receivedAt }: BackfillCandidate, from?: string): MissingMessage {
@@ -565,8 +591,8 @@ class LoginDelivery {
     let downloading = false;
     for (const candidate of candidates) {
       const { conversationTag, messageId } = candidate;
-      if (this.#givenUp.has(messageId)) continue;
-      if (await this.#isBridged(messageId)) {
+      if (!this.#isWanted(candidate)) continue;
+      if (await this.#isBridged(candidate)) {
         this.#missing.delete(messageId);
         continue;
       }
@@ -584,10 +610,11 @@ class LoginDelivery {
       try {
         if (fetched.status === "failed") throw new MessageNotReadableError(fetched.reason);
         // The user has not seen this message yet. What they read from here on may be this one.
-        this.#heldReadReceipts.delete(conversationTag);
+        if (candidate.own === undefined) this.#heldReadReceipts.delete(conversationTag);
         const message = fetched.status === "media-gone" ? withMediaNotice(fetched) : fetched.message;
-        await this.#uninterrupted(this.#send(message));
+        const sent = await this.#uninterrupted(this.#send(message));
         this.#missing.delete(messageId);
+        if (!sent) continue;
         result.bridged++;
         this.#bridged++;
       } catch (err) {
@@ -673,9 +700,12 @@ class LoginDelivery {
     await this.#options.bridgeState.set(ownerMatrixUserId, loginId, GIVEN_UP_KEY, newest);
   }
 
-  async #isBridged(messageId: string): Promise<boolean> {
+  async #isBridged({ messageId, own }: BackfillCandidate): Promise<boolean> {
+    const { eventStore } = this.#options;
     const { ownerMatrixUserId, loginId } = this.#login;
-    return await this.#options.eventStore.hasEventForThreemaMessage(ownerMatrixUserId, loginId, messageId);
+    if (own === undefined) return await eventStore.hasEventForThreemaMessage(ownerMatrixUserId, loginId, messageId);
+    // It can be from Matrix too.
+    return (await eventStore.getMatrixEventIdForThreemaMessage(ownerMatrixUserId, loginId, messageId)) !== undefined;
   }
 
   #reportGivenUp(givenUp: readonly MissingMessage[]): void {
@@ -884,7 +914,7 @@ class LoginDelivery {
 
   // --- What refers to a message ---
 
-  public expect(messageId: string): () => void {
+  #expect(messageId: string): () => void {
     this.#underway.add(messageId);
     return () => {
       this.#underway.delete(messageId);
@@ -996,7 +1026,9 @@ async function readEdit(client: ThreemaBridgeClient, change: ContactChange): Pro
   throw new MessageNotReadableError(result.status === "failed" ? result.reason : "its file is still being downloaded");
 }
 
-function describeSender({ senderName, senderIdentity, groupName }: IncomingThreemaMessageEvent): string {
+function describeSender({ senderName, senderIdentity, groupName, own }: IncomingThreemaMessageEvent): string {
+  if (own !== undefined)
+    return groupName === undefined ? `You to ${senderName ?? senderIdentity}` : `You in ${groupName}`;
   const sender = senderName ?? senderIdentity ?? "Unknown";
   return groupName === undefined ? sender : `${sender} in ${groupName}`;
 }

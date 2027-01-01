@@ -151,6 +151,23 @@ export class SqlBridgeEventStore implements BridgeEventStore {
     return row?.matrix_event_id ?? undefined;
   }
 
+  public async listUnfinishedSends(
+    ownerMatrixUserId: string,
+    loginId: string,
+    from: Date,
+    to: Date
+  ): Promise<readonly string[]> {
+    const rows = await this.#executor.all<{ readonly matrix_event_id: string }>(
+      `SELECT matrix_event_id FROM events
+       WHERE owner_matrix_user_id = ? AND login_id = ? AND direction = 'matrix-to-threema'
+         AND threema_message_id IS NULL AND matrix_event_id IS NOT NULL
+         AND timestamp >= ? AND timestamp <= ?
+       ORDER BY timestamp DESC`,
+      [ownerMatrixUserId, loginId, toIsoTimestamp(from), toIsoTimestamp(to)]
+    );
+    return rows.map((row) => row.matrix_event_id);
+  }
+
   public async attachThreemaMessageId(
     ownerMatrixUserId: string,
     loginId: string,

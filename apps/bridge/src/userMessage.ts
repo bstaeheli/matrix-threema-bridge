@@ -64,15 +64,22 @@ const ACTIONS = {
   deletion: { failed: "Not deleted in Threema.", check: "whether the message was deleted" }
 };
 
+/** Threema may have the message, although sending it failed. */
+export function mayHaveArrived(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "WorkerInterruptedError" || /^Sent (group )?media message could not be located/.test(error.message)
+  );
+}
+
 /** What the user reads if the bridge could not pass something on. Everything else about the error is for the log. */
 export function describeFailure(action: keyof typeof ACTIONS, error: unknown): string {
   const { failed, check } = ACTIONS[action];
   // It may have arrived, so do not ask the user to repeat it.
-  if (error instanceof Error && error.name === "WorkerInterruptedError") {
-    return `Threema was just interrupted. Check in the Threema app ${check}.`;
-  }
-  if (error instanceof Error && /^Sent (group )?media message could not be located/.test(error.message)) {
-    return `The bridge got no confirmation from Threema. Check in the Threema app ${check}.`;
+  if (mayHaveArrived(error)) {
+    const isInterrupted = (error as Error).name === "WorkerInterruptedError";
+    const cause = isInterrupted ? "Threema was just interrupted." : "The bridge got no confirmation from Threema.";
+    return `${cause} Check in the Threema app ${check}.`;
   }
   if (isDeletionOfInboundMessage(error)) {
     return "Removed only in Matrix. In Threema you can delete only your own messages for everyone.";

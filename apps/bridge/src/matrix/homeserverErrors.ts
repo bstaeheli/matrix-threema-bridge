@@ -38,11 +38,23 @@ export function describeError(err: unknown): { readonly err: unknown } | { reado
 /** The message itself is the problem: it cannot be read from Threema or from Matrix. */
 export class MessageNotReadableError extends Error {}
 
+/** Another try would only have a chance after a change. The message never contains the token or the answer. */
+export class HomeserverRefusedError extends Error {
+  public constructor(
+    public readonly statusCode: number,
+    public readonly errcode: string | undefined
+  ) {
+    super(`The homeserver refused the request: status ${statusCode} ${errcode ?? ""}`.trim());
+    this.name = "HomeserverRefusedError";
+  }
+}
+
 /** Worth another try later. The message never contains the token or the answer. */
 export class HomeserverUnavailableError extends Error {
   public constructor(
     reason: string,
-    public readonly retryAfterMs?: number
+    public readonly retryAfterMs?: number,
+    public readonly statusCode?: number
   ) {
     super(`The homeserver did not carry out the request: ${reason}`);
     this.name = "HomeserverUnavailableError";

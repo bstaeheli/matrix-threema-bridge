@@ -21,9 +21,10 @@ type Json = Record<string, unknown>;
 /** The live observer, the backfill and the notification hook, with a message store like upstream's. */
 function setup({
   own = false,
+  age = 0,
   type = "video",
   directDownload = async (): Promise<Buffer | undefined> => undefined
-} = {}) {
+}: { own?: boolean; age?: number; type?: string; directDownload?: () => Promise<Buffer | undefined> } = {}) {
   const logs: string[] = [];
   const dispatched: Json[] = [];
   const directDownloads: number[] = [];
@@ -31,8 +32,9 @@ function setup({
     id: 1n,
     direction: own ? 1 : 0,
     state: "unsynced",
-    createdAt: new Date(),
-    ...(own ? {} : { receivedAt: new Date() }),
+    createdAt: new Date(Date.now() - age),
+    ordinal: Date.now() - age,
+    ...(own ? {} : { receivedAt: new Date(Date.now() - age) }),
     fileName: "video.mp4",
     mediaType: "video/mp4"
   };
@@ -54,7 +56,8 @@ function setup({
   // Like upstream: deleting a message deactivates its model, whose last view stays readable.
   let active = true;
   const lifetimeGuard = { active: { get: () => active } };
-  const store = { get: () => ({ type, view, controller: { blob, sender: () => contact, lifetimeGuard } }) };
+  let senderOf = () => contact;
+  const store = { get: () => ({ type, view, controller: { blob, sender: () => senderOf(), lifetimeGuard } }) };
   const receiver = {
     type: 0,
     view: { identity: "ECHOECHO", displayName: "Echo" },
@@ -77,7 +80,7 @@ function setup({
   const scope: Json = {
     wantsOwnMessages: true,
     ownIdentity: "ALICE001",
-    startedAt: 0,
+    startedAt: Date.now(),
     GRACE_MS: 10_000,
     BACKFILL_MEDIA_TYPES: ["file", "image", "video", "audio"],
     TRANSFER_HANDLER: Symbol("transfer"),
@@ -99,6 +102,7 @@ function setup({
     ["waitForBlobAndFetch", 4],
     ["fetchMedia", 4],
     ["findInboundText", 4],
+    ["describeOwn", 4],
     ["hexLeToU64", 4],
     ["fetchGroupMessageInfo", 4],
     ["fetchBackfillMessage", 4],
@@ -117,7 +121,8 @@ function setup({
     dispatched,
     downloads,
     directDownloads,
-    receive: () => void runtime.handleNewMessage!("contact-ECHOECHO", { get: () => receiver }, 0, store),
+    receive: (isAdded = true) =>
+      void runtime.handleNewMessage!("contact-ECHOECHO", { get: () => receiver }, 0, store, isAdded),
     notify: (tag = "contact-ECHOECHO") =>
       void (
         runtime.createNotificationCreator!(options, () => handle) as { create: (notification: Json) => unknown }
@@ -138,6 +143,10 @@ function setup({
     finish: () => {
       Object.assign(view, { state: "synced", fileData: {} });
       downloads.at(-1)!.resolve();
+    },
+    makeGroup: () => {
+      Object.assign(receiver, { type: 2, view: { displayName: "Team" } });
+      senderOf = () => assert.fail("only messages of contacts have a sender");
     },
     /** The contact deletes the message for everyone. */
     delete: () => {
@@ -246,7 +255,7 @@ for (const own of [false, true]) {
     s.delete();
     s.fail(); // upstream needs the active model at the end of the download
     await pass(10 * SECOND);
-    assert.deepEqual(contents(s.dispatched), own ? [] : [["1", undefined]], "only the announcement");
+    assert.deepEqual(contents(s.dispatched), [["1", undefined]], "only the announcement");
     assert.equal(s.directDownloads.length, 0);
   });
 }
@@ -265,7 +274,10 @@ slowTest("an own file from the phone is still fetched directly if upstream's dow
   s.receive();
   s.fail();
   await pass(10 * SECOND);
-  assert.deepEqual(contents(s.dispatched), [["1", "fallback"]]);
+  assert.deepEqual(contents(s.dispatched), [
+    ["1", undefined],
+    ["1", "fallback"]
+  ]);
 });
 
 slowTest("a file deleted while it is fetched directly is not delivered", async () => {
@@ -299,10 +311,49 @@ slowTest("a slow file from the owner's phone still arrives", async () => {
   const s = setup({ own: true });
   s.receive();
   await pass(180 * SECOND);
-  assert.deepEqual(s.dispatched, []);
+  assert.deepEqual(contents(s.dispatched), [["1", undefined]]);
+  assert.equal(s.dispatched[0]!.mediaPending, true);
   s.finish();
   await pass(SECOND);
-  assert.deepEqual(contents(s.dispatched), [["1", "video"]]);
+  assert.deepEqual(contents(s.dispatched.slice(1)), [["1", "video"]]);
+  for (const message of s.dispatched) {
+    assert.deepEqual([message.own, message.receivedAt], [{ createdAt: s.view.createdAt }, s.view.createdAt]);
+  }
+});
+
+slowTest("an old message is only passed on if the owner wrote it and it is new here", async () => {
+  // The phone was offline when it was written, or the bridge was.
+  const old = { age: 60 * 60 * SECOND };
+  const text = setup({ ...old, own: true, type: "text" });
+  text.receive();
+  await pass(SECOND);
+  assert.equal(text.dispatched.length, 1);
+
+  // There can be many files, so they are only announced, and fetched one by one.
+  const file = setup({ ...old, own: true });
+  file.receive();
+  await pass(SECOND);
+  assert.deepEqual([contents(file.dispatched), file.downloads.length], [[["1", undefined]], 0]);
+  assert.equal(file.dispatched[0]!.mediaPending, true);
+
+  for (const s of [setup({ ...old, own: true, type: "text" }), setup({ ...old, type: "text" })]) {
+    s.receive(s.view.direction === 0);
+    await pass(SECOND);
+    assert.deepEqual(s.dispatched, []);
+  }
+});
+
+slowTest("the backfill returns an own message of a group without asking for its sender", async () => {
+  const s = setup({ own: true });
+  Object.assign(s.view, { state: "synced", fileData: {} });
+  s.makeGroup();
+  const answer = s.fetch();
+  await pass(SECOND);
+  assert.ok(answer.value?.status === "ok");
+  assert.deepEqual(
+    [answer.value.message.groupName, answer.value.message.own, answer.value.message.receivedAt],
+    ["Team", { createdAt: s.view.createdAt }, s.view.createdAt]
+  );
 });
 
 slowTest("the notification hook still delivers texts, with the time they were received", async () => {

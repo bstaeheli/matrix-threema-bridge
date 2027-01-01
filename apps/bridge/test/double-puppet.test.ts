@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Logger } from "pino";
-import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
+import { HomeserverRefusedError, HomeserverUnavailableError, wasRefused } from "../src/matrix/homeserverErrors.js";
 import { DoublePuppetService, type FetchLike, type FetchResponseLike } from "../src/matrix/DoublePuppet.js";
 import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
@@ -444,14 +444,17 @@ void test("only failures that are worth it are thrown for another try, with the 
   answer = () => Promise.reject(new TypeError("fetch failed"));
   assert.equal(await retryAfter(), undefined);
 
+  // Refused: the message itself is the problem, which is repeated a few times and then reported to the owner.
   for (const [status, body] of [
     [400, { errcode: "M_BAD_JSON" }],
-    [403, { errcode: "M_FORBIDDEN" }],
     [413, {}]
   ] as const) {
     answer = () => jsonResponse(status, body);
-    assert.equal(await text(), undefined);
+    await assert.rejects(text(), (err) => err instanceof HomeserverRefusedError && wasRefused(err));
+    assert.equal(await service.sendReactionAsOwner(OWNER, "!room:localhost", "$t", "👍"), undefined);
   }
+  answer = () => jsonResponse(403, { errcode: "M_FORBIDDEN" });
+  assert.equal(await text(), undefined);
 });
 
 void test("a send that is never answered ends, so that it does not block the next ones", async (t) => {
@@ -789,7 +792,7 @@ void test("what a login reports is sent as the owner of this login, and only int
     owners.map(async (owner) => {
       const common = { ...owner, threemaConversationId };
       const reaction = { targetThreemaMessageId: "1", senderThreemaIdentity: "SELF0001", emoji: "👍" };
-      await router.routeOwnMessage({ ...common, threemaMessageId: "1", body: "hello" });
+      await router.routeOwnMessage({ ...common, threemaMessageId: "1", body: "hello", createdAt: new Date() });
       await router.routeOwnReaction({ ...common, ...reaction, action: "apply" });
       await router.routeOwnReaction({ ...common, ...reaction, action: "withdraw" });
       await router.routeOwnReadReceipt({ ...common, threemaMessageId: "1" });

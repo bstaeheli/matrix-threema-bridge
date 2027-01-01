@@ -787,7 +787,7 @@
       };
     }
 
-    // List the inbound messages received after sinceMs across ALL conversations, oldest first. Only
+    // List the messages after sinceMs across ALL conversations, those of contacts and own ones, oldest first. Only
     // ids: contents are fetched one by one (fetchBackfillMessage), so neither the number of messages
     // nor their media size needs a cap. `complete` is false if something could not be read, so that
     // the parent does not take the list for everything there is.
@@ -809,9 +809,15 @@
             try {
               const { type, view } = msgStore.get();
               if (type !== "text" && !BACKFILL_MEDIA_TYPES.includes(type)) continue;
-              // Only inbound messages have receivedAt.
+              const messageId = view.id.toString();
+              if (view.direction === 1) {
+                // The time changes once the message is reported as sent. It must not drop out of the list then.
+                if (Math.max(view.ordinal, view.createdAt.getTime()) <= sinceMs) continue;
+                candidates.push({ conversationTag, messageId, ...describeOwn(view) });
+                continue;
+              }
               if (!view.receivedAt || view.receivedAt.getTime() <= sinceMs) continue;
-              candidates.push({ conversationTag, messageId: view.id.toString(), receivedAt: view.receivedAt });
+              candidates.push({ conversationTag, messageId, receivedAt: view.receivedAt });
             } catch (err) {
               unreadable("message", err);
             }
@@ -822,6 +828,11 @@
       }
       candidates.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
       return { candidates, complete };
+    }
+
+    // Upstream orders a chat by the ordinal: receivedAt for a contact's message, sentAt or else createdAt for an own one.
+    function describeOwn(view) {
+      return { receivedAt: new Date(view.ordinal), own: { createdAt: view.createdAt } };
     }
 
     // Fetch one listed message. Throws if it cannot be read; the caller turns that into "failed".
@@ -839,10 +850,12 @@
         senderAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined;
       } else {
         groupName = receiver.view.displayName;
-        const sender = msg.controller.sender().get();
-        senderIdentity = sender.view.identity;
-        senderName = sender.view.displayName;
-        senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
+        if (msg.view.direction !== 1) {
+          const sender = msg.controller.sender().get();
+          senderIdentity = sender.view.identity;
+          senderName = sender.view.displayName;
+          senderAvatarBytes = sender.controller?.profilePicture?.get()?.view?.picture ?? undefined;
+        }
         // Collect group members (creator + members set), excluding own identity.
         try {
           const selfIdentity = (() => { try { return handle.model.user.identity; } catch { return undefined; } })();
@@ -863,7 +876,7 @@
         } catch {}
         try { groupAvatarBytes = receiver.controller?.profilePicture?.get()?.view?.picture ?? undefined; } catch {}
       }
-      const message = { conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, receivedAt: msg.view.receivedAt };
+      const message = { conversationTag, messageId, senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, ...(msg.view.direction === 1 ? describeOwn(msg.view) : { receivedAt: msg.view.receivedAt }) };
       if (msg.type === "text") {
         return { status: "ok", message: { ...message, body: msg.view.text, quotedMessageId: msg.view.quotedMessageId?.toString() } };
       }
@@ -1088,7 +1101,7 @@
         options.onIncomingReaction?.({ conversationTag, targetMessageId: messageId, senderIdentity, emoji, action });
       }
 
-      async function handleNewMessage(conversationTag, receiverStore, receiverType, msgStore) {
+      async function handleNewMessage(conversationTag, receiverStore, receiverType, msgStore, isAdded) {
         let receiver;
         try { receiver = receiverStore.get ? receiverStore.get() : receiverStore; } catch { return; }
         let msg;
@@ -1101,7 +1114,10 @@
         // Historical-skip floor: drops the post-connect reflection sync of older history. Inbound
         // messages carry receivedAt; own (outbound) messages don't, so fall back to createdAt.
         const messageTs = msg?.view?.receivedAt ?? msg?.view?.createdAt;
-        if (!messageTs || messageTs.getTime() < startedAt - GRACE_MS) return;
+        if (!messageTs) return;
+        const isOld = messageTs.getTime() < startedAt - GRACE_MS;
+        // An own message that is added now can be old: it was written while the bridge or the phone was offline.
+        if (isOld && !(isOwn && isAdded)) return;
         const messageId = msg.view.id.toString();
         let senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media;
         if (receiverType === 0) {
@@ -1152,11 +1168,15 @@
           // (BigInt) is the target. Stringify to the decimal form the bridge stores as threema_message_id.
           quotedMessageId = msg.view.quotedMessageId?.toString();
         } else if (type === "file" || type === "image" || type === "video" || type === "audio") {
-          // The download may take minutes. Until it is over, the parent knows that a contact's message is missing,
-          // and it asks for it again if it does not arrive.
-          if (!isOwn && msg.view.fileData === undefined) {
-            options.onIncomingMessage({ senderIdentity, senderName, groupName, conversationTag, messageId, receivedAt: messageTs, mediaPending: true });
+          // The download may take minutes. Until it is over, the parent knows that the message is missing, and it
+          // asks for it again if it does not arrive.
+          if (isOld || msg.view.fileData === undefined) {
+            const pending = { senderIdentity, senderName, groupName, conversationTag, messageId, mediaPending: true };
+            if (isOwn) options.onOwnMessage({ ...pending, ...describeOwn(msg.view) });
+            else options.onIncomingMessage({ ...pending, receivedAt: messageTs });
           }
+          // There can be many old ones. The parent asks for them one by one.
+          if (isOld) return;
           media = await fetchMedia(msgStore);
           if (!media || media === "downloading") {
             if (!isUploading(msgStore.get().view)) hlog("warn", "[headless] observer: media not available", messageId, "own:", isOwn);
@@ -1167,7 +1187,7 @@
         }
         if (isOwn) {
           hlog("debug", "[headless] observer dispatching own message:", conversationTag, messageId, "media:", media !== undefined);
-          options.onOwnMessage?.({ senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId });
+          options.onOwnMessage?.({ senderIdentity, senderName, senderAvatarBytes, groupName, groupMembers, groupAvatarBytes, body, media, conversationTag, messageId, quotedMessageId, ...describeOwn(msg.view) });
           return;
         }
         hlog("debug", "[headless] observer dispatching inbound:", conversationTag, messageId, "media:", media !== undefined);
@@ -1199,7 +1219,7 @@
               // skips deleted/historical messages.
               maybeEmitDelete(conversationTag, receiverType, msgStore);
               if (wantsMessages || wantsOwnMessages) {
-                void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore)
+                void handleNewMessage(conversationTag, receiverStore, receiverType, msgStore, true)
                   .catch((err) => hlog("warn", "[headless] observer dispatch error:", err?.message ?? err));
               }
               watchMessage(conversationTag, receiverType, msgStore);

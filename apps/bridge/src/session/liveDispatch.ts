@@ -16,14 +16,27 @@ export type { IncomingThreemaMessageEvent };
  * Routes media/text × group/direct to the correct incomingText method.
  * Pure routing — no per-message info logs. Callers log before dispatching.
  * The "no media, no body" warn branch is included here.
+ * Returns false if a message of the owner is not to be sent, see {@link ThreemaIncomingTextRouter.routeOwnMessage}.
  */
 export async function dispatchIncomingThreemaMessage(args: {
   incomingText: ThreemaIncomingTextRouter;
   ownerMatrixUserId: string;
   loginId: string;
   message: IncomingThreemaMessageEvent;
-}): Promise<void> {
+}): Promise<boolean> {
   const { incomingText, ownerMatrixUserId, loginId, message } = args;
+  if (message.own !== undefined) {
+    return await incomingText.routeOwnMessage({
+      ownerMatrixUserId,
+      loginId,
+      threemaMessageId: message.messageId,
+      threemaConversationId: message.conversationTag,
+      body: message.body,
+      media: message.media,
+      quotedThreemaMessageId: message.quotedMessageId,
+      createdAt: message.own.createdAt
+    });
+  }
   const isGroup = message.conversationTag.startsWith("group-");
 
   if (message.media !== undefined) {
@@ -84,16 +97,14 @@ export async function dispatchIncomingThreemaMessage(args: {
     }
   }
   // No media, no body: caller is responsible for logging the warn (live callback does it below).
+  return true;
 }
 
 export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
-  contactMessages: Pick<
-    ContactMessageDelivery,
-    "deliver" | "deliverChange" | "catchUp" | "afterMessage" | "expectOwnMessage"
-  >;
+  contactMessages: Pick<ContactMessageDelivery, "deliver" | "deliverChange" | "catchUp" | "afterMessage">;
   ownEvents: Pick<OwnEventQueue, "add">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
@@ -207,21 +218,12 @@ export function createClientFactory(deps: {
               { loginId: login.loginId, tag: message.conversationTag, hasMedia: message.media !== undefined },
               "Mirroring own Threema message to Matrix as owner"
             );
-            const arrived = contactMessages.expectOwnMessage(login, message.messageId);
-            const sendOwnMessage = async () => {
-              await contactMessages.catchUp(login, message.conversationTag);
-              await getIncomingText().routeOwnMessage({
-                ownerMatrixUserId: login.ownerMatrixUserId,
-                loginId: login.loginId,
-                threemaMessageId: message.messageId,
-                threemaConversationId: message.conversationTag,
-                body: message.body,
-                media: message.media,
-                quotedThreemaMessageId: message.quotedMessageId
-              });
-              arrived();
-            };
-            ownEvents.add(login.ownerMatrixUserId, sendOwnMessage, message.media?.bytes.length);
+            void contactMessages.deliver(login, message).catch((error) => {
+              logger.error(
+                { err: error, login: login.loginId },
+                "Failed to save that an own Threema message is missing"
+              );
+            });
           }
         : undefined,
       onIncomingReaction: config.bridge.features.reactions

@@ -222,5 +222,20 @@ async function exercisePersistentMappingStores(options: {
     })),
     [{ direction: "threema-to-matrix", matrixEventId: "$matrix-1", threemaMessageId: "threema-1" }]
   );
+
+  // What tells a message from Matrix from one that the owner wrote in the Threema app, after the bridge was killed.
+  const sentAt = new Date("2026-05-30T10:05:00.000Z");
+  const later = new Date(sentAt.getTime() + 1);
+  const outgoing = { ownerMatrixUserId: "@alice:localhost", loginId: alice.loginId };
+  for (const [matrixEventId, timestamp] of [
+    ["$sending", sentAt],
+    ["$next", later]
+  ] as const) {
+    await secondEvents.recordEvent({ ...outgoing, direction: "matrix-to-threema", matrixEventId, timestamp });
+  }
+  const unfinished = () => secondEvents.listUnfinishedSends("@alice:localhost", alice.loginId, sentAt, later);
+  assert.deepEqual(await unfinished(), ["$next", "$sending"]);
+  await secondEvents.attachThreemaMessageId("@alice:localhost", alice.loginId, "$next", "threema-2");
+  assert.deepEqual(await unfinished(), ["$sending"]);
   await secondDatabase.close();
 }

@@ -933,6 +933,10 @@ class RecordingOwnerPuppetService implements OwnerPuppetService {
     if (this.degraded) return Promise.resolve(undefined);
     return Promise.resolve({ matrixEventId: `$own-media-${this.sentMedia.length}` });
   }
+
+  public async getMessageContent(): Promise<undefined> {
+    return undefined;
+  }
 }
 
 interface OwnEventFixture extends ReactionFixture {
@@ -1080,6 +1084,7 @@ void test("own text message is mirrored as the owner in an existing 1:1 portal",
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-1",
@@ -1098,6 +1103,7 @@ void test("own text message records the resulting event so it maps, and echoes a
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-2",
@@ -1124,6 +1130,7 @@ void test("own text message creates a new 1:1 portal when none exists yet", asyn
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-NEWCONTACT",
     threemaMessageId: "own-tmid-new",
@@ -1147,6 +1154,7 @@ void test("own message with a quote resolves to a Matrix reply", async () => {
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-3",
@@ -1169,6 +1177,7 @@ void test("own media message is uploaded and sent as the owner", async () => {
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-media-tmid-1",
@@ -1194,6 +1203,7 @@ void test("own message echo backstop: a threemaMessageId already mapped to a bri
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "bridge-echo-tmid",
@@ -1208,6 +1218,7 @@ void test("own message in a group with no existing portal is a no-op (no group m
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "group-CREATOR1-ab12cd34ef567890",
     threemaMessageId: "own-group-tmid-1",
@@ -1229,6 +1240,7 @@ void test("own message in an existing group portal is mirrored as the owner", as
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "group-CREATOR1-ab12cd34ef567890",
     threemaMessageId: "own-group-tmid-2",
@@ -1251,6 +1263,7 @@ void test("own message is a no-op when disabled or the service is absent", async
   doublePuppet.enabled = false;
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-disabled",
@@ -1261,6 +1274,7 @@ void test("own message is a no-op when disabled or the service is absent", async
   const { router: bareRouter } = await reactionFixture();
   await bareRouter.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-no-service",
@@ -1274,6 +1288,7 @@ void test("own message degraded fallback (single-puppet) does not record a bogus
 
   await router.routeOwnMessage({
     ownerMatrixUserId: "@alice:localhost",
+    createdAt: new Date(),
     loginId: "alice-login",
     threemaConversationId: "contact-ECHOECHO",
     threemaMessageId: "own-tmid-degraded",
