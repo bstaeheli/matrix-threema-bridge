@@ -8,7 +8,7 @@ import { DuplicatePortalError } from "../storage/portals.js";
 import type { ReactionAction } from "../threema/ThreemaBridgeClient.js";
 import { InMemoryReactionStore, type ReactionStore } from "../storage/reactions.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
-import { wasRefused } from "./homeserverErrors.js";
+import { describeError, wasRefused } from "./homeserverErrors.js";
 import { stripReplyFallback } from "./MatrixAppServiceRuntime.js";
 import type { SpaceManager } from "./SpaceManager.js";
 
@@ -279,6 +279,7 @@ export interface ThreemaOwnMessageEvent {
 
 /** For how long a message from Matrix can be on its way to Threema: a large file is loaded from Matrix first. */
 const UNFINISHED_SEND_MS = 10 * 60_000;
+const DEFAULT_AVATAR_WAIT_MS = 5_000;
 
 /**
  * Narrow owner-attribution surface of the DoublePuppetService (#26) — kept local so the router
@@ -331,6 +332,8 @@ export interface ThreemaIncomingTextRouterOptions {
   readonly doublePuppet?: OwnerPuppetService;
   readonly logger?: Pick<Logger, "info" | "warn">;
   readonly redactionRetryDelayMs?: number;
+  /** How long a message waits for the changed picture of its sender. Default 5000ms. */
+  readonly avatarWaitMs?: number;
 }
 
 /**
@@ -403,6 +406,7 @@ export class ThreemaIncomingTextRouter {
    */
   readonly #locks = new Map<string, Promise<unknown>>();
   readonly #redactionRetryDelayMs: number;
+  readonly #avatarWaitMs: number;
   /** Rooms created by this process that have not accepted a message yet: a 403 does not mean they are stale. */
   readonly #unusedRooms = new Set<string>();
   /** Messages that had a room replaced. If they are still refused, it is not because of the room. */
@@ -411,6 +415,7 @@ export class ThreemaIncomingTextRouter {
   public constructor(options: ThreemaIncomingTextRouterOptions) {
     this.#portals = options.portals;
     this.#redactionRetryDelayMs = options.redactionRetryDelayMs ?? 2_000;
+    this.#avatarWaitMs = options.avatarWaitMs ?? DEFAULT_AVATAR_WAIT_MS;
     this.#remoteUsers = options.remoteUsers;
     this.#matrixRooms = options.matrixRooms;
     this.#events = options.events;
@@ -1155,14 +1160,17 @@ export class ThreemaIncomingTextRouter {
       void this.#matrixRooms
         .ensureOwnerInvited(portal.matrixRoomId, remoteUser.matrixUserId, event.ownerMatrixUserId)
         .catch(() => {});
-      const cachedName = this.#knownDisplayNames.get(portal.matrixRoomId);
-      if (cachedName !== formattedDisplayName) {
-        await this.#matrixRooms
-          .setRoomName(portal.matrixRoomId, remoteUser.matrixUserId, formattedDisplayName)
-          .catch(() => {});
-      }
     }
-    this.#knownDisplayNames.set(portal.matrixRoomId, formattedDisplayName);
+    const roomId = portal.matrixRoomId;
+    const cachedName = this.#knownDisplayNames.get(roomId);
+    this.#knownDisplayNames.set(roomId, formattedDisplayName);
+    if (existingPortal !== undefined && cachedName !== formattedDisplayName) {
+      await this.#matrixRooms
+        .setRoomName(roomId, remoteUser.matrixUserId, formattedDisplayName)
+        .catch((err: unknown) => {
+          if (this.#isToRepeat(err, "room name", roomId)) this.#knownDisplayNames.delete(roomId);
+        });
+    }
 
     return { remoteUser, portal };
   }
@@ -1231,16 +1239,21 @@ export class ThreemaIncomingTextRouter {
         .catch(() => {});
     }
 
-    // Group name sync: optimistic update first to prevent concurrent fires from double-renaming.
+    // Each change is remembered first, so that concurrent fires do not repeat it, and forgotten if it gets no answer.
     const cachedGroupName = this.#knownGroupNames.get(portalKey);
     if (cachedGroupName !== event.groupName) {
       this.#knownGroupNames.set(portalKey, event.groupName);
       if (roomAlreadyExisted) {
-        await this.#matrixRooms.setRoomName(portal.matrixRoomId, ghostMatrixUserId, event.groupName).catch(() => {});
+        await this.#matrixRooms
+          .setRoomName(portal.matrixRoomId, ghostMatrixUserId, event.groupName)
+          .catch((err: unknown) => {
+            if (!this.#isToRepeat(err, "group name", portal.matrixRoomId)) return;
+            if (this.#knownGroupNames.get(portalKey) === event.groupName) this.#knownGroupNames.delete(portalKey);
+          });
       }
     }
 
-    // Group avatar sync (hash-based dedup, optimistic). Undefined bytes mean the avatar was
+    // Group avatar sync (hash-based dedup). Undefined bytes mean the avatar was
     // removed in Threema — the room avatar is cleared then.
     await this.#maybeUpdateGroupAvatar(portalKey, portal, ghostMatrixUserId, event.groupAvatarBytes);
 
@@ -1263,23 +1276,27 @@ export class ThreemaIncomingTextRouter {
     if (prevHash === undefined) {
       // Cold cache (fresh bridge start): the hash of the last upload is persisted in the
       // m.room.avatar content, so an unchanged avatar doesn't get re-uploaded every restart.
-      prevHash = await this.#matrixRooms
-        .getRoomAvatarHash(portal.matrixRoomId, ghostMatrixUserId)
-        .catch(() => undefined);
+      try {
+        prevHash = await this.#matrixRooms.getRoomAvatarHash(portal.matrixRoomId, ghostMatrixUserId);
+      } catch (err) {
+        if (this.#isToRepeat(err, "current group picture", portal.matrixRoomId)) return;
+      }
       if (prevHash !== undefined) {
         this.#knownGroupAvatarHashes.set(portalKey, prevHash);
       }
     }
     if (prevHash === newHash) return;
-    // Optimistic update before the async call so concurrent fires don't double-process.
     this.#knownGroupAvatarHashes.set(portalKey, newHash);
-    if (avatarBytes === undefined) {
-      // Never had a bridge-set avatar (no persisted hash) — nothing to clear.
-      if (prevHash === undefined) return;
-      await this.#matrixRooms.clearRoomAvatar(portal.matrixRoomId, ghostMatrixUserId).catch(() => {});
-      return;
+    // Never had a bridge-set avatar (no persisted hash) — nothing to clear.
+    if (avatarBytes === undefined && prevHash === undefined) return;
+    try {
+      const { matrixRoomId } = portal;
+      if (avatarBytes === undefined) await this.#matrixRooms.clearRoomAvatar(matrixRoomId, ghostMatrixUserId);
+      else await this.#matrixRooms.setRoomAvatar(matrixRoomId, ghostMatrixUserId, avatarBytes, newHash);
+    } catch (err) {
+      if (!this.#isToRepeat(err, "group picture", portal.matrixRoomId)) return;
+      if (this.#knownGroupAvatarHashes.get(portalKey) === newHash) this.#knownGroupAvatarHashes.delete(portalKey);
     }
-    await this.#matrixRooms.setRoomAvatar(portal.matrixRoomId, ghostMatrixUserId, avatarBytes, newHash).catch(() => {});
   }
 
   async #syncGroupMembers(portalKey: string, portal: Portal, event: ThreemaIncomingGroupBaseEvent): Promise<void> {
@@ -1305,20 +1322,30 @@ export class ThreemaIncomingTextRouter {
     }
 
     const previousGhostIds = this.#knownGroupMembers.get(portalKey) ?? new Set<string>();
-    // Optimistic update before invites/kicks so concurrent fires don't double-process.
     this.#knownGroupMembers.set(portalKey, currentGhostIds);
 
     for (const ghostId of currentGhostIds) {
-      if (!previousGhostIds.has(ghostId)) {
-        await this.#matrixRooms.inviteGhostToRoom(portal.matrixRoomId, ghostId).catch(() => {});
-      }
+      if (previousGhostIds.has(ghostId)) continue;
+      await this.#matrixRooms.inviteGhostToRoom(portal.matrixRoomId, ghostId).catch((err: unknown) => {
+        if (!this.#isToRepeat(err, "new group member", portal.matrixRoomId)) return;
+        this.#knownGroupMembers.get(portalKey)?.delete(ghostId);
+      });
     }
 
     for (const ghostId of previousGhostIds) {
-      if (!currentGhostIds.has(ghostId)) {
-        await this.#matrixRooms.kickGhostFromRoom(portal.matrixRoomId, ghostId).catch(() => {});
-      }
+      if (currentGhostIds.has(ghostId)) continue;
+      await this.#matrixRooms.kickGhostFromRoom(portal.matrixRoomId, ghostId).catch((err: unknown) => {
+        if (!this.#isToRepeat(err, "removed group member", portal.matrixRoomId)) return;
+        this.#knownGroupMembers.get(portalKey)?.add(ghostId);
+      });
     }
+  }
+
+  /** For a change that failed. False if it was refused: the next message would only get the same answer. */
+  #isToRepeat(err: unknown, change: string, target: string): boolean {
+    const toRepeat = !wasRefused(err);
+    this.#logger?.warn({ ...describeError(err), change, target, toRepeat }, "Could not bring a change to Matrix");
+    return toRepeat;
   }
 
   /**
@@ -1336,14 +1363,30 @@ export class ThreemaIncomingTextRouter {
       if (cached === undefined) this.#knownAvatarHashes.set(remoteUser.matrixUserId, newHash);
       return;
     }
-    await this.#matrixRooms.ensureGhostAvatar(remoteUser.matrixUserId, avatarBytes).catch(() => {});
     this.#knownAvatarHashes.set(remoteUser.matrixUserId, newHash);
+    // The picture is there before the message, unless that takes too long.
+    const update = this.#updateGhostAvatar(remoteUser, avatarBytes, newHash);
+    await Promise.race([update, delay(this.#avatarWaitMs, undefined, { ref: false })]);
+  }
+
+  /** Never rejects. */
+  async #updateGhostAvatar(remoteUser: RemoteUser, avatarBytes: Uint8Array, avatarHash: string): Promise<void> {
+    const { matrixUserId } = remoteUser;
+    try {
+      await this.#matrixRooms.ensureGhostAvatar(matrixUserId, avatarBytes);
+    } catch (err) {
+      const toRepeat = this.#isToRepeat(err, "picture of a contact", matrixUserId);
+      if (toRepeat && this.#knownAvatarHashes.get(matrixUserId) === avatarHash) {
+        this.#knownAvatarHashes.delete(matrixUserId);
+      }
+      return;
+    }
     await this.#remoteUsers
       .upsertRemoteUser({
         ownerMatrixUserId: remoteUser.ownerMatrixUserId,
         loginId: remoteUser.loginId,
         threemaIdentity: remoteUser.threemaIdentity,
-        avatarHash: newHash
+        avatarHash
       })
       .catch(() => {});
   }

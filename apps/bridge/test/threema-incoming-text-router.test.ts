@@ -1497,6 +1497,120 @@ async function flushMicrotasks(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+// --- Changes that do not reach the homeserver (#156) ---
+
+const away = () => new Error("connect ECONNREFUSED");
+const refusal = () => Object.assign(new Error("M_FORBIDDEN"), { errcode: "M_FORBIDDEN", statusCode: 403 });
+
+/** The first call of `method` throws. Returns the number of all calls. */
+function failFirst(rooms: FakeMatrixRoomService, method: keyof FakeMatrixRoomService, error: () => Error) {
+  const works = (rooms[method] as (...args: unknown[]) => Promise<unknown>).bind(rooms);
+  const calls = { count: 0 };
+  Object.assign(rooms, {
+    [method]: (...args: unknown[]) => (calls.count++ === 0 ? Promise.reject(error()) : works(...args))
+  });
+  return calls;
+}
+
+function changesFixture() {
+  const remoteUsers = new InMemoryRemoteUserStore({ homeserverDomain: "localhost" });
+  const stores = { portals: new InMemoryPortalStore(), remoteUsers, events: new InMemoryBridgeEventStore() };
+  const matrixRooms = new FakeMatrixRoomService();
+  const chat = { ownerMatrixUserId: "@alice:localhost", loginId: "alice-login", senderThreemaIdentity: "SENDER01" };
+  let count = 0;
+  const start = () => {
+    const router = new ThreemaIncomingTextRouter({ ...stores, matrixRooms, avatarWaitMs: 50 });
+    return {
+      direct: (more: object) => {
+        const id = { threemaMessageId: `${++count}`, threemaConversationId: "contact-SENDER01" };
+        return router.routeIncomingText({ ...chat, ...id, text: "x", ...more });
+      },
+      group: async (more: object) => {
+        const id = { threemaMessageId: `${++count}`, threemaConversationId: "group-SENDER01-aabb" };
+        await router.routeIncomingGroupText({ ...chat, ...id, groupName: "Team", text: "x", ...more });
+        await flushMicrotasks();
+      }
+    };
+  };
+  return { ...start(), start, matrixRooms, remoteUsers };
+}
+
+const PICTURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+for (const [answer, error, repeats] of [
+  ["gets no answer", away, true],
+  ["is refused", refusal, false]
+] as const) {
+  void test(`a contact's picture that ${answer} is ${repeats ? "" : "not "}sent again with the next message`, async () => {
+    const { direct, start, matrixRooms } = changesFixture();
+    const calls = failFirst(matrixRooms, "ensureGhostAvatar", error);
+    await direct({ senderAvatarBytes: PICTURE });
+    await direct({ senderAvatarBytes: PICTURE });
+    await direct({ senderAvatarBytes: PICTURE });
+    assert.equal(calls.count, repeats ? 2 : 1);
+    await start().direct({ senderAvatarBytes: PICTURE });
+    assert.equal(calls.count, 2, "after a restart, only the refused one is tried again");
+  });
+
+  for (const [change, method, before, after] of [
+    ["name", "setRoomName", {}, { groupName: "New" }],
+    ["picture", "setRoomAvatar", {}, { groupAvatarBytes: PICTURE }],
+    ["removed picture", "clearRoomAvatar", { groupAvatarBytes: PICTURE }, {}],
+    [
+      "new member",
+      "inviteGhostToRoom",
+      { groupMembers: [{ identity: "MEMBER01" }] },
+      { groupMembers: [{ identity: "MEMBER01" }, { identity: "MEMBER02" }] }
+    ],
+    [
+      "removed member",
+      "kickGhostFromRoom",
+      { groupMembers: [{ identity: "MEMBER01" }, { identity: "MEMBER02" }] },
+      { groupMembers: [{ identity: "MEMBER01" }] }
+    ]
+  ] as const) {
+    void test(`a group's ${change} that ${answer} is ${repeats ? "" : "not "}sent again with the next message`, async () => {
+      const { group, matrixRooms } = changesFixture();
+      await group(before);
+      const calls = failFirst(matrixRooms, method, error);
+      await group(after);
+      await group(after);
+      await group(after);
+      assert.equal(calls.count, repeats ? 2 : 1);
+    });
+  }
+}
+
+void test("a removed group picture is cleared later if the current one could not be read", async () => {
+  const { group, start, matrixRooms } = changesFixture();
+  await group({ groupAvatarBytes: PICTURE });
+  failFirst(matrixRooms, "getRoomAvatarHash", away);
+  const restarted = start();
+  await restarted.group({});
+  assert.equal(matrixRooms.clearedRoomAvatars.length, 0);
+  await restarted.group({});
+  assert.equal(matrixRooms.clearedRoomAvatars.length, 1);
+});
+
+void test("a contact's new name is set in the room later if there was no answer", async () => {
+  const { direct, matrixRooms } = changesFixture();
+  await direct({ senderName: "Old" });
+  const calls = failFirst(matrixRooms, "setRoomName", away);
+  for (let i = 0; i < 3; i++) await direct({ senderName: "New" });
+  assert.equal(calls.count, 2);
+});
+
+void test("a message does not wait for ever for the picture of its sender", { timeout: 5_000 }, async () => {
+  const { direct, matrixRooms } = changesFixture();
+  matrixRooms.ensureGhostAvatar = () => new Promise(() => {});
+  const sent = direct({ senderAvatarBytes: PICTURE });
+  await flushMicrotasks();
+  assert.equal(matrixRooms.sentTexts.length, 0, "the picture comes first");
+  await sent;
+  await direct({ senderAvatarBytes: PICTURE });
+  assert.equal(matrixRooms.sentTexts.length, 2);
+});
+
 // --- Group membership / name / avatar sync tests ---
 
 void test("group room creation invites all initial members", async () => {

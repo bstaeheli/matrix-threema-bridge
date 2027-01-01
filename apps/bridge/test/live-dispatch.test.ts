@@ -158,17 +158,17 @@ async function startClient(calls: unknown[][]) {
     }),
     contactMessages: {
       deliver: record("deliver"),
-      catchUp: record("catchUp"),
-      afterMessage: async (login: object, messageId: string, task: () => Promise<void>) => {
-        calls.push(["after", login, messageId]);
+      afterMessage: async (login: object, messageId: string, task: () => Promise<void>, timeoutMs?: number) => {
+        calls.push(["after", login, messageId, timeoutMs]);
         await task();
       },
       deliverChange: async (login: object, change: object) => void calls.push(["change", login, change])
     },
     ownEvents: {
-      add: (owner: string, task: () => Promise<void>) => {
+      addAfter: async (ready: Promise<void>, owner: string, task: () => Promise<void>) => {
+        await ready;
         calls.push(["add", owner]);
-        void task();
+        await task();
       }
     },
     getReconnectSupervisor: () => ({}),
@@ -190,7 +190,7 @@ async function startClient(calls: unknown[][]) {
   };
 }
 
-void test("before a reaction of the owner is sent, the missing messages of the chat are", async () => {
+void test("a reaction of the owner waits for its message without a limit, and only then in the queue", async () => {
   const calls: unknown[][] = [];
   const emit = await startClient(calls);
   const conversationTag = "contact-ECHOECHO";
@@ -202,10 +202,10 @@ void test("before a reaction of the owner is sent, the missing messages of the c
     action: "apply"
   });
   assert.deepEqual(
-    calls.map(([name, first, second]) =>
-      name === "add" ? [name, first] : name === "catchUp" ? [name, second] : [name]
+    calls.map(([name, first, ...more]) =>
+      name === "after" ? [name, ...more] : name === "add" ? [name, first] : [name]
     ),
-    [["add", "@alice:localhost"], ["catchUp", conversationTag], ["reaction"]]
+    [["after", "1", Infinity], ["add", "@alice:localhost"], ["reaction"]]
   );
 });
 

@@ -23,6 +23,8 @@ class FakeManagementRoomService implements ManagementRoomService {
   public joinCalls: string[] = [];
   public encrypted = new Set<string>();
   public newRoomsAreEncrypted = false;
+  /** What fails, for example because the homeserver does not answer. */
+  public failing: "join" | "encryption" | undefined;
   public members = new Map<string, readonly string[]>();
   #next = 0;
   public async createManagementRoom(o: { name: string; ownerMatrixUserId: string }): Promise<string> {
@@ -33,6 +35,7 @@ class FakeManagementRoomService implements ManagementRoomService {
     return false;
   }
   public async isRoomEncrypted(roomId: string): Promise<boolean> {
+    if (this.failing === "encryption") throw new Error("the homeserver does not answer");
     return this.encrypted.has(roomId);
   }
   public async encryptsNewRooms(): Promise<boolean> {
@@ -42,6 +45,7 @@ class FakeManagementRoomService implements ManagementRoomService {
     this.leaveCalls.push(roomId);
   }
   public async joinRoom(roomId: string): Promise<void> {
+    if (this.failing === "join") throw new Error("the homeserver does not answer");
     this.joinCalls.push(roomId);
   }
   public async getJoinedMembers(roomId: string): Promise<readonly string[]> {
@@ -147,6 +151,25 @@ void test("encryption in a former portal (has ghost members) is left untouched",
   assert.equal(rooms.leaveCalls.length, 0, "portal is not abandoned");
   assert.equal(rooms.createCalls.length, 0, "portal is not mistaken for a management room");
 });
+
+void test("encryption in a room whose members cannot be read is left untouched: it can be a former portal", async () => {
+  const { runtime, rooms, warnings } = await setup();
+  await runtime.handleRoomEncryption({ roomId: "!portal:localhost" });
+  assert.deepEqual([rooms.leaveCalls, rooms.createCalls], [[], []]);
+  assert.equal(warnings.length, 1);
+});
+
+for (const failing of ["join", "encryption"] as const) {
+  void test(`a room is not adopted if the bridge cannot know whether it is encrypted (${failing} fails)`, async () => {
+    const { runtime, rooms, logins, warnings } = await setup();
+    rooms.failing = failing;
+    await runtime.handleBotInvite({ roomId: "!chat:localhost", inviter: OWNER, isEncryptedHint: false });
+    const { managementRoomId } = (await logins.getUserLogin(LOGIN))!;
+    assert.equal(managementRoomId, "!mgmt0:localhost", "a new room instead");
+    assert.deepEqual(rooms.leaveCalls, ["!chat:localhost"]);
+    assert.equal(warnings.length, 1);
+  });
+}
 
 void test("encryption in a bot+owner room → leaves and re-provisions for the owner", async () => {
   const { runtime, rooms, logins } = await setup();

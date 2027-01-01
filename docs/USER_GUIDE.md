@@ -59,9 +59,10 @@ everything you send from Matrix, works either way.
 With double puppeting, a message from your own phone also opens the portal room of a 1:1 chat, but not of a
 group ([#121](https://github.com/bstaeheli/matrix-threema-bridge/issues/121)).
 
-If the homeserver is unavailable, your messages appear once it is back, like those of your contacts. The bridge repeats
-your reactions for up to 10 minutes. If some are still missing after that, the management room shows how many. Your
-contacts have received them in any case.
+If the homeserver is unavailable, your messages appear once it is back, like those of your contacts, and so do your
+reactions. If the bridge stops before the homeserver is back, the reactions that were still waiting are missing in
+Matrix. If the bridge has to give up reactions, for example because more than 100 are waiting, the management room
+shows how many. Your contacts have received them in any case.
 
 `!threema status` shows whether it is on and works for you. If the homeserver does not
 let the bridge act as you, you also get a notice in the management room. Only the

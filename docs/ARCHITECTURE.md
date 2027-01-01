@@ -324,8 +324,11 @@ it forks the compiled `dist/worker/worker.js`.
   A portal room carries an ID in its `m.room.create` event, by which a repeated creation finds it. If it finds
   nothing, it waits until 2 min after the failed attempt, as the homeserver may still be working on it, unless the
   connection was not possible at all. Because of the pauses between the passes, the first message of a new chat can
-  arrive about 2.5 min late then, or up to 5 min if the attempt was a later one. A second
-  room appears only if the creation takes longer than that, or if the bridge restarts in between.
+  arrive about 2.5 min late then, or up to 5 min if the attempt was a later one. It does not wait if the homeserver was
+  not asked for a room yet, for example because registering the contact failed. If one of the contact's rooms cannot
+  be read, it may be the one, so the search goes on until that lasted for 2 min although the homeserver lists the rooms.
+  A second room appears only if the creation takes longer than that, if the created room itself stays unreadable, or if
+  the bridge restarts in between.
 
   A portal room that the ghost can no longer use (403, for example because it was deleted) is replaced, but not a
   room that has not accepted a message yet, and at most one for each message: otherwise the homeserver refuses the
@@ -336,13 +339,16 @@ it forks the compiled `dist/worker/worker.js`.
   the receipt is dropped, because the owner had not seen that message; reading it sends a new one. If the worker
   never reports the backlog as processed, receipts are passed on after 10 min.
 
-  Known gap: a live message is not in the anchor while it, or one before it in the chat, is being sent for the
-  first time. If that takes more than 60 s, others are bridged in the meantime and the bridge then stops, it is
-  not found at the next start.
+  Known limit: a reply to a file that is still being downloaded does not wait for it, so it arrives without its link to
+  the file. This applies to replies of contacts and of the owner.
+
+  A live message whose sending takes more than 30 s, or that waits that long behind another one of its chat, is in the
+  anchor from then on, so that the next start finds it if the bridge is stopped or killed. A shorter time is covered by
+  the 60 s of step 1. It does not count as failed, so other chats do not wait for it.
 
   What refers to a message waits until that message is in Matrix or was given up (`afterMessage`), also if it is being
   sent right now or a contact's file is still being downloaded. What refers to the same message is handled one after
-  the other, nothing else waits for it, and it starts no pass. The owner's own reactions are in `OwnEventQueue` instead.
+  the other, nothing else waits for it, and it starts no pass. The owner's own reactions go to `OwnEventQueue` after that.
 
   Contacts' reactions, withdrawn reactions, edits and deletions are repeated until they are in Matrix (`deliverChange`,
   #169):
@@ -614,11 +620,13 @@ gaps that plain ghosting cannot:
   messages sent *through* the bridge already work today, independent of double puppeting).
 - **Owner auto-join.** Portals and the personal space are joined directly as the owner in addition
   to being invited, since some Matrix clients hide space/group invites. For a portal, this join runs in the
-  background, so it can fail or come later than the first own event, which the homeserver then refuses
-  (403). `DoublePuppetService` therefore joins the owner once more and repeats the request, but only if the
-  owner never answered the invitation: the member event of an owner who left, was banned or was invited again
-  replaced an earlier one (`isFirstInvitation`). They stay out, and the event is not mirrored. If the join gets
-  no answer, the event is repeated like after any other outage.
+  background. `DoublePuppetService` waits for the automatic join before it sends an own event to that room. If the join
+  fails, the homeserver refuses the first own event (403). `DoublePuppetService` then joins the owner once more and
+  repeats the request, but only if the owner never answered the invitation: the member event of an owner who left, was
+  banned or was invited again replaced an earlier one (`getRoomEntry`). They stay out, and the event is not
+  mirrored. If the join gets no answer, the event is repeated like after any other outage. If the owner is in the
+  room by now, for example because they accepted the invitation at that moment, the request is repeated once without
+  another join, which would replace their name in this room.
 
 `DoublePuppetService` (`src/matrix/DoublePuppet.ts`) sends all of these requests. The `as_token` can act as
 any user, so `user_id` is set in one place only (`#send`), from the owner of the login that reported the
@@ -643,16 +651,17 @@ stay valid until the next start of the bridge.
 **Repeating own messages and reactions.** Own messages are repeated like those of contacts, see "Contacts' messages".
 For own reactions, there is `OwnEventQueue`, which sends them one after the other per owner. After a
 server or connection error, a 429 or a timeout (60 s), it repeats a request after 1 s, 2 s and
-so on up to 60 s, or after the pause the homeserver asks for. A reaction is dropped 10 min after it arrived (but
-never without an attempt), or at once if 100 of this owner are waiting. The owner gets one notice for all
-dropped reactions of an outage as soon as they can be sent again. The queue exists in memory only, so
-reactions that are waiting when the bridge stops are lost. Own read receipts are not repeated.
+so on up to 60 s, or after the pause the homeserver asks for. While the homeserver is away (`HomeserverWatch.isUp`,
+asked after every failed attempt), no reaction is dropped for its age, and the time limit begins again when it is back.
+Otherwise, a reaction is dropped 10 min after it arrived (but never without an attempt), so that one that always fails
+does not hold up the others for good. It is dropped at once if 100 of this owner are waiting. The owner gets one notice
+for all dropped reactions as soon as they can be sent again. The queue exists in memory only, so reactions that are
+waiting when the bridge stops are lost, also during an outage. Own read receipts are not repeated.
 
-A reaction needs its message in Matrix. So before one is sent,
-`ContactMessageDelivery.catchUp` waits for the first pass after a start, but at most 55 s, also if the session does
-not start, and for messages of that chat that are being sent. Then it tries the missing ones of that chat. If the
-homeserver does not take them because it is unavailable, the reaction waits in its queue, within the limits above.
-It does not wait for a message that Matrix refuses, and is then not sent.
+A reaction needs its message in Matrix. So it first waits in `ContactMessageDelivery.afterMessage`, without a time limit
+and without holding up others, until that message arrived or is given up. After a start, this includes the messages of
+the backlog. Only then it enters the queue, and its 10 min begin. If its message never came to Matrix, the reaction is
+dropped, and the log says so.
 
 Repeating normally leaves no duplicates: the transaction ID of a message comes from its Threema ID, the echo
 stores the mapping, and the homeserver refuses a second equal reaction. But Synapse remembers the transaction IDs
@@ -744,6 +753,10 @@ and the ghosts of all current group members. Each incoming group message carries
 picture and members, and `ThreemaIncomingTextRouter` applies the changes: it invites new members and
 removes those who left. The last known members are only kept in memory, so a member who leaves is not
 removed if the bridge restarts before the next message in the group.
+
+A new picture of a contact that gets no answer from the homeserver is tried again with the next message of this contact.
+The same applies to a new name of a chat, and to the picture and members of a group. If the homeserver refuses a change, it is not tried again before the next change or restart. The log says what failed. A
+message waits up to 5 s for the changed picture of its sender.
 
 ## Storage Model
 

@@ -13,13 +13,7 @@ import type {
   IncomingThreemaMessageEvent,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
-import {
-  describeError,
-  HomeserverUnavailableError,
-  MessageNotReadableError,
-  responseOf,
-  wasRefused
-} from "../matrix/homeserverErrors.js";
+import { describeError, MessageNotReadableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
 import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
 
 /** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
@@ -40,20 +34,17 @@ const ANCHOR_OVERLAP_MS = 60_000;
 const DEFAULT_BACKLOG_TIMEOUT_MS = 45_000;
 /** Read receipts for Threema wait for the backlog, and what refers to a message waits for it, for at most 10 min. */
 const RECEIPT_TIMEOUT_FACTOR = 40 / 3;
-/**
- * Events of the owner wait for the first pass for at most this many times the backlog timeout (55 s). Longer than
- * the timeout, so that they still come after the pass that it starts, but less than what counts as an outage in
- * `OwnEventQueue`.
- */
-const FIRST_PASS_TIMEOUT_FACTOR = 11 / 9;
 /** How long stopping a session waits for the messages being sent to Matrix right now. */
 const STOP_TIMEOUT_MS = 5_000;
-/** How long the events of the owner wait for the missing messages of a chat. */
-const CATCH_UP_TIMEOUT_MS = 60_000;
 /** First pause before a repeat, and the shortest time between two passes that live messages ask for. */
 const DEFAULT_RETRY_DELAY_MS = 5_000;
 /** Longest pause between two passes, in units of the first one (5 min). */
 const MAX_RETRY_FACTOR = 60;
+/**
+ * If sending a live message takes this long, in units of the first pause (30 s), the anchor includes it. Less than
+ * {@link ANCHOR_OVERLAP_MS}, up to which a start finds it anyway.
+ */
+const SLOW_SEND_FACTOR = 6;
 /** A message is given up after this many attempts that failed because of the message itself ... */
 const MAX_ATTEMPTS = 5;
 /** ... each at least this far apart, in units of the first pause (1 min), as live messages speed passes up. */
@@ -124,20 +115,17 @@ export class ContactMessageDelivery {
   }
 
   /**
-   * To be called before a reaction of the owner is sent in a chat: it needs its message in Matrix. Waits for the
-   * first pass after a start, then tries the missing messages of the chat once. Throws a
-   * {@link HomeserverUnavailableError} if that did not get through to the end, but not if Matrix refuses them.
-   */
-  public async catchUp(login: LoginKey, conversationId: string): Promise<void> {
-    await this.#logins.get(loginKey(login))?.catchUp(conversationId);
-  }
-
-  /**
    * Runs a task for something that refers to a message (such as a read mark) once that message is
-   * in Matrix, or will not come. Tasks for the same message run one after the other. Nothing else waits for them.
+   * in Matrix, or will not come, or after `timeoutMs` (10 min). Tasks for the same message run one after the other.
+   * Nothing else waits for them.
    */
-  public async afterMessage(login: LoginKey, messageId: string, task: () => Promise<void>): Promise<void> {
-    await this.#forLogin(login).afterMessage(messageId, task);
+  public async afterMessage(
+    login: LoginKey,
+    messageId: string,
+    task: () => Promise<void>,
+    timeoutMs?: number
+  ): Promise<void> {
+    await this.#forLogin(login).afterMessage(messageId, task, timeoutMs);
   }
 
   /**
@@ -211,9 +199,6 @@ interface RunningSession {
   canPass: boolean;
   backlogProcessed: boolean;
   passing: boolean;
-  lastPass?: Promise<void>;
-  /** The last pass tried every missing message. */
-  lastPassComplete: boolean;
   lastPassAt: number;
   /** Messages or changes wait because the homeserver was away in the last pass. */
   waitsForHomeserver: boolean;
@@ -251,14 +236,14 @@ class LoginDelivery {
   readonly #sending = new Map<string, Promise<void>>();
   /** The messages being sent, or waiting for the ones before them. */
   readonly #underway = new Set<string>();
+  /** Those that take long, with the time they were received. Nothing failed yet, so no other message waits for them. */
+  readonly #slow = new Map<string, number>();
   /** The last task for each message that something refers to. */
   readonly #tasks = new Map<string, Promise<void>>();
   /** Lets the task that waits for a message go on, by message ID. */
   readonly #waiting = new Map<string, () => void>();
   /** False until the messages received while the session was down are listed. */
   #backlogListed = false;
-  /** Set from the start of a session to the end of its first pass, or until an event of the owner waited too long. */
-  #firstPass: AbortController | undefined;
   readonly #heldReadReceipts = new Set<string>();
   /** Number of messages and changes sent to Matrix. */
   #bridged = 0;
@@ -275,7 +260,6 @@ class LoginDelivery {
     const { eventStore, bridgeState } = this.#options;
     const { ownerMatrixUserId, loginId } = this.#login;
     this.#backlogListed = false;
-    this.#firstPass ??= new AbortController();
     const latest = await eventStore.getLatestEventTimestamp(ownerMatrixUserId, loginId);
     const fresh = latest === undefined ? Date.now() - DEFAULT_WINDOW_MS : latest.getTime() - ANCHOR_OVERLAP_MS;
     const pending = await bridgeState.get(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY);
@@ -321,7 +305,6 @@ class LoginDelivery {
       canPass: false,
       backlogProcessed: false,
       passing: false,
-      lastPassComplete: false,
       lastPassAt: 0,
       waitsForHomeserver: false,
       dueAt: Infinity
@@ -372,7 +355,7 @@ class LoginDelivery {
   }
 
   public async deliver(message: IncomingThreemaMessageEvent): Promise<void> {
-    const { conversationTag, messageId, mediaPending } = message;
+    const { conversationTag, messageId, mediaPending, receivedAt } = message;
     if (message.own !== undefined && !this.#isWanted(message)) return;
     if (mediaPending) {
       await this.#uninterrupted(this.#expectFile(message));
@@ -389,11 +372,22 @@ class LoginDelivery {
     })();
     if (!isLate) this.#sending.set(conversationTag, step);
     const arrived = this.#expect(messageId);
+    const slow = setTimeout(() => {
+      this.#slow.set(messageId, receivedAt.getTime());
+      this.#uninterrupted(this.#saveAnchor()).catch((err: unknown) => {
+        this.#logger.error(
+          { err, loginId: this.#login.loginId, messageId },
+          "Could not save that a message takes long"
+        );
+      });
+    }, this.#retryDelayMs * SLOW_SEND_FACTOR).unref();
     try {
       await this.#uninterrupted(step);
     } finally {
+      clearTimeout(slow);
       if (this.#sending.get(conversationTag) === step) this.#sending.delete(conversationTag);
       arrived();
+      if (this.#slow.delete(messageId)) await this.#uninterrupted(this.#saveAnchor());
     }
   }
 
@@ -505,45 +499,13 @@ class LoginDelivery {
     session.dueAt = Math.min(session.dueAt, at);
     if (session.passing || session.stopped || !session.canPass) return;
     clearTimeout(session.timer);
-    session.timer = setTimeout(() => this.#startPass(session), Math.max(session.dueAt - Date.now(), 0));
+    session.timer = setTimeout(() => void this.#pass(session), Math.max(session.dueAt - Date.now(), 0));
     session.timer.unref();
-  }
-
-  #startPass(session: RunningSession): void {
-    clearTimeout(session.timer);
-    session.lastPass = this.#pass(session);
-  }
-
-  public async catchUp(conversationId: string): Promise<void> {
-    if (this.#firstPass !== undefined) {
-      const { backlogTimeoutMs = DEFAULT_BACKLOG_TIMEOUT_MS } = this.#options;
-      const { signal } = this.#firstPass;
-      const timeoutMs = backlogTimeoutMs * FIRST_PASS_TIMEOUT_FACTOR;
-      await delay(timeoutMs, undefined, { signal, ref: false }).catch(() => {}); // the pass is over
-      this.#endFirstPass(); // the next events do not wait as long again
-    }
-    const sending = this.#sending.get(conversationId)?.catch(() => {}); // reported by its own call
-    if (sending) await Promise.race([sending, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
-    const session = this.#session;
-    if (session?.canPass !== true || !this.#isMissingIn(conversationId)) return;
-    if (!session.passing && !session.waitsForHomeserver) this.#startPass(session);
-    // A long pass goes on alone.
-    await Promise.race([session.lastPass, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
-    if (this.#isMissingIn(conversationId) && !session.lastPassComplete) {
-      throw new HomeserverUnavailableError("older messages of the chat are still missing");
-    }
-  }
-
-  #endFirstPass(): void {
-    this.#firstPass?.abort();
-    this.#firstPass = undefined;
   }
 
   async #pass(session: RunningSession): Promise<void> {
     session.passing = true;
-    session.lastPassComplete = false;
     session.lastPassAt = Date.now();
-    const { dueAt } = session;
     session.dueAt = Infinity;
     const coversBacklog = session.backlogProcessed;
     let repeat = true;
@@ -564,10 +526,7 @@ class LoginDelivery {
       this.#logger.warn({ err, loginId: this.#login.loginId }, "Bringing missing messages to Matrix was interrupted");
     }
     session.passing = false;
-    this.#endFirstPass();
-    // If catchUp started this pass early, the pause goes on as before and does not get longer.
-    if (repeat && dueAt !== Infinity && dueAt > Date.now()) this.#schedule(session, dueAt);
-    else if (repeat) this.#scheduleRepeat(session);
+    if (repeat) this.#scheduleRepeat(session);
     else if (session.dueAt !== Infinity) this.#schedule(session, session.dueAt);
     if (!this.#options.homeserver.isAway) this.homeserverReturned(); // before this pass knew that it was away
     this.#releaseWaiting();
@@ -633,7 +592,6 @@ class LoginDelivery {
       }
     }
 
-    session.lastPassComplete = !result.ended && heldUp.size === 0;
     // Nothing tells when the download is over, so do not wait too long.
     if (downloading) this.#repeats = Math.min(this.#repeats, 2);
 
@@ -733,7 +691,8 @@ class LoginDelivery {
     const { bridgeState } = this.#options;
     const { ownerMatrixUserId, loginId } = this.#login;
     const save = async () => {
-      const anchor = this.#anchor();
+      const oldest = Math.min(this.#anchor() ?? Infinity, ...[...this.#slow.values()].map((time) => time - 1));
+      const anchor = oldest === Infinity ? undefined : oldest;
       if (anchor === this.#savedAnchor) return;
       if (anchor === undefined) await bridgeState.delete(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY);
       else await bridgeState.set(ownerMatrixUserId, loginId, PENDING_ANCHOR_KEY, String(anchor));

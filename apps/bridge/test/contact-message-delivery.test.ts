@@ -627,7 +627,6 @@ void test("a file that takes long to download arrives late, and nothing else wai
   await delay(20);
   assert.deepEqual(h.texts(), ["text"]);
   assert.equal(await h.anchor("alice"), String(video.receivedAt.getTime() - 1));
-  await catchUp(h);
 
   alice.finishDownload(video);
   await until(() => h.texts().length === 2, "video");
@@ -675,6 +674,62 @@ void test("a file whose delivery was interrupted is fetched as soon as it is the
   assert.ok(Date.now() - finishedAt < 200, "without growing pauses");
 });
 
+void test("a message that takes long to send is found after a kill, and others do not wait for it", async () => {
+  const { h, alice } = await Harness.running(5); // long is 30 ms
+  h.sendMs = 100;
+  const slow = message("slow", new Date());
+  alice.deliver(slow, message("behind it", new Date(Date.now() + 1)));
+  await delay(5);
+  h.sendMs = 2;
+  alice.deliver(message("other chat", new Date(Date.now() + 2), "OTHER001"));
+  await delay(10);
+  assert.deepEqual([h.texts(), await h.anchor("alice")], [["other chat"], undefined]);
+  await delay(40);
+  assert.equal(await h.anchor("alice"), String(slow.receivedAt.getTime() - 1));
+  alice.deliver(message("other chat 2", new Date(Date.now() + 3), "OTHER001"));
+  await delay(10);
+  assert.deepEqual(h.texts(), ["other chat", "other chat 2"], "sent directly, as nothing failed");
+  await until(() => h.texts().length === 4, "all");
+  await delay(5);
+  assert.deepEqual(h.texts().slice(2), ["slow", "behind it"]);
+  assert.equal(await h.anchor("alice"), undefined);
+});
+
+void test("a chat goes on if the database fails after a message that took long", async () => {
+  const { h, alice } = await Harness.running(5);
+  h.sendMs = 60;
+  h.state.delete = () => Promise.reject(new Error("no database"));
+  await assert.rejects(h.delivery.deliver(ALICE, message("slow", new Date())), /no database/);
+  h.readInMatrix(alice);
+  assert.deepEqual(alice.read, ["contact-ECHOECHO"], "nothing is being sent any more");
+  let isDone = false;
+  void h.delivery.afterMessage(ALICE, "slow", async () => void (isDone = true));
+  await delay(5);
+  assert.ok(isDone);
+});
+
+void test("a message that took long and then failed stays in the anchor", async () => {
+  const { h, alice } = await Harness.running(5);
+  h.sendMs = 50;
+  h.down = true;
+  const slow = message("slow", new Date());
+  alice.deliver(slow);
+  const anchors = new Set<string | undefined>();
+  for (let i = 0; i < 60; i++) {
+    await delay(2);
+    anchors.add(await h.anchor("alice"));
+  }
+  assert.deepEqual([...anchors], [undefined, String(slow.receivedAt.getTime() - 1)]);
+  await h.stop();
+});
+
+/** The end of a pass that looked for the file "video" once more. */
+const fetchedAgain = async ({ fetched }: FakeWorker) => {
+  const { length } = fetched;
+  await until(() => fetched.indexOf("video", length) !== -1, "next pass");
+  await delay(5);
+};
+
 void test("a file that can never be downloaded is given up while other messages get through", async () => {
   const { h, alice } = await Harness.running(5);
   alice.deliverSlow(message("video", new Date()));
@@ -684,12 +739,11 @@ void test("a file that can never be downloaded is given up while other messages 
   assert.deepEqual(h.notices, [], "nothing else shows that Threema can be reached");
   for (let i = 0; h.notices.length === 0 && i < 200; i++) {
     alice.fetchResults.set("video", { status: "downloading" });
-    await catchUp(h);
+    await fetchedAgain(alice);
     alice.deliver(message(`text ${i}`, new Date()));
     await delay(10);
     alice.fetchResults.set("video", { status: "failed", reason: "media could not be downloaded" });
-    await catchUp(h);
-    await delay(10);
+    await fetchedAgain(alice);
   }
   assert.equal(h.notices.length, 1);
   assert.ok(h.texts().length >= 5);
@@ -698,7 +752,7 @@ void test("a file that can never be downloaded is given up while other messages 
 void test("once the file is there, its message keeps its place like any other", async () => {
   const { h, alice } = await Harness.running(100);
   alice.deliverSlow(message("video", new Date(Date.now() - 1)));
-  await catchUp(h); // a pass that finds the download still running
+  await fetchedAgain(alice); // a pass that finds the download still running
   h.down = true;
   alice.fetchResults.delete("video");
   await until(() => h.tried.length > 0, "first attempt");
@@ -1157,95 +1211,6 @@ void test("read receipts wait for the backfill at the start, and are dropped whe
   assert.deepEqual(alice.read, ["contact-OTHER001"]);
 });
 
-const catchUp = async (h: Harness, contact = "ECHOECHO") =>
-  await h.delivery.catchUp({ ownerMatrixUserId: "@alice:localhost", loginId: "alice" }, `contact-${contact}`);
-
-void test("before something of the owner is sent, the missing messages of that chat are", async () => {
-  const { h, alice } = await Harness.running(2_000);
-  await catchUp(h); // nothing is missing
-  h.down = true;
-  alice.deliver(message("question", new Date()));
-  await until(() => h.tried.length === 1, "first attempt");
-  await assert.rejects(catchUp(h), HomeserverUnavailableError, "the event of the owner has to wait");
-  assert.equal(h.tried.length, 2, "tried at once");
-  h.down = false;
-  await until(() => !h.homeserver.isAway, "return noticed");
-  await catchUp(h, "OTHER001");
-  assert.deepEqual(h.texts(), [], "not for other chats");
-  await Promise.all([catchUp(h), catchUp(h)]);
-  assert.deepEqual(h.texts(), ["question"]);
-  assert.equal(h.tried.length, 3);
-});
-
-/** The texts in Matrix at the moment when something of the owner can be sent. */
-const textsBeforeOwn = async (h: Harness) => {
-  await catchUp(h);
-  return h.texts();
-};
-
-void test("after a start, what the owner sends waits for the messages received before", async () => {
-  const h = new Harness();
-  await h.addLogin("alice", ago(60 * MINUTE));
-  const early: Promise<string[]>[] = [];
-  h.beforeStart = ({ client }) => {
-    client.loadExistingIdentity = async () => {
-      early.push(textsBeforeOwn(h)); // the worker can report it before it is ready
-      return { profileDir: "/fake" };
-    };
-  };
-  const manager = await h.startBridge();
-  const answers = [...early, textsBeforeOwn(h)];
-  h.workers.get("alice")!.deliver(message("question", ago(30 * MINUTE)));
-  await manager.reconnectSession("@alice:localhost", "alice");
-  await delay(20);
-  assert.deepEqual(h.texts(), []);
-  h.workers.get("alice")!.backlogProcessed();
-  const sentBefore = await Promise.race([Promise.all(answers), delay(2_000, "timeout", { ref: false })]);
-  assert.deepEqual(sentBefore, [["question"], ["question"]], "also across a restart of the worker");
-});
-
-void test("what the owner sends waits for a limited time if the backlog is never processed", async () => {
-  const h = new Harness();
-  await h.addLogin("alice", ago(60 * MINUTE));
-  const early: Promise<string[]>[] = [];
-  h.beforeStart = ({ client }) => {
-    client.loadExistingIdentity = async () => {
-      early.push(textsBeforeOwn(h));
-      return { profileDir: "/fake" };
-    };
-  };
-  await h.startBridge(1_000);
-  h.workers.get("alice")!.deliver(message("question", ago(30 * MINUTE)));
-  assert.deepEqual(await early[0], ["question"], "after the pass that does not wait any longer");
-  await h.stop();
-});
-
-void test("what the owner sends waits only once for a session that does not start", async () => {
-  const h = new Harness();
-  await h.addLogin("alice", ago(60 * MINUTE));
-  h.beforeStart = ({ client }) => {
-    client.loadExistingIdentity = async () => await Promise.reject(new Error("no connection"));
-  };
-  await h.startBridge(200);
-  const startedAt = Date.now();
-  for (let i = 0; i < 10; i++) await catchUp(h);
-  const waited = Date.now() - startedAt;
-  assert.ok(waited >= 200 && waited < 1_000, `${waited} ms`);
-});
-
-void test("what the owner sends does not wait for a message that Matrix refuses, or for a session that is gone", async () => {
-  const { h, alice } = await Harness.running(2_000);
-  h.failing.add("refused");
-  alice.deliver(message("refused", new Date()));
-  await until(() => h.tried.length === 1, "first attempt");
-  await catchUp(h);
-  await catchUp(h);
-  assert.deepEqual(h.notices, [], "not given up faster");
-  await h.stop();
-  await catchUp(h);
-  assert.equal(h.tried.length, 3);
-});
-
 const ALICE = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
 type Change = "react" | "withdraw" | "edit" | "delete";
 
@@ -1400,31 +1365,100 @@ void test("a stop does not wait for what refers to a missing message, and a new 
   await detach();
 });
 
+/** The owner reacts in the Threema app. Gives the texts that are in Matrix when the reaction can be sent. */
+const textsBeforeOwn = async (h: Harness, messageId: string) => {
+  let texts: string[] = [];
+  await h.delivery.afterMessage(ALICE, messageId, async () => void (texts = h.texts()), Infinity);
+  return texts;
+};
+
+void test("a reaction of the owner waits for a message that is still being sent for the first time", async () => {
+  const { h, alice } = await Harness.running();
+  h.sendMs = 20;
+  alice.deliver(message("question", new Date()));
+  assert.deepEqual(await textsBeforeOwn(h, "question"), ["question"]);
+});
+
+void test("after a start, a reaction of the owner waits for the messages received before", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  const early: Promise<string[]>[] = [];
+  h.beforeStart = ({ client }) => {
+    client.loadExistingIdentity = async () => {
+      early.push(textsBeforeOwn(h, "question")); // the worker can report it before it is ready
+      return { profileDir: "/fake" };
+    };
+  };
+  const manager = await h.startBridge();
+  assert.deepEqual(await textsBeforeOwn(h, "previous-alice"), [], "this message is in Matrix since before the stop");
+  h.workers.get("alice")!.deliver(message("question", ago(30 * MINUTE)));
+  await manager.reconnectSession("@alice:localhost", "alice");
+  await delay(20);
+  assert.deepEqual(h.texts(), []);
+  h.workers.get("alice")!.backlogProcessed();
+  const sentBefore = await Promise.race([Promise.all(early), delay(2_000, "timeout", { ref: false })]);
+  assert.deepEqual(sentBefore, [["question"], ["question"]], "also across a restart of the worker");
+  await h.stop();
+});
+
+void test("after a start, a reaction of the owner does not wait for ever for the backlog", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(10);
+  assert.deepEqual(await textsBeforeOwn(h, "unknown"), []);
+  await h.stop();
+});
+
+void test("reactions of the owner wait during an outage and cause no requests", async () => {
+  const { h } = await outage();
+  const { length } = h.tried;
+  const waiting = Array.from({ length: 10 }, () => textsBeforeOwn(h, "first"));
+  await delay(20);
+  assert.equal(h.tried.length, length);
+  h.down = false;
+  for (const texts of await Promise.all(waiting)) assert.equal(texts[0], "first");
+});
+
+void test("a reply of the owner to a message that is still being sent comes after it and keeps its link", async () => {
+  const { h, alice } = await Harness.running();
+  h.sendMs = 20;
+  alice.deliver(message("question", new Date()), { ...own("answer", new Date()), quotedMessageId: "question" });
+  await until(() => h.sent.length === 2, "both");
+  assert.deepEqual(
+    h.sent.map(({ text, inReplyToEventId }) => [text, inReplyToEventId]),
+    [
+      ["question", undefined],
+      ["answer", "$1"]
+    ]
+  );
+});
+
+void test("a reaction of the owner waits for a file as long as it takes, but not once that is given up", async () => {
+  const h = new Harness();
+  await h.addLogin("alice", ago(60 * MINUTE));
+  await h.startBridge(3, 5); // other things that refer to a message wait for 40 ms
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  await delay(20);
+  alice.deliverSlow(message("video", new Date()));
+  const before = textsBeforeOwn(h, "video");
+  await delay(80);
+  alice.fetchResults.delete("video");
+  assert.deepEqual(await before, ["video"]);
+
+  h.failing.add("refused");
+  alice.deliver(message("refused", new Date()));
+  assert.deepEqual(await textsBeforeOwn(h, "refused"), ["video"]);
+  assert.equal(h.notices.length, 1, "given up");
+  await h.stop();
+});
+
 void test("a reaction to a message that the owner wrote in Threema waits for it too", async () => {
   const { h, alice } = await Harness.running();
   h.sendMs = 20;
   alice.deliver(own("own", new Date()));
   await refer(h, "own", "react");
   assert.deepEqual(h.inMatrix, ["own", "+1 to $1"]);
-});
-
-void test("an answer of the owner waits for a question that is being sent", async () => {
-  const { h, alice } = await Harness.running();
-  h.sendMs = 20;
-  alice.deliver(message("question 1", new Date()), message("question 2", new Date(Date.now() + 1)));
-  assert.deepEqual(await textsBeforeOwn(h), ["question 1", "question 2"]);
-});
-
-void test("what the owner sends during an outage does not make the pauses longer", async () => {
-  const { h, alice } = await Harness.running(100);
-  h.down = true;
-  alice.deliver(message("question", new Date()));
-  await until(() => h.tried.length === 1, "first attempt");
-  for (let i = 0; i < 6; i++) await assert.rejects(catchUp(h), HomeserverUnavailableError);
-  h.down = false;
-  const startedAt = Date.now();
-  await until(() => h.texts().length === 1, "sent");
-  assert.ok(Date.now() - startedAt < 250, `${Date.now() - startedAt} ms`);
 });
 
 void test("stopping during a pause ends the repeats at once and keeps what is missing", async () => {
@@ -1609,13 +1643,6 @@ void test("during an outage, users and messages cause no requests of their own",
   await until(() => h.texts().length === 63, "all sent");
 });
 
-void test("messages of the owner do not cause requests during an outage either", async () => {
-  const { h } = await outage();
-  const { length } = h.tried;
-  for (let i = 0; i < 10; i++) await assert.rejects(catchUp(h), HomeserverUnavailableError);
-  assert.equal(h.tried.length, length);
-});
-
 void test("a refused message keeps its pauses when the homeserver returns", async () => {
   const h = new Harness();
   for (const name of ["alice", "bob"]) await h.addLogin(name, ago(60 * MINUTE));
@@ -1759,7 +1786,6 @@ void test("after a return, a message without an answer holds up only its own cha
   await until(() => h.texts().length === 1, "other chat");
   assert.ok(Date.now() - returned < 150, `${Date.now() - returned} ms`);
   assert.deepEqual(h.texts(), ["other chat"]);
-  await assert.rejects(catchUp(h), HomeserverUnavailableError, "nor does the owner overtake what is held back");
   await until(() => h.texts().length === 3, "the others of the chat");
   assert.ok(Date.now() - returned >= 200, "12 pauses, some already over when it is noticed");
   assert.deepEqual(h.texts(), ["other chat", "second", "third"]);

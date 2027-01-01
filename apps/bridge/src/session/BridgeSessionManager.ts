@@ -38,7 +38,7 @@ export interface BridgeSessionManagerOptions {
    * before that session is stopped.
    */
   readonly onSessionStarting?: (login: UserLogin) => Promise<(client: ThreemaBridgeClient) => () => Promise<void>>;
-  /** Called for each start that failed, but not if it was stopped meanwhile. */
+  /** Called for each start that failed, but not if it was stopped meanwhile. Also if `unpair` stopped a session in vain. */
   readonly onStartFailed?: (target: ReconnectTarget, error: unknown) => void;
   /** How long stored sessions that are still loading hold up the events from Matrix at most. Default 60000ms. */
   readonly startLimitMs?: number;
@@ -236,13 +236,17 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     await assertProfileReplaceable(login.profileDir);
 
     // Stop session if running
+    const wasUp = ["running", "starting"].includes(session?.snapshot().sessionStatus ?? "");
     if (session !== undefined) {
       await session.stop();
       if (this.#sessions.get(login.loginId) === session) this.#sessions.delete(login.loginId);
     }
 
     // Delete the login first: if the database fails, the profile is still complete.
-    await this.#logins.deleteUserLogin(login.loginId);
+    await this.#logins.deleteUserLogin(login.loginId).catch((error: unknown) => {
+      if (wasUp) this.#onStartFailed?.({ ownerMatrixUserId, loginId: login.loginId }, error);
+      throw error;
+    });
     // A reconnect that had read the login before that can have started another session meanwhile.
     await this.#sessions.get(login.loginId)?.stop();
     this.#sessions.delete(login.loginId);

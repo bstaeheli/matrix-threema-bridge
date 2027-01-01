@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Logger } from "pino";
 import { HomeserverRefusedError, HomeserverUnavailableError, wasRefused } from "../src/matrix/homeserverErrors.js";
-import { DoublePuppetService, type FetchLike, type FetchResponseLike } from "../src/matrix/DoublePuppet.js";
+import {
+  DoublePuppetService,
+  type FetchLike,
+  type FetchResponseLike,
+  type RoomEntry
+} from "../src/matrix/DoublePuppet.js";
 import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -101,7 +106,7 @@ function createService(options: {
   readonly state?: InMemoryBridgeStateStore;
   readonly logger?: Logger;
   readonly notifyOwner?: (ownerMatrixUserId: string, body: string) => Promise<void>;
-  readonly isFirstInvitation?: (ownerMatrixUserId: string, roomId: string) => Promise<boolean>;
+  readonly getRoomEntry?: (ownerMatrixUserId: string, roomId: string) => Promise<RoomEntry>;
 }) {
   const state = options.state ?? new InMemoryBridgeStateStore();
   const { fetchImpl, requests } = createFakeFetch((request) =>
@@ -115,7 +120,7 @@ function createService(options: {
     state,
     logger: options.logger,
     notifyOwner: options.notifyOwner,
-    ...(options.isFirstInvitation !== undefined && { isFirstInvitation: options.isFirstInvitation }),
+    ...(options.getRoomEntry !== undefined && { getRoomEntry: options.getRoomEntry }),
     fetchImpl
   });
   return { service, requests, state };
@@ -514,7 +519,7 @@ for (const [what, send] of inRoom) {
     const asked: string[][] = [];
     const { service, requests } = createService({
       handler: invitedRoom(),
-      isFirstInvitation: (...args) => (asked.push(args), Promise.resolve(true))
+      getRoomEntry: (...args) => (asked.push(args), Promise.resolve("invited"))
     });
     await send(service);
     assert.deepEqual(asked, [[OWNER, "!room:localhost"]]);
@@ -529,7 +534,7 @@ for (const [what, send] of inRoom) {
   void test(`an owner who is not to join stays out, and the ${what} is not sent`, async () => {
     const { service, requests } = createService({
       handler: invitedRoom(),
-      isFirstInvitation: () => Promise.resolve(false)
+      getRoomEntry: () => Promise.resolve("out")
     });
     await send(service);
     const actions = actionsOf(requests).filter((path) => !path.endsWith("/upload"));
@@ -546,7 +551,7 @@ for (const [cause, join] of [
     let working = false;
     const { service } = createService({
       handler: invitedRoom({ join: () => (working ? jsonResponse(200, {}) : join()) }),
-      isFirstInvitation: () => Promise.resolve(true)
+      getRoomEntry: () => Promise.resolve("invited")
     });
     const send = () => service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" });
     await assert.rejects(send(), HomeserverUnavailableError);
@@ -558,7 +563,7 @@ for (const [cause, join] of [
 void test("a message is worth another try if the membership of the owner cannot be read", async () => {
   const { service, requests } = createService({
     handler: invitedRoom(),
-    isFirstInvitation: () => Promise.reject(new Error(`no answer for ${AS_TOKEN}`))
+    getRoomEntry: () => Promise.reject(new Error(`no answer for ${AS_TOKEN}`))
   });
   await assert.rejects(
     service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" }),
@@ -574,7 +579,7 @@ void test("a refused join, or a second refusal after the join, ends the attempt"
   ] as const) {
     const { service, requests } = createService({
       handler: invitedRoom(room),
-      isFirstInvitation: () => Promise.resolve(true)
+      getRoomEntry: () => Promise.resolve("invited")
     });
     const message = { threemaMessageId: "1", text: "hi" };
     assert.equal(await service.sendMessageAsOwner(OWNER, "!room:localhost", message), undefined);
@@ -585,7 +590,7 @@ void test("a refused join, or a second refusal after the join, ends the attempt"
 void test("an owner who is in the room causes no request for their membership", async () => {
   const { service, requests } = createService({
     handler: () => jsonResponse(200, { event_id: "$e" }),
-    isFirstInvitation: () => assert.fail("not needed")
+    getRoomEntry: () => assert.fail("not needed")
   });
   await service.sendMessageAsOwner(OWNER, "!room:localhost", { threemaMessageId: "1", text: "hi" });
   assert.equal(actionsOf(requests).length, 1);

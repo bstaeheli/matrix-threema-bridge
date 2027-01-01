@@ -13,7 +13,7 @@ function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: nu
   const notices: { owner: string; body: string }[] = [];
   const done: string[] = [];
   const attempts: Record<string, number[]> = {};
-  const homeserver = { fail: undefined as (() => Error) | undefined, noticesFail: 0 };
+  const homeserver = { fail: undefined as (() => Error) | undefined, noticesFail: 0, isUp: true };
   const log = (context: unknown, message?: string) => {
     contexts.push(context);
     logs.push(message ?? "");
@@ -24,6 +24,7 @@ function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: nu
       if (homeserver.noticesFail-- > 0) return Promise.reject(new Error("away"));
       return Promise.resolve(void notices.push({ owner, body }));
     },
+    homeserver: { isUp: () => Promise.resolve(homeserver.isUp) },
     retryDelayMs: options.retryDelayMs ?? 1,
     maxAgeMs: options.maxAgeMs ?? 5_000
   });
@@ -35,7 +36,9 @@ function setup(options: { readonly retryDelayMs?: number; readonly maxAgeMs?: nu
       if (error !== undefined) throw error;
       done.push(name);
     });
-  return { queue, logs, contexts, notices, done, attempts, homeserver, add };
+  const addAfter = (ready: Promise<void>, name: string) =>
+    queue.addAfter(ready, ALICE, () => Promise.resolve(void done.push(name)));
+  return { queue, logs, contexts, notices, done, attempts, homeserver, add, addAfter };
 }
 
 const unavailable = () => new HomeserverUnavailableError("status 502");
@@ -118,6 +121,36 @@ void test("events are dropped after the time limit, with one notice once the hom
   assert.match(t.notices[1]!.body, /\b1 of your/);
 });
 
+void test("nothing is dropped while the homeserver is away, however long that takes", async () => {
+  const t = setup({ maxAgeMs: 20 });
+  t.homeserver.fail = unavailable;
+  t.homeserver.isUp = false;
+  for (const name of ["reaction", "withdrawal"]) t.add(ALICE, name);
+  await delay(200);
+  assert.ok(t.logs.every((line) => !line.includes("dropped")));
+  t.homeserver.fail = undefined;
+  t.homeserver.isUp = true;
+  await until(() => t.done.length === 2);
+  assert.deepEqual([t.done, t.notices], [["reaction", "withdrawal"], []]);
+});
+
+void test("after an outage, the time limit begins again for all that waited", async () => {
+  const t = setup({ maxAgeMs: 100 });
+  let away = true;
+  t.homeserver.isUp = false;
+  t.add(ALICE, "first", () => (away ? unavailable() : undefined));
+  t.add(ALICE, "second", () => (t.attempts["second"]!.length < 4 ? unavailable() : undefined));
+  t.add(ALICE, "always fails", unavailable);
+  t.add(ALICE, "last");
+  await delay(200);
+  assert.deepEqual(t.done, []);
+  away = false;
+  t.homeserver.isUp = true;
+  await until(() => t.notices.length === 1);
+  assert.deepEqual(t.done, ["first", "second", "last"]);
+  assert.match(t.notices[0]!.body, /\b1 of your/);
+});
+
 void test("an event that always fails does not take the ones behind it along", async () => {
   const t = setup({ maxAgeMs: 30 });
   t.add(ALICE, "always fails", unavailable);
@@ -149,4 +182,36 @@ void test("the shutdown ends all waits, and nothing is sent after it", async () 
   await delay(120);
   assert.deepEqual(t.done, []);
   assert.deepEqual(Object.keys(t.attempts), ["1"]);
+});
+
+void test("an event that waits for its message holds up no other, and its time starts after that", async () => {
+  const t = setup({ maxAgeMs: 20 });
+  const message = Promise.withResolvers<void>();
+  const waiting = t.addAfter(message.promise, "to a file");
+  t.add(ALICE, "other");
+  await delay(40);
+  assert.deepEqual(t.done, ["other"]);
+  message.resolve();
+  await waiting;
+  await until(() => t.done.length === 2);
+  assert.deepEqual([t.logs, t.notices], [[], []]);
+});
+
+void test("a stop says that events are lost whose message is not in Matrix yet", async () => {
+  const t = setup();
+  const message = Promise.withResolvers<void>();
+  const waiting = t.addAfter(message.promise, "lost");
+  t.queue.stop();
+  assert.deepEqual(t.logs, ["Own Threema events are lost by the shutdown"]);
+  message.resolve();
+  await waiting;
+  await delay(5);
+  assert.deepEqual(t.done, []);
+});
+
+void test("an event is not sent if waiting for its message fails, and does not count as waiting any more", async () => {
+  const t = setup();
+  await assert.rejects(t.addAfter(Promise.reject(new Error("database")), "lost"), /database/);
+  t.queue.stop();
+  assert.deepEqual([t.done, t.logs], [[], []]);
 });
