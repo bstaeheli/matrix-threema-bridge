@@ -153,9 +153,6 @@ async function startClient(calls: unknown[][]) {
     getIncomingText: () => ({
       routeOwnReaction: record("reaction"),
       routeOwnMessage: record("message"),
-      routeIncomingReaction: record("contact reaction"),
-      routeIncomingEdit: record("edit"),
-      routeIncomingDelete: record("delete"),
       routeIncomingReadReceipt: record("contact read"),
       routeOwnReadReceipt: record("read")
     }),
@@ -166,6 +163,7 @@ async function startClient(calls: unknown[][]) {
         calls.push(["after", login, messageId]);
         await task();
       },
+      deliverChange: async (login: object, change: object) => void calls.push(["change", login, change]),
       expectOwnMessage: () => {
         calls.push(["expect"]);
         return () => calls.push(["arrived"]);
@@ -229,11 +227,7 @@ void test("what refers to a message is handled after that message", async () => 
   const calls: unknown[][] = [];
   const emit = await startClient(calls);
   const conversationTag = "contact-ECHOECHO";
-  const target = { conversationTag, targetMessageId: "1", senderIdentity: "ECHOECHO" };
   for (const [type, event, route] of [
-    ["incomingReaction", { ...target, emoji: "x", action: "apply" }, "contact reaction"],
-    ["incomingEdit", { ...target, newText: "new" }, "edit"],
-    ["incomingDelete", target, "delete"],
     ["incomingReadReceipt", { conversationTag, messageId: "1" }, "contact read"],
     ["ownReadReceipt", { conversationTag, messageId: "1" }, "read"]
   ] as const) {
@@ -242,6 +236,24 @@ void test("what refers to a message is handled after that message", async () => 
     const [after, routed] = calls as [[string, { loginId: string }, string], [string]];
     assert.deepEqual([after[0], after[1].loginId, after[2], routed[0]], ["after", "alice", "1", route]);
   }
+});
+
+void test("changes by a contact are handed over with all they need", async () => {
+  const calls: unknown[][] = [];
+  const emit = await startClient(calls);
+  const target = { conversationTag: "contact-ECHOECHO", targetMessageId: "1", senderIdentity: "ECHOECHO" };
+  await emit("incomingReaction", { ...target, emoji: "x", action: "withdraw" });
+  await emit("incomingEdit", { ...target, newText: "new", media: { fileName: "a.jpg" } });
+  await emit("incomingDelete", target);
+  const change = { threemaConversationId: "contact-ECHOECHO", threemaMessageId: "1", senderIdentity: "ECHOECHO" };
+  assert.deepEqual(
+    calls.map(([name, , handedOver]) => [name, handedOver]),
+    [
+      ["change", { ...change, kind: "withdraw", emoji: "x" }],
+      ["change", { ...change, kind: "edit", edit: { newText: "new", media: { fileName: "a.jpg" } } }],
+      ["change", { ...change, kind: "delete" }]
+    ]
+  );
 });
 
 void test("a message of the owner is expected until it is in Matrix", async () => {

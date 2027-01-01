@@ -90,7 +90,10 @@ export function createClientFactory(deps: {
   config: BridgeConfig;
   logger: Logger;
   getIncomingText: () => ThreemaIncomingTextRouter;
-  contactMessages: Pick<ContactMessageDelivery, "deliver" | "catchUp" | "afterMessage" | "expectOwnMessage">;
+  contactMessages: Pick<
+    ContactMessageDelivery,
+    "deliver" | "deliverChange" | "catchUp" | "afterMessage" | "expectOwnMessage"
+  >;
   ownEvents: Pick<OwnEventQueue, "add">;
   getReconnectSupervisor: () => ReconnectSupervisor;
   onSessionFailed: (loginId: string, reason: string) => void;
@@ -232,24 +235,13 @@ export function createClientFactory(deps: {
               },
               "Routing incoming Threema reaction to Matrix"
             );
-            void contactMessages
-              .afterMessage(login, reaction.targetMessageId, () =>
-                getIncomingText().routeIncomingReaction({
-                  ownerMatrixUserId: login.ownerMatrixUserId,
-                  loginId: login.loginId,
-                  threemaConversationId: reaction.conversationTag,
-                  senderThreemaIdentity: reaction.senderIdentity,
-                  targetThreemaMessageId: reaction.targetMessageId,
-                  emoji: reaction.emoji,
-                  action: reaction.action
-                })
-              )
-              .catch((error) => {
-                logger.error(
-                  { err: error, login: login.loginId },
-                  "Failed to route incoming Threema reaction to Matrix"
-                );
-              });
+            void contactMessages.deliverChange(login, {
+              threemaConversationId: reaction.conversationTag,
+              threemaMessageId: reaction.targetMessageId,
+              senderIdentity: reaction.senderIdentity,
+              kind: reaction.action,
+              emoji: reaction.emoji
+            });
           }
         : undefined,
       onIncomingEdit: (edit) => {
@@ -257,21 +249,13 @@ export function createClientFactory(deps: {
           { loginId: login.loginId, from: edit.senderIdentity, tag: edit.conversationTag },
           "Routing incoming Threema edit to Matrix"
         );
-        void contactMessages
-          .afterMessage(login, edit.targetMessageId, () =>
-            getIncomingText().routeIncomingEdit({
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              threemaConversationId: edit.conversationTag,
-              senderThreemaIdentity: edit.senderIdentity,
-              targetThreemaMessageId: edit.targetMessageId,
-              newText: edit.newText,
-              media: edit.media
-            })
-          )
-          .catch((error) => {
-            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema edit to Matrix");
-          });
+        void contactMessages.deliverChange(login, {
+          threemaConversationId: edit.conversationTag,
+          threemaMessageId: edit.targetMessageId,
+          senderIdentity: edit.senderIdentity,
+          kind: "edit",
+          edit: { newText: edit.newText, media: edit.media }
+        });
       },
       onIncomingDelete: (deletion) => {
         logger.info(
@@ -283,19 +267,12 @@ export function createClientFactory(deps: {
           },
           "Routing incoming Threema delete to Matrix"
         );
-        void contactMessages
-          .afterMessage(login, deletion.targetMessageId, () =>
-            getIncomingText().routeIncomingDelete({
-              ownerMatrixUserId: login.ownerMatrixUserId,
-              loginId: login.loginId,
-              threemaConversationId: deletion.conversationTag,
-              senderThreemaIdentity: deletion.senderIdentity,
-              targetThreemaMessageId: deletion.targetMessageId
-            })
-          )
-          .catch((error) => {
-            logger.error({ err: error, login: login.loginId }, "Failed to route incoming Threema delete to Matrix");
-          });
+        void contactMessages.deliverChange(login, {
+          threemaConversationId: deletion.conversationTag,
+          threemaMessageId: deletion.targetMessageId,
+          senderIdentity: deletion.senderIdentity,
+          kind: "delete"
+        });
       },
       onIncomingReadReceipt: config.bridge.features.read_receipts
         ? (receipt) => {

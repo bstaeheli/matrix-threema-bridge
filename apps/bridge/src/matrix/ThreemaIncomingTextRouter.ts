@@ -8,6 +8,7 @@ import { DuplicatePortalError } from "../storage/portals.js";
 import type { ReactionAction } from "../threema/ThreemaBridgeClient.js";
 import { InMemoryReactionStore, type ReactionStore } from "../storage/reactions.js";
 import type { RemoteUser, RemoteUserStore } from "../storage/remote-users.js";
+import { wasRefused } from "./homeserverErrors.js";
 import type { SpaceManager } from "./SpaceManager.js";
 
 export interface ThreemaIncomingTextEvent {
@@ -121,6 +122,8 @@ export interface SendReactionAsGhostOptions {
   readonly ghostMatrixUserId: string;
   readonly targetEventId: string;
   readonly emoji: string;
+  /** See {@link SendTextAsGhostOptions.transactionId}. */
+  readonly transactionId?: string;
 }
 
 export interface EditTextAsGhostOptions {
@@ -193,6 +196,8 @@ export interface ThreemaIncomingReactionEvent {
   readonly targetThreemaMessageId: string;
   readonly emoji: string;
   readonly action: ReactionAction;
+  /** The same for each attempt, so that a reaction whose answer was lost is not refused as a duplicate. */
+  readonly transactionId?: string;
 }
 
 /** Incoming Threema edit targeting a previously bridged message (Threema → Matrix). */
@@ -220,6 +225,8 @@ export interface ThreemaIncomingDeleteEvent {
   readonly senderName?: string;
   /** The Threema message id being deleted. */
   readonly targetThreemaMessageId: string;
+  /** Delete the message even if it fails to find or delete its edits. They then stay readable. */
+  readonly mayLeaveEdits?: boolean;
 }
 
 /** Incoming Threema read receipt: the remote party read a message the bridge sent (1:1 only). */
@@ -556,6 +563,8 @@ export class ThreemaIncomingTextRouter {
    * Mirror a Threema reaction into Matrix as an `m.reaction` from the reactor's ghost. Self-reactions
    * are already dropped upstream in the runtime, so anything reaching here is from a remote party.
    * Degrades gracefully (no-op) when the target message or portal is unknown.
+   *
+   * If this throws, it can be called again.
    */
   public async routeIncomingReaction(event: ThreemaIncomingReactionEvent): Promise<void> {
     const targetEventId = await this.#events.getMatrixEventIdForThreemaMessage(
@@ -588,35 +597,33 @@ export class ThreemaIncomingTextRouter {
     if (event.action === "withdraw") {
       const existing = await this.#reactions.findByContent(key);
       if (existing?.matrixReactionEventId !== undefined) {
-        await this.#matrixRooms
-          .redactEventAsGhost({
-            roomId: portal.matrixRoomId,
-            ghostMatrixUserId: remoteUser.matrixUserId,
-            eventId: existing.matrixReactionEventId
-          })
-          .catch((err: unknown) => {
-            this.#logger?.warn({ err, loginId: event.loginId }, "Could not remove a withdrawn reaction in Matrix");
-          });
+        await this.#matrixRooms.redactEventAsGhost({
+          roomId: portal.matrixRoomId,
+          ghostMatrixUserId: remoteUser.matrixUserId,
+          eventId: existing.matrixReactionEventId
+        });
       }
       await this.#reactions.deleteByContent(key);
       return;
     }
 
     const { inserted } = await this.#reactions.recordReaction({ ...key, direction: "threema-to-matrix" });
-    if (!inserted) return; // already mirrored (observer re-fire / restart)
+    // Already mirrored (observer re-fire / restart), unless the bridge ended before it knew the event ID.
+    if (!inserted && (await this.#reactions.findByContent(key))?.matrixReactionEventId !== undefined) return;
 
     const formattedDisplayName = formatGhostDisplayName(
       this.#displaynameTemplate,
       remoteUser.displayName,
       event.senderThreemaIdentity
     );
-    await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName, portal.matrixRoomId);
     try {
+      await this.#matrixRooms.ensureGhostProfile(remoteUser.matrixUserId, formattedDisplayName, portal.matrixRoomId);
       const sent = await this.#matrixRooms.sendReactionAsGhost({
         roomId: portal.matrixRoomId,
         ghostMatrixUserId: remoteUser.matrixUserId,
         targetEventId,
-        emoji: event.emoji
+        emoji: event.emoji,
+        transactionId: event.transactionId
       });
       await this.#reactions.setMatrixReactionEventId(key, sent.matrixEventId);
     } catch (error) {
@@ -668,6 +675,8 @@ export class ThreemaIncomingTextRouter {
    * Mirror a Threema delete-for-everyone into Matrix by redacting the mirrored event and its edits, sent by
    * the original sender's ghost. No-op when the original isn't mapped. Redacting only the original would
    * leave the text of the edits readable on the homeserver (#130).
+   *
+   * If this throws, it is to be called again: the message, or an edit of it, is still readable.
    */
   public async routeIncomingDelete(event: ThreemaIncomingDeleteEvent): Promise<void> {
     const { ownerMatrixUserId, loginId, targetThreemaMessageId } = event;
@@ -695,27 +704,33 @@ export class ThreemaIncomingTextRouter {
       const target = { roomId: portal.matrixRoomId, ghostMatrixUserId: remoteUser.matrixUserId };
       const logContext = { loginId, tag: event.threemaConversationId, threemaMessageId: targetThreemaMessageId };
       const readEdits = () => this.#matrixRooms.getEditsAsGhost({ ...target, eventId: targetEventId });
+      const mayLeave = (err: unknown) => event.mayLeaveEdits === true || wasRefused(err);
       const redact = async (eventIds: readonly string[], repeat = true): Promise<void> => {
-        const failed: string[] = [];
+        const failed = new Map<string, unknown>();
         for (const eventId of eventIds) {
-          await this.#matrixRooms.redactEventAsGhost({ ...target, eventId }).catch((err: unknown) => {
-            failed.push(eventId);
-            if (repeat) return;
-            this.#logger?.warn({ err, ...logContext, eventId }, "Could not redact an event of a deleted message");
-          });
+          await this.#matrixRooms
+            .redactEventAsGhost({ ...target, eventId })
+            .catch((err: unknown) => void failed.set(eventId, err));
         }
-        if (failed.length === 0 || !repeat) return;
-        await delay(this.#redactionRetryDelayMs);
-        await redact(failed, false);
+        if (failed.size > 0 && repeat) {
+          await delay(this.#redactionRetryDelayMs);
+          await redact([...failed.keys()], false);
+          return;
+        }
+        for (const [eventId, err] of failed) {
+          if (eventId === targetEventId || !mayLeave(err)) throw err;
+          this.#logger?.warn({ err, ...logContext, eventId }, "Could not redact an edit of a deleted message");
+        }
       };
       // The original comes last: once it is redacted, the homeserver does not return its edits any more, so
-      // what failed until then stays readable for good. That is why everything is tried twice.
+      // what failed until then stays readable for good.
       const editEventIds = await readEdits()
         .catch(async () => {
           await delay(this.#redactionRetryDelayMs);
           return await readEdits();
         })
         .catch((err: unknown) => {
+          if (!mayLeave(err)) throw err;
           this.#logger?.warn({ err, ...logContext }, "Could not look for edits of a deleted message; they may remain");
           return [];
         });

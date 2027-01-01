@@ -10,6 +10,7 @@ import type { Portal } from "../storage/portals.js";
 import { describeCommandFailure, describeFailure, toError } from "../userMessage.js";
 import { withTimeout } from "../worker/ChildWorkerClient.js";
 import { MatrixPortalNotFoundError, type AppServiceTextMessageRouter } from "./AppServiceTextMessageRouter.js";
+import { MessageNotReadableError } from "./homeserverErrors.js";
 import type { ManagementRoomManager } from "./ManagementRoomManager.js";
 import type {
   EditTextAsGhostOptions,
@@ -1207,13 +1208,12 @@ export class MatrixAppServiceRoomService implements MatrixRoomService {
   }
 
   public async sendReactionAsGhost(options: SendReactionAsGhostOptions): Promise<{ readonly matrixEventId: string }> {
-    const sent = await this.#intents.getIntent(options.ghostMatrixUserId).sendEvent(options.roomId, "m.reaction", {
-      "m.relates_to": {
-        rel_type: "m.annotation",
-        event_id: options.targetEventId,
-        key: options.emoji
-      }
-    });
+    const content = {
+      "m.relates_to": { rel_type: "m.annotation", event_id: options.targetEventId, key: options.emoji }
+    };
+    const sent = await this.#intents
+      .getIntent(options.ghostMatrixUserId)
+      .sendEvent(options.roomId, "m.reaction", content, options.transactionId);
     return { matrixEventId: sent.event_id };
   }
 
@@ -1617,7 +1617,7 @@ function withCaption(
 ): { readonly msgtype: string; readonly body: string; readonly filename?: string } {
   const { msgtype, body, url, info } = original ?? {};
   if (typeof msgtype !== "string" || typeof body !== "string") {
-    throw new Error("Cannot edit the caption: the original Matrix event has no readable content");
+    throw new MessageNotReadableError("Cannot edit the caption: the original Matrix event has no readable content");
   }
   if (typeof url !== "string") {
     // The media itself was never bridged: the backfill sent its notice with the caption as text.

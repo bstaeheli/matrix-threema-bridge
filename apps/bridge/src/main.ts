@@ -45,6 +45,7 @@ import { createClientFactory } from "./session/liveDispatch.js";
 import { registerShutdownHandlers } from "./session/shutdown.js";
 import { SqlBridgeEventStore } from "./storage/SqlBridgeEventStore.js";
 import { SqlBridgeStateStore } from "./storage/SqlBridgeStateStore.js";
+import { SqlContactChangeStore } from "./storage/SqlContactChangeStore.js";
 import { SqlReactionStore } from "./storage/SqlReactionStore.js";
 import { SqlPortalStore } from "./storage/SqlPortalStore.js";
 import { SqlRemoteUserStore } from "./storage/SqlRemoteUserStore.js";
@@ -184,6 +185,7 @@ async function main(): Promise<void> {
       getIncomingText: () => incomingText,
       eventStore,
       bridgeState: bridgeStateStore,
+      changes: new SqlContactChangeStore({ executor: database }),
       logger,
       notifyOwner,
       homeserver: new HomeserverWatch({

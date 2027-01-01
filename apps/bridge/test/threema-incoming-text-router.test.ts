@@ -779,7 +779,8 @@ void test("incoming reaction is mirrored as an m.reaction from the reactor ghost
     senderThreemaIdentity: "ECHOECHO",
     targetThreemaMessageId: "tmid-1",
     emoji: "👍",
-    action: "apply"
+    action: "apply",
+    transactionId: "txn-1"
   });
 
   assert.deepEqual(matrixRooms.sentReactions, [
@@ -787,9 +788,28 @@ void test("incoming reaction is mirrored as an m.reaction from the reactor ghost
       roomId: "!room-1:localhost",
       ghostMatrixUserId: "@threema_echoecho:localhost",
       targetEventId: "$orig-1",
-      emoji: "👍"
+      emoji: "👍",
+      transactionId: "txn-1"
     }
   ]);
+});
+
+void test("a reaction is sent again if the bridge ended before it knew the event ID", async () => {
+  const { router, matrixRooms, reactions } = await reactionFixture();
+  const event = {
+    ownerMatrixUserId: "@alice:localhost",
+    loginId: "alice-login",
+    threemaConversationId: "contact-ECHOECHO",
+    senderThreemaIdentity: "ECHOECHO",
+    targetThreemaMessageId: "tmid-1",
+    emoji: "👍",
+    action: "apply" as const
+  };
+  await reactions.recordReaction({ ...event, senderIdentity: "ECHOECHO", direction: "threema-to-matrix" });
+  await router.routeIncomingReaction(event);
+  await router.routeIncomingReaction({ ...event, action: "withdraw" });
+  assert.equal(matrixRooms.sentReactions.length, 1);
+  assert.equal(matrixRooms.redactedEvents.length, 1);
 });
 
 void test("incoming reaction is deduped across observer re-fires", async () => {

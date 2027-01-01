@@ -338,20 +338,37 @@ it forks the compiled `dist/worker/worker.js`.
   first time. If that takes more than 60 s, others are bridged in the meantime and the bridge then stops, it is
   not found at the next start.
 
-  What refers to a message (reactions and their withdrawal, edits, deletions, read marks) waits until that message
-  is in Matrix or was given up (`afterMessage`), also if it is being sent right now or a contact's file is still
-  being downloaded. What refers to the same message is handled one after the other, nothing else waits for it, and
-  it starts no pass. After 10 min without the message, there is a line in the log and it is lost. It is also lost
-  if the bridge stops while it waits, or if it refers to a file from the owner's phone that is still being
-  downloaded. The owner's own reactions are in `OwnEventQueue` instead.
+  What refers to a message waits until that message is in Matrix or was given up (`afterMessage`), also if it is being
+  sent right now or a contact's file is still being downloaded. What refers to the same message is handled one after
+  the other, nothing else waits for it, and it starts no pass. The owner's own reactions are in `OwnEventQueue` instead.
 
-  Not repeated: contacts' reactions, edits, deletions and read receipts whose own send fails, for example because
-  the homeserver is away.
+  Contacts' reactions, withdrawn reactions, edits and deletions are repeated until they are in Matrix (`deliverChange`,
+  #169):
+
+  - Each one is in the table `contact_changes` from before its first attempt until it is done, so it survives a restart.
+    The new text of an edit is not stored. After a restart, the bridge reads it from Threema's profile.
+  - What failed is repeated at the end of the passes, after the missing messages, so with the same pauses and the same
+    signal when the homeserver is back. During an outage, there is no attempt right away.
+  - A new edit replaces one that waits. A deletion replaces everything that waits for its message. A reaction and its
+    withdrawal are both sent, in this order. Each attempt to send a reaction has the same transaction ID, so if only
+    the answer was lost, the next attempt still gets the event ID, which the withdrawal needs.
+  - A change is given up after 5 failed attempts, each at least 1 min apart. They count if
+    the homeserver refused the change, if an edit cannot be read, or if anything else of this login got through since
+    the last attempt that counted, in a pass or directly. That is in the log, and for a deletion the owner gets a notice.
+  - A reaction to a message of the owner that never gets to Matrix waits until the next restart.
+
+  Not repeated: read marks, of contacts and of the owner. The next one in the chat makes up for one that failed. After
+  10 min without the message, there is a line in the log and the mark is lost. It is also lost if the bridge stops while
+  it waits.
+
+  Not noticed: what contacts change while the bridge or its Threema session is stopped.
 
   If a contact deletes a message, the bridge redacts its edits too, then the original event (#130). The
   edits are not in the database, so it asks the homeserver for them first; Synapse does not return them
-  any more once the original is redacted. What fails is tried once more after 2 s, then only logged, so an
-  edit can stay readable if the homeserver has a problem at that moment.
+  any more once the original is redacted. What fails is tried once more after 2 s. If the homeserver is away, the whole
+  deletion is repeated, and the original is not redacted before its edits. But if it is up, for at least 1 min after an
+  outage, and only this request keeps failing, or if it refuses it, the original is redacted anyway, so that it does
+  not stay readable because of its edits. An edit that stays is in the log.
 
   The message-store observer skips messages received more than 10 s before the child started; those are
   the first pass's job. Where both see a message, `ThreemaIncomingTextRouter` serializes check and send

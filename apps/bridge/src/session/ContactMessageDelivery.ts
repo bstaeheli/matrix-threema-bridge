@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import type { HomeserverWatch } from "../matrix/HomeserverWatch.js";
-import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
+import type { ThreemaIncomingEditEvent, ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
 import type { BridgeStateStore } from "../storage/bridge-state.js";
+import type { ContactChange, SqlContactChangeStore } from "../storage/SqlContactChangeStore.js";
 import type { BridgeEventStore } from "../storage/events.js";
 import type { UserLogin } from "../storage/user-logins.js";
 import type {
@@ -11,7 +13,13 @@ import type {
   IncomingThreemaMessageEvent,
   ThreemaBridgeClient
 } from "../threema/ThreemaBridgeClient.js";
-import { describeError, HomeserverUnavailableError, responseOf, wasRefused } from "../matrix/homeserverErrors.js";
+import {
+  describeError,
+  HomeserverUnavailableError,
+  MessageNotReadableError,
+  responseOf,
+  wasRefused
+} from "../matrix/homeserverErrors.js";
 import { dispatchIncomingThreemaMessage } from "./liveDispatch.js";
 
 /** bridge_state key: start of the period whose messages are not (all) bridged yet, epoch ms. */
@@ -59,6 +67,7 @@ export interface ContactMessageDeliveryOptions {
   readonly getIncomingText: () => ThreemaIncomingTextRouter;
   readonly eventStore: BridgeEventStore;
   readonly bridgeState: BridgeStateStore;
+  readonly changes: Pick<SqlContactChangeStore, "add" | "delete" | "list">;
   readonly logger: Logger;
   /** Shows the owner a text in the management room. */
   readonly notifyOwner: (ownerMatrixUserId: string, body: string) => Promise<void>;
@@ -121,11 +130,19 @@ export class ContactMessageDelivery {
   }
 
   /**
-   * Runs a task for something that refers to a message (reaction, edit, deletion, read mark) once that message is
+   * Runs a task for something that refers to a message (such as a read mark) once that message is
    * in Matrix, or will not come. Tasks for the same message run one after the other. Nothing else waits for them.
    */
   public async afterMessage(login: LoginKey, messageId: string, task: () => Promise<void>): Promise<void> {
     await this.#forLogin(login).afterMessage(messageId, task);
+  }
+
+  /**
+   * Brings a reaction, edit or deletion by a contact to Matrix, like {@link afterMessage}, but repeats it until it
+   * arrives or is given up, also after a restart. Never rejects.
+   */
+  public async deliverChange(login: LoginKey, change: IncomingContactChange): Promise<void> {
+    await this.#forLogin(login).deliverChange(change);
   }
 
   /** A message of the owner is on its way to Matrix too, until the returned function is called. */
@@ -145,21 +162,48 @@ function loginKey({ ownerMatrixUserId, loginId }: LoginKey): string {
   return `${ownerMatrixUserId}|${loginId}`;
 }
 
+export interface IncomingContactChange extends Pick<
+  ContactChange,
+  "threemaConversationId" | "threemaMessageId" | "senderIdentity" | "kind" | "emoji"
+> {
+  /** For an edit. Read from Threema if it is not known any more. */
+  readonly edit?: Pick<ThreemaIncomingEditEvent, "newText" | "media">;
+}
+
+/** Something that failed, and is repeated. */
+interface Attempts {
+  /** Failed attempts that count towards giving up. */
+  attempts: number;
+  countedAt: number;
+  /** Sending it once failed without a refusal although the homeserver was up; the next pass continues after it. */
+  endedPass: boolean;
+  /** {@link LoginDelivery.#bridged} when an attempt was last counted. */
+  bridgedBefore: number;
+}
+
+/** A change that is not in Matrix yet. */
+interface PendingChange extends ContactChange, IncomingContactChange, Attempts {
+  /** Its first attempt is over, or was left out; the passes repeat it. */
+  repeated: boolean;
+}
+
+/** What a pass did so far. */
+interface PassResult {
+  /** Number of messages and changes that got through. */
+  bridged: number;
+  /** Nothing more is tried in this pass. */
+  ended: boolean;
+  homeserverAway: boolean;
+}
+
 /** A message known not to be in Matrix. */
-interface MissingMessage {
+interface MissingMessage extends Attempts {
   readonly conversationTag: string;
   readonly receivedAt: Date;
   /** For the notice to the owner. */
   from: string;
-  /** Failed attempts that count towards giving up. */
-  attempts: number;
-  countedAt: number;
-  /** Sending it once got no answer although the homeserver was up; the next pass continues after it. */
-  endedPass: boolean;
   /** Its file is still being downloaded. No other message waits for it. */
   downloading: boolean;
-  /** {@link LoginDelivery.#bridged} when an attempt was last counted. */
-  bridgedBefore: number;
 }
 
 interface RunningSession {
@@ -173,7 +217,7 @@ interface RunningSession {
   /** The last pass tried every missing message. */
   lastPassComplete: boolean;
   lastPassAt: number;
-  /** Messages wait because the homeserver was away in the last pass. */
+  /** Messages or changes wait because the homeserver was away in the last pass. */
   waitsForHomeserver: boolean;
   /** When the next pass is due; Infinity if none is needed. */
   dueAt: number;
@@ -190,6 +234,9 @@ class LoginDelivery {
   #unlistedSince: number | undefined;
   readonly #missing = new Map<string, MissingMessage>();
   readonly #givenUp = new Set<string>();
+  /** The oldest first. */
+  readonly #changes = new Set<PendingChange>();
+  #changesLoaded = false;
   /** Repeats since the last time nothing was missing, or since the homeserver returned. */
   #repeats = 0;
   /** How often it returned since a pass last sent something. */
@@ -211,7 +258,7 @@ class LoginDelivery {
   /** Set from the start of a session to the end of its first pass, or until an event of the owner waited too long. */
   #firstPass: AbortController | undefined;
   readonly #heldReadReceipts = new Set<string>();
-  /** Number of messages sent to Matrix. */
+  /** Number of messages and changes sent to Matrix. */
   #bridged = 0;
 
   public constructor(options: ContactMessageDeliveryOptions, login: LoginKey) {
@@ -235,6 +282,11 @@ class LoginDelivery {
     this.#savedAnchor = pending === undefined ? undefined : Number(pending);
     this.#unlistedSince = Math.min(this.#savedAnchor ?? Infinity, this.#unlistedSince ?? Infinity, fresh);
     await this.#saveAnchor();
+    if (this.#changesLoaded) return;
+    for (const change of await this.#options.changes.list(ownerMatrixUserId, loginId)) {
+      void this.#tryChangeOnce(this.#addChange(change));
+    }
+    this.#changesLoaded = true;
   }
 
   /** The session is up. Returns what ends its work. */
@@ -390,14 +442,14 @@ class LoginDelivery {
     return missing;
   }
 
-  /** Returns true if the message is to be given up. */
-  #countAttempt(missing: MissingMessage): boolean {
-    if (Date.now() - missing.countedAt >= this.#retryDelayMs * ATTEMPT_SPACING_FACTOR) {
-      missing.attempts++;
-      missing.bridgedBefore = this.#bridged;
-      missing.countedAt = Date.now();
+  /** Returns true if it is to be given up. */
+  #countAttempt(failed: Attempts): boolean {
+    if (Date.now() - failed.countedAt >= this.#retryDelayMs * ATTEMPT_SPACING_FACTOR) {
+      failed.attempts++;
+      failed.bridgedBefore = this.#bridged;
+      failed.countedAt = Date.now();
     }
-    return missing.attempts >= MAX_ATTEMPTS;
+    return failed.attempts >= MAX_ATTEMPTS;
   }
 
   // --- Passes ---
@@ -470,8 +522,13 @@ class LoginDelivery {
     const coversBacklog = session.backlogProcessed;
     let repeat = true;
     try {
-      await this.#sendMissing(session, coversBacklog);
-      repeat = this.#missing.size > 0;
+      const result: PassResult = { bridged: 0, ended: false, homeserverAway: false };
+      await this.#sendMissing(session, coversBacklog, result);
+      await this.#repeatChanges(session, result);
+      if (result.bridged > 0) this.#returns = 0;
+      if (result.homeserverAway) session.waitsForHomeserver = true;
+      else this.homeserverReturned(); // this pass can be faster than the regular question
+      repeat = this.#missing.size > 0 || [...this.#changes].some(({ repeated }) => repeated);
       if (!repeat) {
         this.#repeats = 0;
         if (coversBacklog === session.backlogProcessed) session.dueAt = Infinity;
@@ -490,7 +547,7 @@ class LoginDelivery {
     this.#releaseWaiting();
   }
 
-  async #sendMissing(session: RunningSession, coversBacklog: boolean): Promise<void> {
+  async #sendMissing(session: RunningSession, coversBacklog: boolean, result: PassResult): Promise<void> {
     const since = this.#anchor();
     if (since === undefined) return;
     this.#unlistedSince = since; // until the end of this pass
@@ -503,9 +560,6 @@ class LoginDelivery {
     }
 
     const failures: { readonly messageId: string; readonly missing: MissingMessage; readonly err: unknown }[] = [];
-    let bridged = 0;
-    let homeserverGone = false;
-    let homeserverAway = false;
     /** Chats in which nothing more is sent in this pass. */
     const heldUp = new Set<string>();
     let downloading = false;
@@ -516,7 +570,7 @@ class LoginDelivery {
         this.#missing.delete(messageId);
         continue;
       }
-      if (homeserverGone || heldUp.has(conversationTag)) {
+      if (result.ended || heldUp.has(conversationTag)) {
         this.#addMissing(candidate);
         continue;
       }
@@ -534,7 +588,7 @@ class LoginDelivery {
         const message = fetched.status === "media-gone" ? withMediaNotice(fetched) : fetched.message;
         await this.#uninterrupted(this.#send(message));
         this.#missing.delete(messageId);
-        bridged++;
+        result.bridged++;
         this.#bridged++;
       } catch (err) {
         assertRunning(session);
@@ -546,25 +600,13 @@ class LoginDelivery {
           { ...describeError(err), loginId: this.#login.loginId, messageId },
           "Sending a missing message failed"
         );
-        // Later messages must not overtake this one while the homeserver is away. But if only this
-        // message gets no answer (for example a file a proxy cuts off), it must not block them forever.
         const aboutMessageItself = wasRefused(err) || err instanceof MessageNotReadableError;
-        const { homeserver } = this.#options;
-        if (!aboutMessageItself && homeserver.isUnsteady(this.#retryDelayMs * KEEP_ORDER_FACTOR)) {
-          heldUp.add(conversationTag);
-        }
-        if (!gotNoAnswer(err)) continue;
-        const aboutMessage = !concernsBridge(err) && (await homeserver.isUp());
-        homeserverGone = !aboutMessage || !missing.endedPass;
-        if (aboutMessage) missing.endedPass = true;
-        else homeserverAway = homeserver.isAway;
+        if (!aboutMessageItself && this.#isUnsteady()) heldUp.add(conversationTag);
+        await this.#endPassIfNoAnswer(err, missing, result);
       }
     }
 
-    session.lastPassComplete = !homeserverGone && heldUp.size === 0;
-    if (bridged > 0) this.#returns = 0;
-    if (homeserverAway) session.waitsForHomeserver = true;
-    else this.homeserverReturned(); // this pass can be faster than the regular question
+    session.lastPassComplete = !result.ended && heldUp.size === 0;
     // Nothing tells when the download is over, so do not wait too long.
     if (downloading) this.#repeats = Math.min(this.#repeats, 2);
 
@@ -572,7 +614,7 @@ class LoginDelivery {
     for (const { messageId, missing, err } of failures) {
       // A failed download can take several passes, and other messages do not wait for it.
       const othersGotThrough =
-        err instanceof MessageNotReadableError ? this.#bridged > missing.bridgedBefore : bridged > 0;
+        err instanceof MessageNotReadableError ? this.#bridged > missing.bridgedBefore : result.bridged > 0;
       if (!(wasRefused(err) || othersGotThrough) || !this.#countAttempt(missing)) continue;
       this.#logger.error({ err, loginId: this.#login.loginId, messageId }, "Giving up sending a message to Matrix");
       this.#missing.delete(messageId);
@@ -591,7 +633,7 @@ class LoginDelivery {
     await this.#uninterrupted(this.#saveAnchor());
     const fields = {
       loginId: this.#login.loginId,
-      bridged,
+      bridged: result.bridged,
       missing: this.#missing.size,
       givenUp: givenUp.length,
       listComplete: complete,
@@ -608,6 +650,22 @@ class LoginDelivery {
     this.#logger[failed ? "warn" : "info"](fields, text);
   }
 
+  /**
+   * Later messages must not overtake one that got no answer while the homeserver is away. But if only this one
+   * gets none (for example a file a proxy cuts off), it must not block them forever.
+   */
+  async #endPassIfNoAnswer(err: unknown, failed: Attempts, result: PassResult): Promise<void> {
+    if (!gotNoAnswer(err)) return;
+    const aboutThisOne = !concernsBridge(err) && (await this.#options.homeserver.isUp());
+    result.ended = !aboutThisOne || !failed.endedPass;
+    if (aboutThisOne) failed.endedPass = true;
+    else result.homeserverAway = this.#options.homeserver.isAway;
+  }
+
+  #isUnsteady(): boolean {
+    return this.#options.homeserver.isUnsteady(this.#retryDelayMs * KEEP_ORDER_FACTOR);
+  }
+
   /** So that a restart does not try them again. Only the newest: later passes start after the older ones. */
   async #saveGivenUp(): Promise<void> {
     const { ownerMatrixUserId, loginId } = this.#login;
@@ -622,9 +680,7 @@ class LoginDelivery {
 
   #reportGivenUp(givenUp: readonly MissingMessage[]): void {
     const { ownerMatrixUserId, loginId } = this.#login;
-    const lines = givenUp.map(
-      ({ from, receivedAt }) => `- ${from}, ${receivedAt.toISOString().slice(0, 16).replace("T", " ")} UTC`
-    );
+    const lines = givenUp.map(({ from, receivedAt }) => `- ${from}, ${describeTime(receivedAt)}`);
     const body =
       "⚠️ Some messages could not be brought to Matrix, even after several attempts. " +
       `You can read them in the Threema app:\n${lines.join("\n")}`;
@@ -665,6 +721,167 @@ class LoginDelivery {
     }
   }
 
+  // --- Changes to a message ---
+
+  public async deliverChange(incoming: IncomingContactChange): Promise<void> {
+    const { kind, threemaMessageId } = incoming;
+    // Only the last edit counts, and none any more after a deletion, nor a reaction.
+    const replaced = [...this.#changes].filter(
+      (change) =>
+        change.threemaMessageId === threemaMessageId && (kind === "delete" || (kind === "edit" && change.kind === kind))
+    );
+    const newest = [...this.#changes].at(-1)?.createdAt.getTime() ?? 0;
+    const change = this.#addChange({
+      ...incoming,
+      ...this.#login,
+      changeId: randomUUID(),
+      createdAt: new Date(Math.max(Date.now(), newest + 1)) // also gives the order after a restart
+    });
+    for (const old of replaced) this.#changes.delete(old);
+    const save = async () => {
+      await this.#options.changes.add(change);
+      for (const { changeId } of replaced) await this.#options.changes.delete(changeId);
+    };
+    await this.#uninterrupted(save()).catch((err: unknown) => {
+      this.#logger.error(
+        { err, ...this.#describeChange(change) },
+        "Could not save a change to a message; it is lost if the bridge restarts before it is in Matrix"
+      );
+    });
+    await this.#tryChangeOnce(change);
+  }
+
+  #addChange(change: ContactChange & IncomingContactChange): PendingChange {
+    const { ownerMatrixUserId, loginId } = this.#login;
+    const pending: PendingChange = {
+      ...change,
+      ownerMatrixUserId,
+      loginId,
+      repeated: false,
+      attempts: 0,
+      countedAt: -Infinity,
+      endedPass: false,
+      bridgedBefore: this.#bridged
+    };
+    this.#changes.add(pending);
+    return pending;
+  }
+
+  /** As soon as its message is in Matrix. If it fails, the passes go on. */
+  async #tryChangeOnce(change: PendingChange): Promise<void> {
+    const attempt = async () => {
+      const session = this.#session;
+      if (session === undefined || session.waitsForHomeserver || this.#hasToWait(change)) return;
+      await this.#sendChange(change, session);
+    };
+    await this.afterMessage(change.threemaMessageId, attempt, Infinity).catch((err: unknown) => {
+      this.#logger.error({ err, ...this.#describeChange(change) }, "Waiting for the message of a change failed");
+    });
+    change.repeated = true;
+    const session = this.#session;
+    if (this.#changes.has(change) && session?.dueAt === Infinity && !session.passing) this.#scheduleRepeat(session);
+  }
+
+  /** A reaction and its withdrawal must arrive in this order. */
+  #hasToWait(change: PendingChange): boolean {
+    if (change.emoji === undefined) return false;
+    const same = [...this.#changes].find(
+      ({ threemaMessageId, senderIdentity, emoji }) =>
+        threemaMessageId === change.threemaMessageId &&
+        senderIdentity === change.senderIdentity &&
+        emoji === change.emoji
+    );
+    return same !== undefined && same !== change;
+  }
+
+  async #repeatChanges(session: RunningSession, result: PassResult): Promise<void> {
+    const failures: { readonly change: PendingChange; readonly err: unknown }[] = [];
+    for (const change of this.#changes) {
+      if (result.ended) break;
+      if (!change.repeated || this.#mayStillCome(change.threemaMessageId) || this.#hasToWait(change)) continue;
+      assertRunning(session);
+      const failure = await this.#sendChange(change, session);
+      assertRunning(session);
+      if (failure === undefined) {
+        result.bridged++;
+        continue;
+      }
+      failures.push({ change, err: failure.err });
+      await this.#endPassIfNoAnswer(failure.err, change, result);
+      // An error of the homeserver itself, although it is up: from now on, a deletion may leave edits behind.
+      if (!gotNoAnswer(failure.err) && !this.#isUnsteady()) change.endedPass = true;
+    }
+    for (const { change, err } of failures) {
+      // Nothing waits for a change, so the others mostly get through outside of the passes.
+      const othersGotThrough = this.#bridged > change.bridgedBefore;
+      const aboutThisOne = wasRefused(err) || err instanceof MessageNotReadableError || othersGotThrough;
+      if (aboutThisOne && this.#changes.has(change) && this.#countAttempt(change))
+        await this.#giveUpChange(change, err);
+    }
+  }
+
+  /** Returns what went wrong, if anything. */
+  async #sendChange(change: PendingChange, session: RunningSession): Promise<{ readonly err: unknown } | undefined> {
+    try {
+      const edit = change.kind === "edit" ? (change.edit ?? (await readEdit(session.client, change))) : undefined;
+      if (session.stopped) return { err: new Error("Session stopped") };
+      if (!this.#changes.has(change)) return undefined; // replaced in the meantime
+      const step = async () => {
+        await this.#routeChange(change, edit);
+        this.#bridged++;
+        await this.#removeChange(change);
+      };
+      await this.#uninterrupted(step());
+      return undefined;
+    } catch (err) {
+      this.#logger.error(
+        { ...describeError(err), ...this.#describeChange(change) },
+        "Bringing a change to a message to Matrix failed; it is repeated"
+      );
+      return { err };
+    }
+  }
+
+  async #routeChange(change: PendingChange, edit: IncomingContactChange["edit"]): Promise<void> {
+    const router = this.#options.getIncomingText();
+    const event = {
+      ...this.#login,
+      threemaConversationId: change.threemaConversationId,
+      senderThreemaIdentity: change.senderIdentity,
+      targetThreemaMessageId: change.threemaMessageId
+    };
+    const { kind, emoji = "" } = change;
+    if (kind === "delete")
+      await router.routeIncomingDelete({ ...event, mayLeaveEdits: change.endedPass && !this.#isUnsteady() });
+    else if (kind === "edit") await router.routeIncomingEdit({ ...event, newText: "", ...edit });
+    else await router.routeIncomingReaction({ ...event, action: kind, emoji, transactionId: change.changeId });
+  }
+
+  async #removeChange(change: PendingChange): Promise<void> {
+    this.#changes.delete(change);
+    await this.#options.changes.delete(change.changeId).catch((err: unknown) => {
+      this.#logger.error({ err, ...this.#describeChange(change) }, "Could not forget a change that is done");
+    });
+  }
+
+  async #giveUpChange(change: PendingChange, err: unknown): Promise<void> {
+    this.#logger.error({ err, ...this.#describeChange(change) }, "Giving up bringing a change to a message to Matrix");
+    await this.#removeChange(change);
+    if (change.kind !== "delete") return;
+    const { ownerMatrixUserId, loginId } = this.#login;
+    const chat = change.threemaConversationId.startsWith("group-") ? "a group" : "your chat";
+    const body =
+      `⚠️ ${change.senderIdentity} deleted a message in ${chat} (${describeTime(change.createdAt)}), but it could ` +
+      "not be deleted in Matrix, even after several attempts. It can still be read there.";
+    this.#options.notifyOwner(ownerMatrixUserId, body).catch((error: unknown) => {
+      this.#logger.error({ err: error, loginId }, "Could not report a deletion that was given up");
+    });
+  }
+
+  #describeChange({ kind, threemaMessageId }: PendingChange) {
+    return { loginId: this.#login.loginId, change: kind, messageId: threemaMessageId };
+  }
+
   // --- What refers to a message ---
 
   public expect(messageId: string): () => void {
@@ -675,9 +892,9 @@ class LoginDelivery {
     };
   }
 
-  public async afterMessage(messageId: string, task: () => Promise<void>): Promise<void> {
+  public async afterMessage(messageId: string, task: () => Promise<void>, timeoutMs?: number): Promise<void> {
     const { backlogTimeoutMs = DEFAULT_BACKLOG_TIMEOUT_MS } = this.#options;
-    const deadline = Date.now() + backlogTimeoutMs * RECEIPT_TIMEOUT_FACTOR;
+    const deadline = Date.now() + (timeoutMs ?? backlogTimeoutMs * RECEIPT_TIMEOUT_FACTOR);
     const previous = this.#tasks.get(messageId);
     const step = (async () => {
       await previous?.catch(() => {}); // reported by its own call
@@ -698,6 +915,7 @@ class LoginDelivery {
     let timer: NodeJS.Timeout | undefined;
     const settled = new Promise<boolean>((resolve) => {
       this.#waiting.set(messageId, () => resolve(true));
+      if (deadline === Infinity) return;
       timer = setTimeout(() => resolve(false), Math.max(deadline - Date.now(), 0)).unref();
     });
     try {
@@ -753,8 +971,6 @@ class LoginDelivery {
   }
 }
 
-class MessageNotReadableError extends Error {}
-
 /** A stopped session must not touch Matrix or the anchor. */
 function assertRunning(session: RunningSession): void {
   if (session.stopped) throw new Error("Session stopped");
@@ -762,6 +978,22 @@ function assertRunning(session: RunningSession): void {
 
 function countMessages(count: number): string {
   return count === 1 ? "1 message" : `${count} messages`;
+}
+
+function describeTime(time: Date): string {
+  return `${time.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/** After a restart: an edit is stored without its text. */
+async function readEdit(client: ThreemaBridgeClient, change: ContactChange): Promise<IncomingContactChange["edit"]> {
+  const result = await client.fetchBackfillMessage(change.threemaConversationId, change.threemaMessageId);
+  if (result.status === "ok" && result.message.media !== undefined) {
+    const { caption = "", fileName } = result.message.media;
+    return { newText: caption, media: { fileName } };
+  }
+  if (result.status === "ok") return { newText: result.message.body ?? "" };
+  if (result.status === "media-gone") return { newText: result.message.body ?? "", media: {} };
+  throw new MessageNotReadableError(result.status === "failed" ? result.reason : "its file is still being downloaded");
 }
 
 function describeSender({ senderName, senderIdentity, groupName }: IncomingThreemaMessageEvent): string {

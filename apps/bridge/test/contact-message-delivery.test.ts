@@ -7,11 +7,13 @@ import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
 import { HomeserverWatch, type HomeserverAnswer } from "../src/matrix/HomeserverWatch.js";
-import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
+import { ContactMessageDelivery, type IncomingContactChange } from "../src/session/ContactMessageDelivery.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
+import type { ContactChange } from "../src/storage/SqlContactChangeStore.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
+import { InMemoryReactionStore } from "../src/storage/reactions.js";
 import { InMemoryRemoteUserStore } from "../src/storage/remote-users.js";
 import type { BackfillFetchResult, BackfillMessage, ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
 
@@ -106,6 +108,16 @@ interface SentText {
 class Harness {
   public readonly logins = new InMemoryUserLoginStore({ profileRoot: "profiles" });
   public readonly state = new InMemoryBridgeStateStore();
+  /** The table of the changes that are not in Matrix yet. */
+  public readonly changes: ContactChange[] = [];
+  readonly #portals = new InMemoryPortalStore();
+  readonly #reactions = new InMemoryReactionStore();
+  /** Reactions by transaction ID, as the homeserver remembers them. */
+  readonly #transactions = new Map<string, string>();
+  /** The answer to the next change is lost, but it is carried out. */
+  public loseAnswer = false;
+  /** All attempts to bring a change to Matrix. */
+  public changesTried = 0;
   public readonly sent: SentText[] = [];
   /** Everything that arrived in Matrix, in this order. */
   public readonly inMatrix: string[] = [];
@@ -162,6 +174,22 @@ class Harness {
   /** Start a bridge process on top of the persisted stores. */
   public async startBridge(backlogTimeoutMs = 5_000, retryDelayMs = 5_000): Promise<BridgeSessionManager> {
     let roomCount = 0;
+    /** Carries out a change, unless the homeserver is away or refuses it. */
+    const change = async (text: string) => {
+      this.changesTried++;
+      await delay(this.sendMs);
+      if (this.down || this.unanswered.has(text)) throw new Error("connect ECONNREFUSED");
+      if (this.broken.has(text)) {
+        throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+      }
+      if (this.failing.has(text)) {
+        throw Object.assign(new Error("M_FORBIDDEN"), { errcode: "M_FORBIDDEN", statusCode: 403 });
+      }
+      this.inMatrix.push(text);
+      const { loseAnswer } = this;
+      this.loseAnswer = false;
+      if (loseAnswer) throw new Error("Headers Timeout Error");
+    };
     const matrixRooms = new Proxy(
       {
         ensureDirectRoom: async () => `!room-${++roomCount}:localhost`,
@@ -186,25 +214,35 @@ class Harness {
           this.inMatrix.push(text);
           return { matrixEventId: `$${this.sent.length}` };
         },
-        sendReactionAsGhost: async ({ targetEventId, emoji }: { targetEventId: string; emoji: string }) => {
-          await delay(this.sendMs);
-          this.inMatrix.push(`${emoji} to ${targetEventId}`);
-          return { matrixEventId: "$reaction" };
+        sendReactionAsGhost: async (reaction: { targetEventId: string; emoji: string; transactionId: string }) => {
+          const { targetEventId, emoji, transactionId } = reaction;
+          const known = this.#transactions.get(transactionId);
+          if (known !== undefined && !this.down) return { matrixEventId: known };
+          const matrixEventId = this.#transactions.size === 0 ? "$reaction" : `$reaction${this.#transactions.size + 1}`;
+          if (!this.down) this.#transactions.set(transactionId, matrixEventId);
+          await change(`${emoji} to ${targetEventId}`);
+          return { matrixEventId };
         },
-        editTextAsGhost: async ({ targetEventId, newText }: { targetEventId: string; newText: string }) => {
-          await delay(this.sendMs);
-          this.inMatrix.push(`${newText} for ${targetEventId}`);
+        editTextAsGhost: async ({ targetEventId, newText }: { targetEventId: string; newText: string }) =>
+          await change(`${newText} for ${targetEventId}`),
+        getEditsAsGhost: async ({ eventId }: { eventId: string }) => {
+          if (this.down || this.unanswered.has("edits")) throw new Error("connect ECONNREFUSED");
+          if (this.broken.has("edits")) {
+            throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+          }
+          return this.inMatrix.some((x) => x.endsWith(` for ${eventId}`)) ? ["$edit"] : [];
         },
-        getEditsAsGhost: async () => [],
-        redactEventAsGhost: async ({ eventId }: { eventId: string }) => void this.inMatrix.push(`redacted ${eventId}`)
+        redactEventAsGhost: async ({ eventId }: { eventId: string }) => await change(`redacted ${eventId}`)
       } as unknown as MatrixRoomService,
       { get: (target, key) => (target as unknown as Record<PropertyKey, unknown>)[key] ?? (async () => undefined) }
     );
     const incomingText = new ThreemaIncomingTextRouter({
-      portals: new InMemoryPortalStore(),
+      portals: this.#portals,
       remoteUsers: new InMemoryRemoteUserStore({ homeserverDomain: "localhost" }),
       matrixRooms,
-      events: this.events
+      events: this.events,
+      reactions: this.#reactions,
+      redactionRetryDelayMs: 1
     });
     this.incomingText = incomingText;
     this.homeserver = new HomeserverWatch({
@@ -219,6 +257,14 @@ class Harness {
       getIncomingText: () => incomingText,
       eventStore: this.events,
       bridgeState: this.state,
+      changes: {
+        add: async (change) => void this.changes.push(change),
+        delete: async (changeId) => {
+          const index = this.changes.findIndex((change) => change.changeId === changeId);
+          if (index !== -1) this.changes.splice(index, 1);
+        },
+        list: async () => this.changes.map((c) => ({ ...c, edit: undefined }))
+      },
       logger: this.logger,
       notifyOwner: async (_owner, body) => void this.notices.push(body),
       homeserver: this.homeserver,
@@ -1153,26 +1199,23 @@ void test("what the owner sends does not wait for a message that Matrix refuses,
   assert.equal(h.tried.length, 3);
 });
 
-/** The contact does something with a message; ends when that is handled. */
-const refer = async (h: Harness, messageId: string, what: "react" | "withdraw" | "edit" | "delete") => {
-  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
-  const event = {
-    ...login,
+const ALICE = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
+type Change = "react" | "withdraw" | "edit" | "delete";
+
+/** The contact does something with a message; ends after the first attempt to bring it to Matrix. */
+const refer = async (h: Harness, messageId: string, what: Change, more: Partial<IncomingContactChange> = {}) => {
+  await h.delivery.deliverChange(ALICE, {
     threemaConversationId: "contact-ECHOECHO",
-    senderThreemaIdentity: "ECHOECHO",
-    targetThreemaMessageId: messageId
-  };
-  await h.delivery.afterMessage(login, messageId, async () => {
-    if (what === "edit") await h.incomingText.routeIncomingEdit({ ...event, newText: "edited" });
-    else if (what === "delete") await h.incomingText.routeIncomingDelete(event);
-    else {
-      const action = what === "react" ? "apply" : "withdraw";
-      await h.incomingText.routeIncomingReaction({ ...event, emoji: "+1", action });
-    }
+    threemaMessageId: messageId,
+    senderIdentity: "ECHOECHO",
+    kind: ({ react: "apply", withdraw: "withdraw", edit: "edit", delete: "delete" } as const)[what],
+    ...((what === "react" || what === "withdraw") && { emoji: "+1" }),
+    ...(what === "edit" && { edit: { newText: "edited" } }),
+    ...more
   });
 };
-const EVERYTHING = ["react", "withdraw", "edit", "delete"] as const;
-const EVERYTHING_IN_MATRIX = ["+1 to $1", "redacted $reaction", "edited for $1", "redacted $1"];
+const EVERYTHING = ["react", "withdraw", "edit"] as const;
+const EVERYTHING_IN_MATRIX = ["+1 to $1", "redacted $reaction", "edited for $1"];
 
 for (const when of [
   "while it is sent",
@@ -1180,7 +1223,7 @@ for (const when of [
   "during a retry",
   "in the backlog"
 ] as const) {
-  void test(`what refers to a message comes after it, in order: ${when}`, async () => {
+  void test(`changes to a message come after it, in order: ${when}`, async () => {
     let h: Harness;
     const wanted = ["message", ...EVERYTHING_IN_MATRIX];
     let release = () => {};
@@ -1209,7 +1252,7 @@ for (const when of [
     release();
     await handled;
     if (when === "while it waits for the one before") {
-      wanted.splice(0, 5, "before", "message", ...EVERYTHING_IN_MATRIX.map((x) => x.replace("$1", "$2")));
+      wanted.splice(0, 4, "before", "message", ...EVERYTHING_IN_MATRIX.map((x) => x.replace("$1", "$2")));
     }
     assert.deepEqual(h.inMatrix, wanted);
     await h.stop();
@@ -1258,6 +1301,7 @@ void test("what refers to a message that does not come ends with it, and holds u
   await refer(h, "unknown", "react");
   assert.equal(ended, false);
   await waiting;
+  await until(() => h.changes.length === 0, "nothing to repeat");
   assert.equal(h.notices.length, 1, "given up");
   assert.deepEqual(h.inMatrix, ["older", "+1 to $1"]);
 });
@@ -1273,11 +1317,14 @@ void test("what refers to a message waits for a limited time and does not change
   await until(() => h.tried.length === 1, "first attempt");
   logged.length = 0;
   const startedAt = Date.now();
-  await Promise.all([...EVERYTHING, ...EVERYTHING].map((what) => refer(h, "missing", what)));
+  const read = { count: 0 };
+  await Promise.all(
+    Array.from({ length: 4 }, () => h.delivery.afterMessage(ALICE, "missing", async () => void read.count++))
+  );
   const waited = Date.now() - startedAt;
   assert.ok(waited >= 190 && waited < 600, `${waited} ms, not once for each`);
   const lines = logged.filter((line) => line.includes("what refers to it is lost"));
-  assert.ok(lines.length > 0 && lines.every((line) => !line.includes("edited")));
+  assert.ok(lines.length > 0);
   assert.ok(h.tried.length <= 3, "no attempts of its own");
   h.down = false;
   await until(() => h.texts().length === 1, "message sent");
@@ -1308,10 +1355,9 @@ void test("a stop does not wait for what refers to a missing message, and a new 
 
 void test("a reaction to a message that the owner wrote in Threema waits for it too", async () => {
   const { h } = await Harness.running();
-  const login = { ownerMatrixUserId: "@alice:localhost", loginId: "alice" };
-  const arrived = h.delivery.expectOwnMessage(login, "own");
+  const arrived = h.delivery.expectOwnMessage(ALICE, "own");
   let ended = false;
-  const waiting = h.delivery.afterMessage(login, "own", async () => void (ended = true));
+  const waiting = h.delivery.afterMessage(ALICE, "own", async () => void (ended = true));
   await delay(20);
   assert.equal(ended, false);
   arrived();
@@ -1730,4 +1776,295 @@ void test("a stopped session does not start again when the homeserver returns", 
   h.down = false;
   await delay(60);
   assert.equal(h.tried.length, length);
+});
+
+// --- Changes by contacts during an outage (#169) ---
+
+/** A message that is in Matrix, with a reaction, and a homeserver that is away. */
+async function outageAfter(retryDelayMs = 20): Promise<{ h: Harness; alice: FakeWorker }> {
+  const { h, alice } = await Harness.running(retryDelayMs);
+  alice.deliver(message("old", new Date()));
+  await until(() => h.texts().length === 1, "message sent");
+  await refer(h, "old", "react");
+  assert.deepEqual([h.inMatrix.splice(0), h.changes], [["old", "+1 to $1"], []]);
+  h.down = true;
+  return { h, alice };
+}
+
+const heart = { emoji: "<3" };
+for (const [what, more, wanted] of [
+  ["react", heart, "<3 to $1"],
+  ["withdraw", {}, "redacted $reaction"],
+  ["edit", {}, "edited for $1"],
+  ["delete", {}, "redacted $1"]
+] as const) {
+  for (const restart of [false, true]) {
+    void test(`after an outage${restart ? " and a restart" : ""}, a contact's change arrives once: ${what}`, async () => {
+      const { h, alice } = await outageAfter();
+      alice.client.fetchBackfillMessage = async () => ({ status: "ok", message: message("edited", new Date()) });
+      await refer(h, "old", what, more);
+      assert.equal(h.changes.length, 1, "saved");
+      if (restart) {
+        await h.stop();
+        h.beforeStart = (worker) => {
+          worker.fetchResults.set("old", { status: "ok", message: { ...message("old", new Date()), body: "edited" } });
+        };
+        await h.restart();
+      }
+      await until(() => h.homeserver.isAway, "outage noticed");
+      h.down = false;
+      await until(() => h.changes.length === 0, "change done");
+      await delay(50);
+      assert.deepEqual(h.inMatrix, [wanted]);
+      assert.deepEqual(h.notices, []);
+    });
+  }
+}
+
+void test("changes in a group arrive after an outage too, each by its own sender", async () => {
+  const { h, alice } = await Harness.running();
+  const group = "group-ECHOECHO-0011223344556677";
+  alice.deliver({ ...message("old", new Date()), conversationTag: group, groupName: "Team", groupMembers: [] });
+  await until(() => h.texts().length === 1, "message sent");
+  h.down = true;
+  for (const senderIdentity of ["ECHOECHO", "OTHER001"]) {
+    await refer(h, "old", "react", { threemaConversationId: group, senderIdentity });
+  }
+  h.down = false;
+  await until(() => h.changes.length === 0, "changes done");
+  assert.deepEqual(h.inMatrix, ["old", "+1 to $1", "+1 to $1"]);
+});
+
+void test("after an outage, a change does not wait for the end of the pause", async () => {
+  const { h } = await outageAfter(100);
+  await refer(h, "old", "delete");
+  await until(() => h.homeserver.isAway, "outage noticed");
+  await delay(20); // the next repeat is 200 ms away
+  const returned = Date.now();
+  h.down = false;
+  await until(() => h.changes.length === 0, "change done");
+  assert.ok(Date.now() - returned < 120, `${Date.now() - returned} ms`);
+});
+
+void test("during an outage, changes cause no attempts of their own", async () => {
+  const { h } = await outageAfter(100);
+  await refer(h, "old", "edit");
+  await until(() => h.homeserver.isAway, "outage noticed");
+  const { changesTried } = h;
+  for (let i = 0; i < 20; i++) await refer(h, "old", "react", { emoji: String(i) });
+  assert.equal(h.changesTried, changesTried);
+  h.down = false;
+  await until(() => h.changes.length === 0, "changes done");
+  assert.equal(h.inMatrix.length, 21);
+});
+
+void test("the last edit wins, and only that one is sent", async () => {
+  const { h } = await outageAfter();
+  for (const newText of ["first", "second", "third"]) await refer(h, "old", "edit", { edit: { newText } });
+  assert.equal(h.changes.length, 1);
+  h.down = false;
+  await until(() => h.changes.length === 0, "change done");
+  assert.deepEqual(h.inMatrix, ["third for $1"]);
+});
+
+void test("a deleted message does not come back by an earlier change", async () => {
+  const { h } = await outageAfter();
+  await refer(h, "old", "edit");
+  await refer(h, "old", "react", heart);
+  await refer(h, "old", "delete");
+  assert.deepEqual(
+    h.changes.map(({ kind }) => kind),
+    ["delete"]
+  );
+  h.down = false;
+  await until(() => h.changes.length === 0, "change done");
+  await delay(50);
+  assert.deepEqual(h.inMatrix, ["redacted $1"]);
+});
+
+void test("a reaction whose answer was lost can still be withdrawn", async () => {
+  const { h } = await outageAfter();
+  h.down = false;
+  h.loseAnswer = true;
+  await refer(h, "old", "react", heart);
+  assert.deepEqual(h.inMatrix, ["<3 to $1"]);
+  await refer(h, "old", "withdraw", heart);
+  await until(() => h.changes.length === 0, "changes done");
+  assert.deepEqual(h.inMatrix, ["<3 to $1", "redacted $reaction2"]);
+});
+
+void test("a refused change is given up, and blocks neither messages nor other changes", async () => {
+  const { h, alice } = await outageAfter(2);
+  h.down = false;
+  h.failing.add("redacted $1");
+  await refer(h, "old", "delete");
+  await refer(h, "old", "react", heart);
+  alice.deliver(message("new", new Date()));
+  await until(() => h.texts().length === 2, "new message");
+  assert.equal(h.changes.length, 1, "still repeated");
+  assert.deepEqual(h.inMatrix, ["<3 to $1", "new"]);
+  logged.length = 0;
+  await until(() => h.changes.length === 0, "given up");
+  assert.ok(logged.some((line) => line.includes("Giving up bringing a change") && line.includes('"delete"')));
+  const { changesTried } = h;
+  await delay(50);
+  assert.equal(h.changesTried, changesTried);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0]!, /ECHOECHO deleted a message in your chat .* can still be read there/);
+});
+
+void test("other changes that are given up are only in the log", async () => {
+  const { h } = await outageAfter(2);
+  h.down = false;
+  h.failing.add("edited for $1");
+  await refer(h, "old", "edit");
+  await until(() => h.changes.length === 0, "given up");
+  assert.deepEqual([h.inMatrix, h.notices], [[], []]);
+});
+
+void test("a change without an answer blocks nothing if the homeserver is there", async () => {
+  const { h, alice } = await outageAfter(2);
+  h.down = false;
+  h.unanswered.add("edited for $1");
+  await refer(h, "old", "edit");
+  await refer(h, "old", "react", heart);
+  alice.deliver(message("new", new Date()));
+  await until(() => h.inMatrix.length === 2, "the others");
+  h.unanswered.clear();
+  await until(() => h.changes.length === 0, "change done");
+  assert.equal(h.inMatrix[2], "edited for $1");
+});
+
+void test("a message is deleted even if its edits cannot be found, but not because of an outage", async () => {
+  const { h } = await outageAfter();
+  h.unanswered.add("edits");
+  await refer(h, "old", "delete"); // the homeserver is away
+  h.answer = () => "none";
+  h.down = false;
+  await delay(60);
+  assert.deepEqual(h.inMatrix, []);
+  h.answer = () => "ok";
+  await until(() => h.changes.length === 0, "change done");
+  assert.deepEqual(h.inMatrix, ["redacted $1"]);
+});
+
+void test("a message is deleted even if looking for its edits always ends in an internal error", async () => {
+  const { h } = await outageAfter();
+  h.down = false;
+  h.broken.add("edits");
+  await refer(h, "old", "delete");
+  await until(() => h.changes.length === 0, "change done");
+  assert.deepEqual([h.inMatrix, h.notices], [["redacted $1"], []]);
+});
+
+for (const [answer, texts] of [
+  ["an internal error", "broken"],
+  ["no answer", "unanswered"]
+] as const) {
+  void test(`${answer} of a homeserver that is just starting leaves no edits behind`, async () => {
+    const { h } = await outageAfter();
+    await refer(h, "old", "delete");
+    await until(() => h.homeserver.isAway, "outage noticed");
+    h[texts].add("edits");
+    h.down = false;
+    await until(() => !h.homeserver.isAway, "return noticed");
+    await delay(100); // several attempts within the "minute" (240 ms)
+    assert.deepEqual(h.inMatrix, []);
+    h[texts].clear();
+    await until(() => h.changes.length === 0, "change done");
+    assert.deepEqual(h.inMatrix, ["redacted $1"]);
+  });
+}
+
+void test("a change that always ends in an internal error is given up while others get through", async () => {
+  const { h, alice } = await outageAfter(2);
+  h.down = false;
+  h.broken.add("redacted $1");
+  await refer(h, "old", "delete");
+  await delay(150);
+  assert.deepEqual([h.notices, h.changes.length], [[], 1], "it may be about the homeserver");
+  for (let i = 0; h.changes.length > 0; i++) {
+    assert.ok(i < 100, "not given up");
+    alice.deliver(message(`new ${i}`, new Date())); // directly, not in a pass
+    await delay(10);
+  }
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0]!, /could not be deleted in Matrix/);
+});
+
+void test("a new session does not load the changes that wait a second time", async () => {
+  const { h } = await outageAfter();
+  await refer(h, "old", "edit");
+  await h.delivery.onSessionStarting(ALICE); // reconnects
+  h.workers.get("alice")!.backlogProcessed();
+  h.down = false;
+  await until(() => h.inMatrix.length > 0, "sent");
+  await delay(100);
+  assert.deepEqual([h.inMatrix, h.changes], [["edited for $1"], []]);
+});
+
+void test("an edit that is still being read after a restart does not overwrite a newer one", async () => {
+  const { h } = await outageAfter();
+  await refer(h, "old", "edit");
+  await h.stop();
+  h.down = false;
+  const reading = Promise.withResolvers<void>();
+  let isReading = false;
+  h.beforeStart = (worker) => {
+    worker.client.fetchBackfillMessage = async () => {
+      isReading = true;
+      await reading.promise;
+      return { status: "ok", message: message("older text", new Date()) };
+    };
+  };
+  await h.restart();
+  await until(() => isReading, "reading");
+  await refer(h, "old", "edit", { edit: { newText: "newer text" } });
+  reading.resolve();
+  await delay(50);
+  assert.deepEqual([h.inMatrix, h.changes], [["newer text for $1"], []]);
+});
+
+void test("a change to a message that waits comes after it, however long the outage takes", async () => {
+  const { h } = await Harness.running(2);
+  await h.stop();
+  await h.startBridge(15, 20); // what is not repeated waits for at most 200 ms
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  await delay(20);
+  h.down = true;
+  alice.deliver(message("missing", new Date()));
+  await until(() => h.tried.length === 1, "first attempt");
+  void refer(h, "missing", "react");
+  await delay(300);
+  h.down = false;
+  await until(() => h.changes.length === 0, "change done");
+  assert.deepEqual(h.inMatrix, ["missing", "+1 to $1"]);
+});
+
+void test("a reaction to a file waits until its download is over, however long that takes", async () => {
+  const { h } = await Harness.running(2);
+  await h.stop();
+  await h.startBridge(15, 20); // what is not repeated waits for at most 200 ms
+  const alice = h.workers.get("alice")!;
+  alice.backlogProcessed();
+  await delay(20);
+  const file = message("file", new Date());
+  alice.deliverSlow(file);
+  void refer(h, "file", "react");
+  await delay(300);
+  alice.finishDownload(file);
+  await until(() => h.inMatrix.length === 2, "both");
+  assert.deepEqual([h.inMatrix, h.changes], [["file", "+1 to $1"], []]);
+});
+
+void test("an edit that cannot be read any more after a restart is given up", async () => {
+  const { h } = await outageAfter();
+  await refer(h, "old", "edit");
+  await h.stop();
+  h.down = false;
+  h.beforeStart = (worker) => worker.fetchResults.set("old", { status: "failed", reason: "message is gone" });
+  await h.restart(2);
+  await until(() => h.changes.length === 0, "given up");
+  assert.deepEqual([h.inMatrix, h.notices], [[], []]);
 });
