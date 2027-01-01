@@ -25,7 +25,7 @@ What the bridge can do today, verified end-to-end. The live roadmap lives in the
 ¹ Matrix → Threema needs no bridge-side backfill: the homeserver queues AppService
 transactions while the bridge is offline and redelivers them once it is back, so Matrix
 messages sent during downtime reach Threema through the normal send path. While the bridge
-starts, it accepts them only after all stored Threema sessions are loaded.
+starts, it accepts them once all stored Threema sessions are loaded, but after 60 seconds at the latest.
 
 ² Requires opt-in [double puppeting](https://github.com/bstaeheli/matrix-threema-bridge/issues/26)
 (`double_puppet.enabled` in config, off by default) and a dedicated homeserver appservice
@@ -41,7 +41,7 @@ into Matrix with double puppeting enabled — see note ². Read receipts of your
 Editing or deleting a message you sent from the Threema app is not yet mirrored (separate
 follow-up); edits/deletes of messages sent *through* the bridge already work in both directions.
 
-⁵ Updated with the next message from the contact, or from anyone in the group. Two changes are missed:
+⁵ Updated with the next message from the contact, or from another member of the group. Two changes are missed:
 a contact who removes their picture keeps the old one in Matrix, and a member who leaves the group stays
 in the room if the bridge restarts before the next message in that group.
 
