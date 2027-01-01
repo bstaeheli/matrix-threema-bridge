@@ -148,6 +148,10 @@ export interface BackendLoadInput extends LoadExistingIdentityOptions {
   readonly onConnectionState?: (state: number) => void;
   /** A message of this session could not be sent and is not tried again; `listUnsentMessages` names it. */
   readonly onMessageGivenUp?: () => void;
+  /** A new message waits until it is known which old ones are sent again. */
+  readonly onUnsentCheckNeeded?: () => void;
+  /** An old message is about to be sent again. Resolves once that is saved. */
+  readonly onSendingAgain?: (messageId: string) => Promise<void>;
 }
 
 export interface BackendPairInput extends StartPairingOptions {

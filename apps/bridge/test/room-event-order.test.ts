@@ -410,6 +410,21 @@ void test("a stop waits for the notice about a message that failed, but not for 
   assert.ok(Date.now() - startedAt < 500);
 });
 
+void test("a stop waits for the notice about an edit that is refused just after it let the next event start", async () => {
+  const { runtime, notices, threema, text, edit } = await setup();
+  const { eventId, done } = text("1");
+  await done;
+  Object.defineProperty(threema, "connected", {
+    get: async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      throw new Error("refused");
+    }
+  });
+  edit(eventId, "2");
+  await runtime.finishEvents(1_000);
+  assert.equal(notices.length, 1);
+});
+
 void test("a stop waits for the messages that are waiting, but not for long", async () => {
   const { runtime, sent, file, text } = await setup({ mediaTimeoutMs: 300 });
   text("1");

@@ -674,8 +674,12 @@ export class AppServiceTextMessageRouter {
   }
 }
 
+export function isTextTooLong(text: string): boolean {
+  return Buffer.byteLength(text) > MAX_CONTENT_BYTES;
+}
+
 function assertTextFits(text: string): void {
-  if (Buffer.byteLength(text) > MAX_CONTENT_BYTES) {
+  if (isTextTooLong(text)) {
     throw new UserFacingError(
       "The text is too long for Threema. Please shorten it, or split it into several messages."
     );

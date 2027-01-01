@@ -20,7 +20,7 @@ async function listen(
   gate: TransactionGate,
   options: {
     readonly fail?: () => Error;
-    readonly logger?: Record<"warn" | "error", (...args: unknown[]) => void>;
+    readonly logger?: Record<"info" | "warn" | "error", (...args: unknown[]) => void>;
   } = {}
 ) {
   const homeserver = http.createServer((_req, res) => res.end(JSON.stringify({ user_id: "@bot:localhost" })));
@@ -258,6 +258,7 @@ void test("an event that fails is logged, and is no unhandled rejection", async 
   const { deliver } = await listen(t, gate, {
     fail: () => error,
     logger: {
+      info: (...args) => void logged.push(["info", ...args]),
       warn: (...args) => void logged.push(["warn", ...args]),
       error: (...args) => void logged.push(["error", ...args])
     }
@@ -269,7 +270,12 @@ void test("an event that fails is logged, and is no unhandled rejection", async 
   error = new UserFacingError("Your Threema session is not active.");
   assert.equal(await deliver("2"), 200);
   await delay(50);
-  assert.deepEqual(logged, [["warn", { reason: error.message, ...context }, "Refused an event from Matrix"]]);
+  assert.deepEqual(logged.splice(0), [["warn", { reason: error.message, ...context }, "Refused an event from Matrix"]]);
+  // A reaction to a message that was given up.
+  error = Object.assign(new Error("Message was never sent, "), { name: "MessageNotSentError" });
+  assert.equal(await deliver("3"), 200);
+  await delay(50);
+  assert.deepEqual(logged, [["info", { err: error, ...context }, "Could not handle an event from Matrix"]]);
   assert.deepEqual(unhandled, []);
 });
 

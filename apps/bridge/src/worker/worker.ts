@@ -9,7 +9,9 @@ import type {
   FinishSendingCommand,
   HasIdentityCommand,
   ListBackfillCommand,
+  AttemptSavedCommand,
   ListUnsentCommand,
+  SendAgainCommand,
   LoadCommand,
   MarkReadCommand,
   ParentToChildMessage,
@@ -50,6 +52,8 @@ export interface WorkerDispatcherOptions {
    */
   readonly keyStoragePassword?: string;
   readonly logger?: Logger;
+  /** The bridge has saved that this message is sent again. */
+  readonly onAttemptSaved?: (messageId: string) => void;
 }
 
 export interface WorkerDispatcher {
@@ -134,6 +138,16 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
     send({ kind: "response", id: command.id, ok: true, result });
   }
 
+  async function handleSendAgain(command: SendAgainCommand): Promise<void> {
+    await client.sendMessagesAgain(command.messages, command.heldBackIds);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
+  function handleAttemptSaved(command: AttemptSavedCommand): void {
+    options.onAttemptSaved?.(command.messageId);
+    send({ kind: "response", id: command.id, ok: true, result: undefined });
+  }
+
   async function handleFinishSending(command: FinishSendingCommand): Promise<void> {
     await client.finishSending?.();
     send({ kind: "response", id: command.id, ok: true, result: undefined });
@@ -195,6 +209,12 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
           case "listUnsent":
             await handleListUnsent(command);
             break;
+          case "sendAgain":
+            await handleSendAgain(command);
+            break;
+          case "attemptSaved":
+            handleAttemptSaved(command);
+            break;
           case "finishSending":
             await handleFinishSending(command);
             break;
@@ -206,7 +226,9 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions): Worker
             break;
         }
       } catch (err) {
-        logger?.error({ err }, `Worker command '${command.type}' failed`);
+        // The user edited or reacted to a message that was given up. They get an answer.
+        const isExpected = err instanceof Error && err.name === "MessageNotSentError";
+        logger?.[isExpected ? "info" : "error"]({ err }, `Worker command '${command.type}' failed`);
         send({
           kind: "response",
           id: command.id,
@@ -332,6 +354,7 @@ async function bootstrap(): Promise<void> {
     skipPreflight: process.env.BRIDGE_PREBUILT_RUNTIME === "1"
   });
 
+  const savingAttempts = new Map<string, () => void>();
   const client = new ThreemaDesktopAdapter({
     profileDir,
     loginId,
@@ -369,6 +392,15 @@ async function bootstrap(): Promise<void> {
     },
     onMessageGivenUp: () => {
       send({ kind: "event", type: "messageGivenUp" });
+    },
+    onUnsentCheckNeeded: () => {
+      send({ kind: "event", type: "unsentCheckNeeded" });
+    },
+    onSendingAgain: async (messageId) => {
+      await new Promise<void>((resolve) => {
+        savingAttempts.set(messageId, resolve);
+        send({ kind: "event", type: "sendingAgain", messageId });
+      });
     }
   });
 
@@ -395,7 +427,16 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  const dispatcher = createWorkerDispatcher({ client, send, keyStoragePassword, logger });
+  const dispatcher = createWorkerDispatcher({
+    client,
+    send,
+    keyStoragePassword,
+    logger,
+    onAttemptSaved: (messageId) => {
+      savingAttempts.get(messageId)?.();
+      savingAttempts.delete(messageId);
+    }
+  });
 
   process.on("message", (raw) => {
     const msg = raw as ParentToChildMessage;

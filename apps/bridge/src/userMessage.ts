@@ -44,8 +44,9 @@ const REASONS_BY_MESSAGE: readonly (readonly [RegExp, string | undefined])[] = [
   // Already written for the user.
   [/^In Threema, you can edit only your own messages/, undefined],
   [/^The file could not be loaded within [\d.]+ seconds\./, undefined],
-  // From the runtime, see createUnsentMessages.
-  [/^Message was never sent, /, "Threema never confirmed this message, so it may not have arrived."]
+  // From the runtime, see guardOutgoingTasks. They fit the notices of UnsentMessages.
+  [/^Message was never sent, /, "The bridge could not send this message to Threema."],
+  [/^Message was never confirmed, /, "Threema never confirmed this message, so it may not have arrived."]
 ];
 
 function reasonOf(error: unknown): string | undefined {

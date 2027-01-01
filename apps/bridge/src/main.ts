@@ -38,7 +38,7 @@ import { ReconnectSupervisor, type ReconnectTarget } from "./session/ReconnectSu
 import { sendConnectionFailingNotice, sendSessionDownNotice } from "./session/sessionNotice.js";
 import { endRefusedSession, reportFailedStart, type SessionRefusal } from "./session/sessionRefusal.js";
 import { unpairLogin } from "./session/unpairLogin.js";
-import { UnsentMessageReporter } from "./session/unsentMessages.js";
+import { UnsentMessages } from "./session/unsentMessages.js";
 import { ContactMessageDelivery } from "./session/ContactMessageDelivery.js";
 import { OwnEventQueue } from "./session/OwnEventQueue.js";
 import { createClientFactory } from "./session/liveDispatch.js";
@@ -197,10 +197,24 @@ async function main(): Promise<void> {
       homeserver
     });
 
-    const unsentMessages = new UnsentMessageReporter({
+    const getMatrixEvent = async (roomId: string, eventId: string) => {
+      if (bridgeInstance === undefined) throw new Error("Matrix bridge is not running yet");
+      return await bridgeInstance.getIntent().botSdkIntent.underlyingClient.getRawEvent(roomId, eventId);
+    };
+
+    const unsentMessages = new UnsentMessages({
       events: eventStore,
       portals: portalStore,
       bridgeState: bridgeStateStore,
+      getEvent: getMatrixEvent,
+      getEdits: async (roomId, eventId) => {
+        if (bridgeInstance === undefined) throw new Error("Matrix bridge is not running yet");
+        const path = `/_matrix/client/v1/rooms/${encodeURIComponent(roomId)}/relations/${encodeURIComponent(eventId)}/m.replace`;
+        return (await bridgeInstance
+          .getIntent()
+          .botSdkIntent.underlyingClient.doRequest("GET", path, { dir: "b", limit: 50 })) as unknown;
+      },
+      getManagementRoom: (login) => managementRoomManager.ensureManagementRoom(login),
       sendNotice: (roomId, body, transactionId) => messenger.sendNotice(roomId, body, transactionId),
       logger
     });
@@ -237,7 +251,9 @@ async function main(): Promise<void> {
             `Send \`${config.bridge.command_prefix} status\` to see whether it works again.`
         );
       },
-      onMessageGivenUp: (loginId) => unsentMessages.onMessageGivenUp(loginId)
+      onMessageGivenUp: (loginId) => unsentMessages.onMessageGivenUp(loginId),
+      onUnsentCheckNeeded: (loginId) => unsentMessages.onCheckNeeded(loginId),
+      onSendingAgain: (loginId, messageId) => unsentMessages.onSendingAgain(loginId, messageId)
     });
 
     const sessionManager: BridgeSessionManager = new BridgeSessionManager({
@@ -248,10 +264,10 @@ async function main(): Promise<void> {
       onSessionStarting: async (login) => {
         const startDelivery = await contactMessages.onSessionStarting(login);
         return (client) => {
-          const stopReporting = unsentMessages.start(login, client);
+          const stopSendingAgain = unsentMessages.start(login, client);
           const stopDelivery = startDelivery(client);
           return async () => {
-            stopReporting();
+            stopSendingAgain();
             await stopDelivery();
           };
         };
@@ -462,10 +478,7 @@ async function main(): Promise<void> {
       managementCommands,
       outgoingText,
       failureMessenger: messenger,
-      getEvent: async (roomId, eventId) => {
-        if (bridgeInstance === undefined) throw new Error("Matrix bridge is not running yet");
-        return await bridgeInstance.getIntent().botSdkIntent.underlyingClient.getRawEvent(roomId, eventId);
-      },
+      getEvent: getMatrixEvent,
       features: {
         reactions: config.bridge.features.reactions,
         readReceipts: config.bridge.features.read_receipts

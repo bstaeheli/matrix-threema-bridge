@@ -25,7 +25,8 @@ import {
   ThreemaBackendIntegrationBlockedError,
   type ThreemaBridgeClient,
   type ThreemaDesktopAdapterOptions,
-  type UnsentMessage
+  type MessageToSendAgain,
+  type UnsentMessageList
 } from "./ThreemaBridgeClient.js";
 import { HeadlessThreemaBackendHost } from "./HeadlessThreemaBackendHost.js";
 import { preparePairing } from "./profileDirectory.js";
@@ -77,6 +78,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
   readonly #onConnectionError: ((error: Error) => void) | undefined;
   readonly #onConnectionState: ((state: number) => void) | undefined;
   readonly #onMessageGivenUp: (() => void) | undefined;
+  readonly #onUnsentCheckNeeded: (() => void) | undefined;
+  readonly #onSendingAgain: ((messageId: string) => Promise<void>) | undefined;
   #loadedIdentity: LoadedThreemaIdentity | undefined;
 
   public constructor(options: ThreemaDesktopAdapterOptions) {
@@ -94,6 +97,8 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     this.#onConnectionError = options.onConnectionError;
     this.#onConnectionState = options.onConnectionState;
     this.#onMessageGivenUp = options.onMessageGivenUp;
+    this.#onUnsentCheckNeeded = options.onUnsentCheckNeeded;
+    this.#onSendingAgain = options.onSendingAgain;
   }
 
   public async hasIdentity(): Promise<boolean> {
@@ -124,7 +129,9 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       onOwnMessage: (message) => this.#handleOwnMessage(message),
       onConnectionError: this.#onConnectionError,
       onConnectionState: this.#onConnectionState,
-      onMessageGivenUp: this.#onMessageGivenUp
+      onMessageGivenUp: this.#onMessageGivenUp,
+      onUnsentCheckNeeded: this.#onUnsentCheckNeeded,
+      onSendingAgain: this.#onSendingAgain
     });
     this.#loadedIdentity = identity;
     return identity;
@@ -339,7 +346,7 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
     return await fetchFn(conversationTag, messageId);
   }
 
-  public async listUnsentMessages(): Promise<readonly UnsentMessage[]> {
+  public async listUnsentMessages(): Promise<UnsentMessageList> {
     const listFn = this.#loadedIdentity?.listUnsentMessages;
     if (listFn === undefined) {
       throw new ThreemaBackendIntegrationBlockedError(
@@ -347,6 +354,19 @@ export class ThreemaDesktopAdapter implements ThreemaBridgeClient {
       );
     }
     return await listFn();
+  }
+
+  public async sendMessagesAgain(
+    messages: readonly MessageToSendAgain[],
+    heldBackIds: readonly string[]
+  ): Promise<void> {
+    const sendFn = this.#loadedIdentity?.sendMessagesAgain;
+    if (sendFn === undefined) {
+      throw new ThreemaBackendIntegrationBlockedError(
+        "Cannot send messages again: Threema identity not loaded or sendMessagesAgain not available"
+      );
+    }
+    await sendFn(messages, heldBackIds);
   }
 
   public async finishSending(): Promise<void> {
