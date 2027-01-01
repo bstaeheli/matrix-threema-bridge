@@ -848,7 +848,9 @@ torn down (the pairing process exits) before the session connects. See
 1. Matrix user sends m.room.message (text or media) in a bridged room.
 2. The Matrix layer ignores events from the bridge bot and ghost users. In a portal, it also ignores everybody but
    its owner, commands included. The first message or reaction of such a person gets a notice, one per room (#170):
-   `other_people_notice:<room ID>` in `bridge_state` remembers it across restarts.
+   `other_people_notice:<room ID>` in `bridge_state` remembers it across restarts. After `reset-portal`, or if
+   encryption ended the portal, the bridge ignores other people in the old room too, without a notice:
+   `former_portal:<room ID>` has the former owner.
 3. AppServiceTextMessageRouter resolves the portal (incl. owner) and checks event ownership.
 4. The owner's ThreemaBridgeClient sends the message to the portal's Threema conversation tag
    (1:1 or group). Media is downloaded from the Matrix content repo and sent as a Threema file/image.
@@ -858,6 +860,18 @@ torn down (the pairing process exits) before the session connects. See
 6. Delivery failures are reported as a notice in the room/management room. Expected refusals, for example while the
    session is not running, are one warning in the log, all others an error with its stack.
 ```
+
+**Encryption.** The bridge cannot read an encrypted room. If encryption is turned on in a portal
+(`m.room.encryption`), it sends a notice to the room and to the management room and deletes the portal, so the next
+message from Threema opens a new room (#151). Messages from before that are sent first. An encrypted message of the
+owner in a portal has the same effect. It covers portals that were encrypted before the bridge handled this, and
+notices that could not be sent. If neither notice can be sent, the portal stays until the next such message.
+
+A homeserver can encrypt all new rooms by itself (Synapse: `encryption_enabled_by_default_for_room_type`), and the
+bridge cannot prevent that for its rooms. A new portal would be encrypted again, so the bridge first checks this with an
+empty room that it leaves at once. If that is encrypted, it keeps the portal and tells the owner once in the
+management room, and the log names the option. It remembers this until it is restarted. For the same reason, it does
+not replace an encrypted management room then: the bot can still write there, but not read commands.
 
 **Start.** The library confirms a transaction before its events are handled, and the homeserver never sends a
 confirmed one again. So `TransactionGate` accepts transactions only once every stored session runs or could not

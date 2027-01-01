@@ -1,3 +1,5 @@
+import type { Logger } from "pino";
+import { toError } from "../userMessage.js";
 import type { UserLoginStore } from "../storage/user-logins.js";
 import type { ManagementMessenger } from "../management/ManagementCommandHandler.js";
 
@@ -7,8 +9,10 @@ import type { ManagementMessenger } from "../management/ManagementCommandHandler
  */
 export interface ManagementRoomService {
   createManagementRoom(options: { readonly name: string; readonly ownerMatrixUserId: string }): Promise<string>;
-  isManagementRoomUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean>;
+  isManagementRoomUsable(roomId: string, ownerMatrixUserId: string, evenIfEncrypted?: boolean): Promise<boolean>;
   isRoomEncrypted(roomId: string): Promise<boolean>;
+  /** True if the homeserver encrypts all new rooms by itself. Fails if that cannot be found out. */
+  encryptsNewRooms(): Promise<boolean>;
   leaveRoom(roomId: string): Promise<void>;
   joinRoom(roomId: string): Promise<void>;
   getJoinedMembers(roomId: string): Promise<readonly string[]>;
@@ -22,6 +26,7 @@ export interface ManagementRoomManagerOptions {
   readonly resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
   readonly roomName: string;
   readonly welcomeText: string;
+  readonly logger?: Pick<Logger, "warn">;
   /** Called after a management room is created/adopted so it can be filed into the personal space (#44). */
   readonly onManagementRoomReady?: (options: {
     readonly ownerMatrixUserId: string;
@@ -45,11 +50,14 @@ export class ManagementRoomManager {
   readonly #resolveDefaultLoginId: (ownerMatrixUserId: string) => Promise<string>;
   readonly #roomName: string;
   readonly #welcomeText: string;
+  readonly #logger: ManagementRoomManagerOptions["logger"];
   readonly #onManagementRoomReady:
     ((options: { readonly ownerMatrixUserId: string; readonly loginId: string }) => Promise<void>) | undefined;
 
   /** In-progress ensure promises per loginId — de-dupes concurrent provisioning. */
   readonly #ensuring = new Map<string, Promise<string>>();
+  /** Kept only while it is being checked, or if it is true. */
+  #newRoomsAreEncrypted: Promise<boolean> | undefined;
 
   public constructor(options: ManagementRoomManagerOptions) {
     this.#logins = options.logins;
@@ -58,6 +66,7 @@ export class ManagementRoomManager {
     this.#resolveDefaultLoginId = options.resolveDefaultLoginId;
     this.#roomName = options.roomName;
     this.#welcomeText = options.welcomeText;
+    this.#logger = options.logger;
     this.#onManagementRoomReady = options.onManagementRoomReady;
   }
 
@@ -84,7 +93,7 @@ export class ManagementRoomManager {
   async #ensure(loginId: string, ownerMatrixUserId: string): Promise<string> {
     const login = await this.#logins.getUserLogin(loginId);
     const existing = login?.managementRoomId;
-    if (existing !== undefined && (await this.#rooms.isManagementRoomUsable(existing, ownerMatrixUserId))) {
+    if (existing !== undefined && (await this.#isUsable(existing, ownerMatrixUserId))) {
       // Reused across restarts — re-file into the space (idempotent) so the link survives.
       await this.#fileInSpace(ownerMatrixUserId, loginId);
       return existing;
@@ -93,8 +102,23 @@ export class ManagementRoomManager {
     const roomId = await this.#rooms.createManagementRoom({ name: this.#roomName, ownerMatrixUserId });
     await this.#logins.setManagementRoomId(loginId, roomId);
     await this.#messenger.sendNotice(roomId, this.#welcomeText).catch(() => {});
+    if ((await this.#rooms.isRoomEncrypted(roomId)) && (await this.encryptsNewRooms())) {
+      const notice =
+        "Your homeserver encrypts all new rooms by itself, also this one. So the bridge cannot read what you write " +
+        "here, and commands do not work. Please tell the administrator of your homeserver to turn this off and then " +
+        "to restart the bridge.";
+      await this.#messenger.sendNotice(roomId, notice).catch(() => {});
+    }
     await this.#fileInSpace(ownerMatrixUserId, loginId);
     return roomId;
+  }
+
+  /** The bot can still write in an encrypted room. So keep it if the next one would be encrypted too. */
+  async #isUsable(roomId: string, ownerMatrixUserId: string): Promise<boolean> {
+    return (
+      (await this.#rooms.isManagementRoomUsable(roomId, ownerMatrixUserId)) ||
+      ((await this.#rooms.isManagementRoomUsable(roomId, ownerMatrixUserId, true)) && (await this.encryptsNewRooms()))
+    );
   }
 
   async #fileInSpace(ownerMatrixUserId: string, loginId: string): Promise<void> {
@@ -130,6 +154,32 @@ export class ManagementRoomManager {
     if (stored.length > 0) return stored.includes(roomId);
     const members = await this.#rooms.getJoinedMembers(roomId);
     return members.length === 2 && members.includes(matrixUserId) && members.includes(botUserId);
+  }
+
+  /**
+   * Whether the homeserver encrypts all new rooms by itself; false if that cannot be found out. Only one check at a
+   * time, as its room is encrypted too.
+   */
+  public async encryptsNewRooms(): Promise<boolean> {
+    this.#newRoomsAreEncrypted ??= this.#checkNewRooms();
+    const encrypted = await this.#newRoomsAreEncrypted;
+    if (!encrypted) this.#newRoomsAreEncrypted = undefined;
+    return encrypted;
+  }
+
+  async #checkNewRooms(): Promise<boolean> {
+    try {
+      if (!(await this.#rooms.encryptsNewRooms())) return false;
+    } catch (err) {
+      this.#logger?.warn({ err: toError(err) }, "Could not find out whether the homeserver encrypts new rooms");
+      return false;
+    }
+    this.#logger?.warn(
+      {},
+      "The homeserver encrypts all new rooms, so nobody can write to Threema there. Turn this off (in Synapse: " +
+        "encryption_enabled_by_default_for_room_type) and restart the bridge."
+    );
+    return true;
   }
 
   // --- Thin pass-throughs so callers only depend on the manager, not the room service. ---

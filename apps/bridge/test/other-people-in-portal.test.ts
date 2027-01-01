@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
+import type { ManagementRoomManager } from "../src/matrix/ManagementRoomManager.js";
 import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
 import { MatrixAppServiceRuntime, type MatrixAppServiceMessageEvent } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
@@ -63,8 +64,13 @@ async function setup() {
             return { threemaMessageId: `t${calls.length}` };
           }
   });
+  /** User to room. */
+  const managementRooms = new Map<string, string>();
   const start = () =>
     new MatrixAppServiceRuntime({
+      managementRooms: {
+        isManagementRoom: async (roomId: string, userId: string) => managementRooms.get(userId) === roomId
+      } as unknown as ManagementRoomManager,
       botUserId: "@bridgebot:localhost",
       isAllowedUser: (id) => id.endsWith(":localhost"),
       isGhostUser: () => false,
@@ -91,7 +97,9 @@ async function setup() {
       ...event
     });
   const text = (body: string) => ({ content: { msgtype: "m.text", body } });
-  return { send, text, notices, warnings, calls, threema, homeserver, portals, restart: () => (runtime = start()) };
+  const endPortal = async (roomId: string) => await runtime.endPortal((await portals.getPortalByMatrixRoomId(roomId))!);
+  const restart = () => (runtime = start());
+  return { send, text, notices, warnings, calls, threema, homeserver, portals, endPortal, restart, managementRooms };
 }
 
 const REACTION = {
@@ -136,6 +144,27 @@ for (const [kind, senders] of [
   });
 }
 
+void test("after a portal has ended, the bridge stays silent there towards everybody but the former owner", async () => {
+  const { send, text, notices, calls, endPortal, restart } = await setup();
+  await endPortal(DIRECT);
+  for (let run = 0; run < 2; run++) {
+    for (const sender of [ALLOWED, NOT_ALLOWED]) {
+      for (const event of [{}, REACTION, EDIT, DELETION, text("status"), text("!threema unpair")]) {
+        assert.deepEqual(await send(sender, DIRECT, event), FOREIGN);
+      }
+    }
+    restart();
+  }
+  assert.deepEqual([notices, calls], [[], []]);
+
+  await send(OWNER, DIRECT);
+  assert.match(notices.pop()!.body, /^This room is not linked to a Threema chat\./);
+  await send(OWNER, DIRECT, text("!threema unpair"));
+  assert.deepEqual(calls, ["unpair"]);
+  await send(OWNER, GROUP);
+  assert.deepEqual(calls, ["unpair", "sendTextMessage"], "the other portals stay");
+});
+
 void test("a deletion alone causes no notice: a moderator can delete a message of anybody", async () => {
   const { send, notices } = await setup();
   for (const sender of [ALLOWED, NOT_ALLOWED]) assert.deepEqual(await send(sender, DIRECT, DELETION), FOREIGN);
@@ -159,13 +188,15 @@ void test("a command in a portal runs only for its owner", async () => {
 });
 
 void test("without knowing whose room it is, no command runs, and nobody is told that they are not authorized", async () => {
-  const { send, text, notices, calls, portals } = await setup();
+  const { send, text, notices, warnings, calls, portals } = await setup();
   portals.getPortalByMatrixRoomId = () => Promise.reject(new Error("database is away"));
   assert.deepEqual(await send(ALLOWED, DIRECT, text("!threema unpair")), { kind: "management-command" });
   assert.deepEqual(calls, []);
   assert.match(notices.pop()!.body, /^The command did not work\./);
+  warnings.length = 0;
   await send(NOT_ALLOWED, DIRECT);
   assert.deepEqual(notices, []);
+  assert.deepEqual(warnings, ["Could not find out whose room this is"]);
 });
 
 void test("every failed message of the owner is still reported", async () => {
@@ -193,4 +224,16 @@ void test("a notice that could not be sent is tried again after a restart, not w
   restart();
   for (let i = 0; i < 2; i++) await send(ALLOWED, DIRECT);
   assert.equal(notices.length, 1);
+});
+
+void test("a former portal that is now the management room of somebody else takes their commands", async () => {
+  const { send, text, notices, calls, endPortal, managementRooms } = await setup();
+  await endPortal(DIRECT);
+  managementRooms.set(ALLOWED, DIRECT);
+  assert.deepEqual(await send(ALLOWED, DIRECT, text("!threema unpair")), { kind: "management-command" });
+  assert.deepEqual(calls, ["unpair"]);
+  await send(ALLOWED, DIRECT, DELETION);
+  assert.deepEqual(await send(NOT_ALLOWED, DIRECT, text("!threema unpair")), FOREIGN);
+  assert.deepEqual(calls, ["unpair"]);
+  assert.equal(notices.length, 1, "only the answer to the command");
 });

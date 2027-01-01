@@ -143,9 +143,15 @@ export async function runMatrixAppServiceBridge(
           }
         }
 
-        // A room the bot is in turned on encryption → it can no longer operate there (#43).
-        if (event.type === "m.room.encryption") {
+        // Encryption was turned on in a room → the bridge can no longer read it (#43, #151). Only the state event
+        // needs the power for that, anybody can send another event of this type.
+        if (event.type === "m.room.encryption" && event.state_key === "") {
           settle(request, options.runtime.handleRoomEncryption({ roomId: event.room_id }));
+          return;
+        }
+
+        if (event.type === "m.room.encrypted") {
+          settle(request, options.runtime.handleEncryptedMessage({ roomId: event.room_id, sender: event.sender }));
           return;
         }
 

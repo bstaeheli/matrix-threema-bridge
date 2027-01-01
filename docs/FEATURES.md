@@ -79,7 +79,8 @@ in the room if the bridge restarts before the next message in that group.
   yet, so the bot cannot read encrypted rooms. Because clients often encrypt new DMs by
   default, the bridge provisions its own **unencrypted** management room and invites you to
   it; if the bot is ever dropped into an encrypted room it leaves rather than sitting there
-  silently. Keep the management room and all portal rooms unencrypted.
+  silently. If encryption is turned on in a portal room, the bridge ends that portal and tells you.
+  Keep the management room and all portal rooms unencrypted.
 - **Files of deleted messages stay on your homeserver.** If a contact deletes a message with a file, the
   bridge removes the message and its link to the file from the chat, but not the file itself: Synapse only
   lets server admins delete media.

@@ -126,8 +126,16 @@ take longer, so do not send one right before a stop or an update.
 - **Only you can write to Threema in your portal rooms.** If you invite other people there, their messages and
   reactions stay in Matrix. The bridge says so once in each room.
 - **Keep bridge rooms unencrypted.** The bridge has no end-to-end encryption yet, so it
-  cannot read encrypted rooms. The management room and all portal rooms must stay
-  unencrypted; if a room turns on encryption the bot can no longer operate there.
+  cannot read encrypted rooms, and encryption cannot be turned off again.
+  - If you turn it on in a portal room, the bridge ends the link between this room and Threema, and a notice in
+    the room and in the management room says so. The next message of this chat from Threema opens a new room without
+    encryption. Until then, use the Threema app for this chat. The messages in the old room stay there, but nothing
+    that you do there after the encryption reaches Threema: no messages, reactions, edits or deletions. The same
+    applies to the old room after `reset-portal`.
+  - Some homeservers encrypt all new rooms by themselves. Then you can only read in the new rooms of your chats, and
+    commands do not work in a new management room. The bridge tells you so once. Only the administrator of the homeserver can change this
+    ([Prerequisites](DEPLOYMENT.md#prerequisites)).
+  - If you turn it on in the management room, the bridge invites you to a new one.
 - **No Perfect Forward Secrecy.** Your contacts will see _"Perfect Forward Secrecy is
   disabled for this chat"_ — inherent to the linked-device model, not a bug. Details and
   advice in [Known limitations](FEATURES.md#known-limitations).
