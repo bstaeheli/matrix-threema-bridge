@@ -6,6 +6,7 @@ import pino from "pino";
 import { ThreemaIncomingTextRouter, type MatrixRoomService } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { HomeserverUnavailableError } from "../src/matrix/homeserverErrors.js";
+import { HomeserverWatch, type HomeserverAnswer } from "../src/matrix/HomeserverWatch.js";
 import { ContactMessageDelivery } from "../src/session/ContactMessageDelivery.js";
 import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
@@ -114,9 +115,16 @@ class Harness {
   public readonly unanswered = new Set<string>();
   /** The homeserver does not answer at all. */
   public down = false;
+  /** Texts for which it reports an internal error, with a Matrix error code. */
+  public readonly broken = new Set<string>();
   /** It answers every send with 429. */
   public limited = false;
   public onNoAnswer?: () => void;
+  /** The answer to the question whether it is there. */
+  public answer = (): HomeserverAnswer => (this.down ? "none" : "ok");
+  /** Number of these questions. */
+  public asked = 0;
+  public homeserver!: HomeserverWatch;
   public readonly notices: string[] = [];
   /** Number of attempts to send, including those not over yet. */
   public started = 0;
@@ -165,6 +173,9 @@ class Harness {
             this.onNoAnswer?.();
             throw new Error("connect ECONNREFUSED");
           }
+          if (this.broken.has(text)) {
+            throw Object.assign(new Error("M_UNKNOWN"), { errcode: "M_UNKNOWN", statusCode: 500 });
+          }
           if (this.limited) {
             throw Object.assign(new Error("M_LIMIT_EXCEEDED"), { errcode: "M_LIMIT_EXCEEDED", statusCode: 429 });
           }
@@ -196,13 +207,21 @@ class Harness {
       events: this.events
     });
     this.incomingText = incomingText;
+    this.homeserver = new HomeserverWatch({
+      ask: () => {
+        this.asked++;
+        return Promise.resolve(this.answer());
+      },
+      logger: this.logger,
+      intervalMs: 5
+    });
     const delivery = new ContactMessageDelivery({
       getIncomingText: () => incomingText,
       eventStore: this.events,
       bridgeState: this.state,
       logger: this.logger,
       notifyOwner: async (_owner, body) => void this.notices.push(body),
-      isHomeserverUp: () => Promise.resolve(!this.down),
+      homeserver: this.homeserver,
       backlogTimeoutMs,
       retryDelayMs
     });
@@ -475,14 +494,13 @@ void test("a message the worker cannot fetch now is retried at the next start", 
   h.workers.get("alice")!.fetchResults.set("photo", { status: "failed", reason: "media could not be downloaded" });
   h.workers.get("alice")!.deliver(photo, message("text", ago(20 * MINUTE)));
   h.workers.get("alice")!.backlogProcessed();
-  await delay(50);
+  await until(() => h.texts().length === 1, "text sent");
   assert.deepEqual(h.texts(), ["text"]);
 
   await h.startBridge();
   h.workers.get("alice")!.backlogProcessed();
-  await delay(50);
+  await until(async () => (await h.anchor("alice")) === undefined, "nothing missing");
   assert.deepEqual(h.texts(), ["text", "photo"]);
-  assert.equal(await h.anchor("alice"), undefined);
 });
 
 void test("media that is gone for good is replaced by one notice and does not pin the anchor", async () => {
@@ -1058,6 +1076,7 @@ void test("before something of the owner is sent, the missing messages of that c
   await assert.rejects(catchUp(h), HomeserverUnavailableError, "the event of the owner has to wait");
   assert.equal(h.tried.length, 2, "tried at once");
   h.down = false;
+  await until(() => !h.homeserver.isAway, "return noticed");
   await catchUp(h, "OTHER001");
   assert.deepEqual(h.texts(), [], "not for other chats");
   await Promise.all([catchUp(h), catchUp(h)]);
@@ -1441,4 +1460,274 @@ void test("runtime: a live message carries its receive time, so that a failure c
     get: () => ({ type: "text", view: { id: 1n, direction: 0, text: "hi", createdAt: ago(5 * MINUTE), receivedAt } })
   });
   assert.equal(dispatched[0]?.receivedAt, receivedAt);
+});
+
+// --- The homeserver returns after an outage (#176) ---
+
+/** Messages that wait during an outage, while the next repeat is still far away. */
+async function outage(retryDelayMs = 100): Promise<{ h: Harness; alice: FakeWorker }> {
+  const { h, alice } = await Harness.running(retryDelayMs);
+  h.down = true;
+  for (const [i, text] of ["first", "second", "third"].entries()) {
+    alice.deliver(message(text, new Date(Date.now() + i)));
+  }
+  await until(() => h.tried.length >= 4, "repeats"); // the next one is after 4 pauses or more
+  return { h, alice };
+}
+
+void test("after an outage, waiting messages are sent at once, without a new message", async () => {
+  const { h } = await outage();
+  await delay(110); // in the middle of the pause
+  const returned = Date.now();
+  h.down = false;
+  await until(() => h.texts().length === 3, "all sent");
+  assert.ok(Date.now() - returned < 80, `${Date.now() - returned} ms`);
+  await delay(450);
+  assert.deepEqual(h.texts(), ["first", "second", "third"]);
+});
+
+void test("the pauses begin again after an outage", async () => {
+  const { h } = await outage(20);
+  await until(() => h.tried.length >= 6, "long pauses");
+  h.unanswered.add("first");
+  const before = h.tried.length;
+  h.down = false;
+  await delay(150); // at once, after 20 ms and after 40 ms; it was 320 ms
+  assert.ok(h.tried.length >= before + 3, `${h.tried.length - before} attempts`);
+});
+
+void test("during an outage, users and messages cause no requests of their own", async () => {
+  const h = new Harness();
+  for (const name of ["alice", "bob", "carol"]) await h.addLogin(name, ago(60 * MINUTE));
+  await h.startBridge(5_000, 10);
+  const workers = [...h.workers.values()];
+  for (const worker of workers) worker.backlogProcessed();
+  await delay(30);
+  h.down = true;
+  for (const worker of workers) worker.deliver(message("first", new Date()));
+  await until(() => h.tried.length >= 9, "each user's message and its first repeats");
+  const [tried, asked] = [h.tried.length, h.asked];
+  const startedAt = Date.now();
+  for (let i = 0; i < 20; i++) {
+    for (const worker of workers) worker.deliver(message(`${workers.indexOf(worker)}-${i}`, new Date()));
+    await delay(5);
+  }
+  const intervals = (Date.now() - startedAt) / 5;
+  assert.ok(h.tried.length - tried <= 9, `${h.tried.length - tried} attempts for 60 messages`);
+  assert.ok(h.asked - asked <= intervals + 1, `${h.asked - asked} questions in ${intervals} intervals`);
+  h.down = false;
+  await until(() => h.texts().length === 63, "all sent");
+});
+
+void test("messages of the owner do not cause requests during an outage either", async () => {
+  const { h } = await outage();
+  const { length } = h.tried;
+  for (let i = 0; i < 10; i++) await assert.rejects(catchUp(h), HomeserverUnavailableError);
+  assert.equal(h.tried.length, length);
+});
+
+void test("a refused message keeps its pauses when the homeserver returns", async () => {
+  const h = new Harness();
+  for (const name of ["alice", "bob"]) await h.addLogin(name, ago(60 * MINUTE));
+  await h.startBridge(5_000, 50);
+  for (const worker of h.workers.values()) worker.backlogProcessed();
+  await delay(30);
+  h.failing.add("refused");
+  h.workers.get("alice")!.deliver(message("refused", new Date()));
+  await until(() => h.tried.length === 4, "pause of 400 ms");
+  h.unanswered.add("waiting");
+  h.answer = () => "none";
+  h.workers.get("bob")!.deliver(message("waiting", new Date()));
+  await until(() => h.asked > 3, "outage noticed");
+  h.unanswered.clear();
+  h.answer = () => "ok";
+  await until(() => h.texts().includes("waiting"), "sent");
+  await delay(50);
+  assert.equal(h.tried.filter((text) => text === "refused").length, 4);
+});
+
+void test("the pauses grow if the homeserver answers but takes no messages", async () => {
+  const { h } = await Harness.running(10);
+  h.unanswered.add("first");
+  // Overloaded: it answers the question only now and then.
+  h.answer = () => (h.asked % 3 === 0 ? "ok" : "none");
+  h.workers.get("alice")!.deliver(message("first", new Date()));
+  await delay(700);
+  // 10, 20, 40 ms and so on, some of them twice. At once after each answer, it would be more than 40.
+  assert.ok(h.tried.length <= 16, `${h.tried.length} attempts`);
+  h.unanswered.clear();
+  await until(() => h.texts().length === 1, "sent");
+});
+
+void test("a return during the pass that noticed the outage is not missed", async (t) => {
+  const { h, alice } = await Harness.running(20);
+  h.unanswered.add("first").add("second"); // at first, the homeserver only takes no messages, so the pauses grow
+  alice.deliver(message("first", new Date()), message("second", new Date(Date.now() + 1)));
+  await until(() => h.tried.length === 8, "long pauses");
+  await delay(20); // now "first" is the next one
+  const hasEvent = h.events.hasEventForThreemaMessage.bind(h.events);
+  t.mock.method(h.events, "hasEventForThreemaMessage", async (...args: Parameters<typeof hasEvent>) => {
+    if (h.homeserver.isAway) await delay(40);
+    return await hasEvent(...args);
+  });
+  h.answer = () => "none";
+  await until(() => h.homeserver.isAway, "outage noticed");
+  h.unanswered.clear();
+  h.answer = () => "ok";
+  const returned = Date.now();
+  await until(() => h.texts().length === 2, "all sent");
+  assert.ok(Date.now() - returned < 150, `${Date.now() - returned} ms`);
+});
+
+void test("a message that arrives while a pass finds out that the homeserver is back does not wait long", async () => {
+  const { h, alice } = await outage(20);
+  await until(() => h.tried.length >= 6, "long pauses");
+  h.sendMs = 40;
+  let noticed = false;
+  h.answer = () => (noticed ? "ok" : "none");
+  h.down = false;
+  const { started } = h;
+  await until(() => h.started > started, "next pass");
+  const arrived = Date.now();
+  alice.deliver(message("live", new Date(Date.now() + 10)));
+  await until(() => h.texts().includes("third"), "the others sent");
+  noticed = true;
+  await until(() => h.texts().includes("live"), "sent");
+  assert.ok(Date.now() - arrived < 400, `${Date.now() - arrived} ms`);
+});
+
+void test("the order stays right if the homeserver is back a little before it can send", async () => {
+  for (const failures of [1, 2, 3]) {
+    const { h } = await outage(20);
+    const texts = ["first", "second", "third"];
+    for (const text of texts) h.unanswered.add(text);
+    h.down = false;
+    await until(() => !h.homeserver.isAway, "return noticed");
+    let count = 0;
+    h.onNoAnswer = () => void (++count === failures && h.unanswered.clear()); // from here on, sending works
+    await until(() => h.texts().length === 3, "all sent");
+    assert.deepEqual(h.texts(), texts, `sending works after ${failures} failures`);
+    await h.stop();
+  }
+});
+
+void test("nor does an internal error of a homeserver that is just starting change the order", async () => {
+  for (const isNoticed of [true, false]) {
+    const { h } = await outage(20);
+    const texts = ["first", "second", "third"];
+    if (!isNoticed) h.answer = () => "none"; // a pass is faster than the regular question
+    for (const text of texts) h.broken.add(text);
+    const { length } = h.tried;
+    h.down = false;
+    await until(() => h.tried.length > length, "first internal error");
+    h.broken.delete("second");
+    h.broken.delete("third");
+    await delay(60);
+    assert.deepEqual(h.texts(), []);
+    h.broken.clear();
+    await until(() => h.texts().length === 3, "all sent");
+    assert.deepEqual(h.texts(), texts, `return noticed: ${isNoticed}`);
+    await h.stop();
+  }
+});
+
+void test("the order stays right for a user whose first message failed just before the return, too", async () => {
+  const h = new Harness();
+  for (const name of ["alice", "bob"]) await h.addLogin(name, ago(60 * MINUTE));
+  await h.startBridge(5_000, 50);
+  for (const worker of h.workers.values()) worker.backlogProcessed();
+  await delay(30);
+  h.down = true;
+  h.workers.get("alice")!.deliver(message("other user", new Date()));
+  await until(() => h.homeserver.isAway, "outage noticed");
+  h.workers.get("bob")!.deliver(message("first", new Date()), message("second", new Date(Date.now() + 1)));
+  await until(() => h.tried.includes("first"), "failed once");
+  h.unanswered.add("first");
+  h.down = false;
+  await delay(200); // several passes, in which "second" would get through
+  assert.deepEqual(h.texts(), ["other user"]);
+  h.unanswered.clear();
+  await until(() => h.texts().length === 3, "all sent");
+  assert.deepEqual(h.texts(), ["other user", "first", "second"]);
+});
+
+void test("a message that is refused after a return holds up nothing", async () => {
+  const { h } = await outage(20);
+  h.failing.add("first");
+  h.down = false;
+  const returned = Date.now();
+  await until(() => h.texts().length === 2, "the others");
+  assert.ok(Date.now() - returned < 150, `${Date.now() - returned} ms`);
+});
+
+void test("after a return, a message without an answer holds up only its own chat, and not for long", async () => {
+  const { h, alice } = await outage(20);
+  alice.deliver(message("other chat", new Date(Date.now() + 10), "OTHER001"));
+  h.unanswered.add("first");
+  h.down = false;
+  const returned = Date.now();
+  await until(() => h.texts().length === 1, "other chat");
+  assert.ok(Date.now() - returned < 150, `${Date.now() - returned} ms`);
+  assert.deepEqual(h.texts(), ["other chat"]);
+  await assert.rejects(catchUp(h), HomeserverUnavailableError, "nor does the owner overtake what is held back");
+  await until(() => h.texts().length === 3, "the others of the chat");
+  assert.ok(Date.now() - returned >= 200, "12 pauses, some already over when it is noticed");
+  assert.deepEqual(h.texts(), ["other chat", "second", "third"]);
+});
+
+void test("earlier returns do not count any more once messages got through", async () => {
+  const { h, alice } = await outage(20);
+  for (let i = 0; i < 5; i++) {
+    h.unanswered.add("first");
+    h.answer = () => "ok";
+    await until(() => !h.homeserver.isAway, "return");
+    h.answer = () => "none";
+    await until(() => h.homeserver.isAway, "away again");
+  }
+  h.unanswered.clear();
+  h.answer = () => "ok";
+  h.down = false;
+  await until(() => h.texts().length === 3, "all sent");
+  h.down = true;
+  h.answer = () => "none";
+  alice.deliver(message("next outage", new Date()));
+  const { length } = h.tried;
+  await until(() => h.tried.length >= length + 5, "long pauses"); // the next one is 320 ms
+  await delay(40);
+  const returned = Date.now();
+  h.down = false;
+  h.answer = () => "ok";
+  await until(() => h.texts().length === 4, "sent");
+  assert.ok(Date.now() - returned < 120, `${Date.now() - returned} ms`);
+});
+
+void test("messages get through although the question is never answered", async () => {
+  const { h } = await outage(20);
+  h.answer = () => "none";
+  h.down = false;
+  await until(() => h.texts().length === 3, "all sent");
+  assert.deepEqual(h.texts(), ["first", "second", "third"]);
+});
+
+void test("a session that starts during an outage sends its messages once the homeserver is back", async () => {
+  const { h } = await outage();
+  await h.stop();
+  await h.startBridge(5_000, 100);
+  h.workers.get("alice")!.backlogProcessed();
+  const { length } = h.tried;
+  await until(() => h.tried.length >= length + 3, "repeats");
+  const returned = Date.now();
+  h.down = false;
+  await until(() => h.texts().length === 3, "all sent");
+  assert.ok(Date.now() - returned < 150, `${Date.now() - returned} ms`);
+  assert.deepEqual(h.texts(), ["first", "second", "third"]);
+});
+
+void test("a stopped session does not start again when the homeserver returns", async () => {
+  const { h } = await outage();
+  await h.stop();
+  const { length } = h.tried;
+  h.down = false;
+  await delay(60);
+  assert.equal(h.tried.length, length);
 });

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
+import type { HomeserverWatch } from "../matrix/HomeserverWatch.js";
 import type { ThreemaIncomingTextRouter } from "../matrix/ThreemaIncomingTextRouter.js";
 import type { BridgeStateStore } from "../storage/bridge-state.js";
 import type { BridgeEventStore } from "../storage/events.js";
@@ -47,6 +48,11 @@ const MAX_RETRY_FACTOR = 60;
 const MAX_ATTEMPTS = 5;
 /** ... each at least this far apart, in units of the first pause (1 min), as live messages speed passes up. */
 const ATTEMPT_SPACING_FACTOR = 12;
+/**
+ * While the homeserver is away, and for this long after it returned, in units of the first pause (1 min), nothing
+ * overtakes a message of the same chat that it did not take: it may answer other requests before it can send.
+ */
+const KEEP_ORDER_FACTOR = 12;
 
 export interface ContactMessageDeliveryOptions {
   /** Deferred: the router is created after the session manager. */
@@ -57,7 +63,7 @@ export interface ContactMessageDeliveryOptions {
   /** Shows the owner a text in the management room. */
   readonly notifyOwner: (ownerMatrixUserId: string, body: string) => Promise<void>;
   /** Asked after a send without an answer: is the homeserver away, or is it about that message? */
-  readonly isHomeserverUp: () => Promise<boolean>;
+  readonly homeserver: Pick<HomeserverWatch, "isUp" | "isAway" | "isUnsteady" | "onReturn">;
   readonly backlogTimeoutMs?: number;
   readonly retryDelayMs?: number;
 }
@@ -76,6 +82,9 @@ export class ContactMessageDelivery {
 
   public constructor(options: ContactMessageDeliveryOptions) {
     this.#options = options;
+    options.homeserver.onReturn(() => {
+      for (const delivery of this.#logins.values()) delivery.homeserverReturned();
+    });
   }
 
   /**
@@ -164,6 +173,8 @@ interface RunningSession {
   /** The last pass tried every missing message. */
   lastPassComplete: boolean;
   lastPassAt: number;
+  /** Messages wait because the homeserver was away in the last pass. */
+  waitsForHomeserver: boolean;
   /** When the next pass is due; Infinity if none is needed. */
   dueAt: number;
   timer?: NodeJS.Timeout;
@@ -179,8 +190,10 @@ class LoginDelivery {
   #unlistedSince: number | undefined;
   readonly #missing = new Map<string, MissingMessage>();
   readonly #givenUp = new Set<string>();
-  /** Repeats since the last time nothing was missing. */
+  /** Repeats since the last time nothing was missing, or since the homeserver returned. */
   #repeats = 0;
+  /** How often it returned since a pass last sent something. */
+  #returns = 0;
   #savedAnchor: number | undefined;
   #saving: Promise<void> = Promise.resolve();
   /** Must not be cut off: sends with their event record, and anchor updates. */
@@ -236,10 +249,11 @@ class LoginDelivery {
       passing: false,
       lastPassComplete: false,
       lastPassAt: 0,
+      waitsForHomeserver: false,
       dueAt: Infinity
     };
     this.#session = session;
-    this.#repeats = 0;
+    this.#repeats = this.#returns = 0;
 
     const start = () => {
       session.canPass = true;
@@ -344,7 +358,7 @@ class LoginDelivery {
   async #deliverInOrder(message: IncomingThreemaMessageEvent): Promise<void> {
     this.#addMissing(message, describeSender(message));
     const session = this.#session;
-    if (session !== undefined) {
+    if (session !== undefined && !session.waitsForHomeserver) {
       // A message that is only late for the pass over the backlog does not wait: usually nothing failed.
       const pause = this.#backlogListed || !session.backlogProcessed ? this.#retryDelayMs : 0;
       this.#schedule(session, Math.max(Date.now(), session.lastPassAt + pause));
@@ -389,7 +403,23 @@ class LoginDelivery {
   // --- Passes ---
 
   #scheduleRepeat(session: RunningSession): void {
-    this.#schedule(session, Date.now() + this.#retryDelayMs * Math.min(2 ** this.#repeats++, MAX_RETRY_FACTOR));
+    this.#schedule(session, Date.now() + this.#pause(this.#repeats++));
+  }
+
+  #pause(repeats: number): number {
+    return this.#retryDelayMs * Math.min(2 ** repeats, MAX_RETRY_FACTOR);
+  }
+
+  /**
+   * The pauses begin again. An overloaded homeserver can return again and again without taking a message, so each
+   * time the next pass is a longer pause away from the last one.
+   */
+  public homeserverReturned(): void {
+    const session = this.#session;
+    if (session?.waitsForHomeserver !== true) return;
+    session.waitsForHomeserver = false;
+    this.#repeats = this.#returns++;
+    this.#schedule(session, Math.max(Date.now(), session.lastPassAt + this.#pause(this.#repeats)));
   }
 
   /** An earlier pass that is already due stays. */
@@ -418,7 +448,7 @@ class LoginDelivery {
     if (sending) await Promise.race([sending, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
     const session = this.#session;
     if (session?.canPass !== true || !this.#isMissingIn(conversationId)) return;
-    if (!session.passing) this.#startPass(session);
+    if (!session.passing && !session.waitsForHomeserver) this.#startPass(session);
     // A long pass goes on alone.
     await Promise.race([session.lastPass, delay(CATCH_UP_TIMEOUT_MS, undefined, { ref: false })]);
     if (this.#isMissingIn(conversationId) && !session.lastPassComplete) {
@@ -456,6 +486,7 @@ class LoginDelivery {
     if (repeat && dueAt !== Infinity && dueAt > Date.now()) this.#schedule(session, dueAt);
     else if (repeat) this.#scheduleRepeat(session);
     else if (session.dueAt !== Infinity) this.#schedule(session, session.dueAt);
+    if (!this.#options.homeserver.isAway) this.homeserverReturned(); // before this pass knew that it was away
     this.#releaseWaiting();
   }
 
@@ -474,6 +505,9 @@ class LoginDelivery {
     const failures: { readonly messageId: string; readonly missing: MissingMessage; readonly err: unknown }[] = [];
     let bridged = 0;
     let homeserverGone = false;
+    let homeserverAway = false;
+    /** Chats in which nothing more is sent in this pass. */
+    const heldUp = new Set<string>();
     let downloading = false;
     for (const candidate of candidates) {
       const { conversationTag, messageId } = candidate;
@@ -482,7 +516,7 @@ class LoginDelivery {
         this.#missing.delete(messageId);
         continue;
       }
-      if (homeserverGone) {
+      if (homeserverGone || heldUp.has(conversationTag)) {
         this.#addMissing(candidate);
         continue;
       }
@@ -514,14 +548,23 @@ class LoginDelivery {
         );
         // Later messages must not overtake this one while the homeserver is away. But if only this
         // message gets no answer (for example a file a proxy cuts off), it must not block them forever.
+        const aboutMessageItself = wasRefused(err) || err instanceof MessageNotReadableError;
+        const { homeserver } = this.#options;
+        if (!aboutMessageItself && homeserver.isUnsteady(this.#retryDelayMs * KEEP_ORDER_FACTOR)) {
+          heldUp.add(conversationTag);
+        }
         if (!gotNoAnswer(err)) continue;
-        const aboutMessage = !concernsBridge(err) && (await this.#options.isHomeserverUp());
+        const aboutMessage = !concernsBridge(err) && (await homeserver.isUp());
         homeserverGone = !aboutMessage || !missing.endedPass;
         if (aboutMessage) missing.endedPass = true;
+        else homeserverAway = homeserver.isAway;
       }
     }
 
-    session.lastPassComplete = !homeserverGone;
+    session.lastPassComplete = !homeserverGone && heldUp.size === 0;
+    if (bridged > 0) this.#returns = 0;
+    if (homeserverAway) session.waitsForHomeserver = true;
+    else this.homeserverReturned(); // this pass can be faster than the regular question
     // Nothing tells when the download is over, so do not wait too long.
     if (downloading) this.#repeats = Math.min(this.#repeats, 2);
 

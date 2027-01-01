@@ -13,6 +13,7 @@ import {
   hasArgument,
   openDatabase
 } from "./bootstrap.js";
+import { askHomeserver, HomeserverWatch } from "./matrix/HomeserverWatch.js";
 import { forwardLibraryLog } from "./matrix/libraryLog.js";
 import { createMatrixAppServiceRegistrationYaml, loadRegistration } from "./matrix/MatrixAppServiceRegistration.js";
 import {
@@ -185,15 +186,10 @@ async function main(): Promise<void> {
       bridgeState: bridgeStateStore,
       logger,
       notifyOwner,
-      isHomeserverUp: async () => {
-        const client = bridgeInstance?.getIntent().botSdkIntent.underlyingClient;
-        return await Promise.resolve(
-          client?.doRequest("GET", "/_matrix/client/v3/account/whoami", null, null, 10_000)
-        ).then(
-          (answer) => answer !== undefined,
-          () => false
-        );
-      }
+      homeserver: new HomeserverWatch({
+        ask: () => askHomeserver(config.homeserver.address, registration.getAppServiceToken() ?? ""),
+        logger
+      })
     });
 
     const unsentMessages = new UnsentMessageReporter({

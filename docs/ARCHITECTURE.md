@@ -287,10 +287,19 @@ it forks the compiled `dist/worker/worker.js`.
      such message, and the pass is repeated after 5 s, 10 s and so on up to 5 min. The anchor is deleted
      once nothing is missing. Until then, live messages are not sent directly, but start a pass (at most
      every 5 s), so that none overtakes an older one.
-  5. A pass ends at the first message that gets no answer. If the homeserver answers the bridge otherwise
-     (`whoami`), the next pass continues after that message, so one that never gets an answer does not block
-     the others. If it answers that request, but no sends (overload), messages can therefore appear in the wrong
-     order after a few passes.
+     If the homeserver is away, the bridge asks it every 3 s (`whoami`) until it answers, once for all users
+     (`HomeserverWatch`, #176). Then the next pass starts at once, or a few seconds after the last one, and the pauses
+     begin again at 5 s. Only an answer with a Matrix error code or the bridge's user ID counts, not the page of a
+     proxy. Live messages start no pass in the meantime. The passes with growing pauses go on, in case only that request
+     fails. An overloaded homeserver can seem to be away and return again and again: each return until a pass has sent
+     something doubles the shortest time between two passes, up to 5 min.
+  5. A pass ends at the first message that gets no answer. If the homeserver answers `whoami` at that moment,
+     the next pass continues after that message, so one that never gets an answer does not block
+     the others. While the homeserver is away, and for 1 min after it returned, the newer messages of the same chat are
+     held back after every failure that is not about the message itself, also after a 500 with a Matrix error code:
+     the homeserver can answer some requests before it can send. The price is that a message that always gets such an
+     error holds up its chat for that minute. After it, or without a return (overload), messages can appear in the
+     wrong order if the homeserver takes some of them, but not all.
   6. A message is given up after 5 failed attempts, each at least 1 min apart. An attempt counts only if
      the homeserver refused this message, or if another message got through in the same pass, so never
      during an outage. The owner gets one notice for each pass that gives up messages. The attempts are kept in memory,
