@@ -198,15 +198,19 @@ export class DoublePuppetService {
         this.#notified.delete(ownerMatrixUserId);
         return "accepted";
       }
-      this.#logger?.warn(
-        { ownerMatrixUserId, status: response.status, errcode },
-        "Homeserver does not let the bridge act as this owner; double puppeting does not work for now"
-      );
       // Without an errcode, the answer is not from the homeserver, but from a proxy in front of it.
       if (response.ok || ((response.status === 401 || response.status === 403) && errcode !== undefined)) {
+        this.#logger?.warn(
+          { ownerMatrixUserId, status: response.status, errcode },
+          "Homeserver does not let the bridge act as this owner; double puppeting does not work for now"
+        );
         void this.#notifyRefused(ownerMatrixUserId, response.status);
         return "refused";
       }
+      this.#logger?.warn(
+        { ownerMatrixUserId, status: response.status, errcode },
+        "Double-puppet check got no answer from the homeserver itself"
+      );
     } catch (error) {
       this.#logger?.warn({ ownerMatrixUserId, ...describeError(error) }, "Double-puppet check errored");
     }

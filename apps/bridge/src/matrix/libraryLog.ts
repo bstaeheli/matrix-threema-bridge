@@ -10,6 +10,16 @@ export interface LibraryLogOptions {
   readonly isHomeserverReachable: () => boolean;
 }
 
+const MAX_LENGTH = 300;
+
+/** The library writes whole error objects. Their first line says what happened, unless they are made of several. */
+function toShortLine(text: string): string {
+  const [first = ""] = text.split("\n");
+  const cause = first.includes("AggregateError") ? /\n\s+(?:\w*Error: )?(\w+ E[A-Z_]+ .*)/.exec(text)?.[1] : undefined;
+  const line = /Error\b/.test(first) ? [first.trimEnd(), cause].join(" ").trim() : text.replaceAll(/\s*\n\s*/g, " ");
+  return line.length > MAX_LENGTH ? `${line.slice(0, MAX_LENGTH)}…` : line;
+}
+
 /**
  * Sends warnings and errors of the Matrix library to the log of the bridge. Only with its logger configured, the library
  * leaves out expected answers such as M_USER_IN_USE and "Event not found.".
@@ -38,7 +48,12 @@ export function forwardLibraryLog({ logger, secrets, isHomeserverReachable }: Li
         .replaceAll(/\n\s+at .*/g, "");
       // Without a Matrix error code there was no answer, and whenHomeserverReachable reports that once.
       if (!isHomeserverReachable() && !text.includes("errcode")) return;
+      // The user of a contact often exists already. The filter of the library misses this, as it is only text.
+      if (text === "Error registering user: User ID is in use") return;
+      // The object of an answer that is not from Matrix. Its status is not in it, and its text is in the line before.
+      if (text.startsWith("BodyReadable {")) return;
       for (const secret of known) text = text.replaceAll(secret, "<redacted>");
+      text = toShortLine(text);
       logger[entry.level === "WARN" ? "warn" : "error"]({ module: entry.module }, text);
     }
   });

@@ -9,7 +9,7 @@ import {
 
 export { MembershipCache };
 import type { Logger } from "pino";
-import { toError } from "../userMessage.js";
+import { isExpectedRefusal, toError } from "../userMessage.js";
 import { mirroredMarkerFrom } from "./DoublePuppet.js";
 import type { TransactionGate } from "./TransactionGate.js";
 import type {
@@ -73,7 +73,7 @@ export async function runMatrixAppServiceBridge(
     readonly membershipCache?: MembershipCache;
     /** Holds back the homeserver's events until it is opened. Without it they are accepted at once. */
     readonly transactionGate?: TransactionGate;
-    readonly logger?: Pick<Logger, "error">;
+    readonly logger?: Pick<Logger, "warn" | "error">;
   }
 ): Promise<Bridge> {
   // The request must not fail: nobody handles that, and it would look like an unexpected error (#150).
@@ -84,6 +84,10 @@ export async function runMatrixAppServiceBridge(
     const { type, room_id: roomId }: { readonly type: string; readonly room_id?: string } = request.getData();
     void request.outcomeFrom(
       work.catch((error: unknown) => {
+        if (isExpectedRefusal(error)) {
+          options.logger?.warn({ reason: error.message, type, roomId }, "Refused an event from Matrix");
+          return;
+        }
         options.logger?.error({ err: toError(error), type, roomId }, "Could not handle an event from Matrix");
       })
     );

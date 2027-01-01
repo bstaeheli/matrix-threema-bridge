@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
 import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
 import { ManagementRoomManager, type ManagementRoomService } from "../src/matrix/ManagementRoomManager.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { MatrixAppServiceRuntime, type MatrixAppServiceMessageEvent } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
@@ -89,6 +90,7 @@ async function setup({ mediaTimeoutMs }: { mediaTimeoutMs?: number } = {}) {
   const events = new Map<string, MatrixAppServiceMessageEvent>();
   const mappings = new InMemoryBridgeEventStore();
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: BOT,
     isGhostUser: (id) => id.startsWith("@threema_"),
     failureMessenger: messenger,

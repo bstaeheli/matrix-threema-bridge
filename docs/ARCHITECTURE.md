@@ -846,14 +846,17 @@ torn down (the pairing process exits) before the session connects. See
 
 ```text
 1. Matrix user sends m.room.message (text or media) in a bridged room.
-2. The Matrix layer ignores events from the bridge bot and ghost users.
+2. The Matrix layer ignores events from the bridge bot and ghost users. In a portal, it also ignores everybody but
+   its owner, commands included. The first message or reaction of such a person gets a notice, one per room (#170):
+   `other_people_notice:<room ID>` in `bridge_state` remembers it across restarts.
 3. AppServiceTextMessageRouter resolves the portal (incl. owner) and checks event ownership.
 4. The owner's ThreemaBridgeClient sends the message to the portal's Threema conversation tag
    (1:1 or group). Media is downloaded from the Matrix content repo and sent as a Threema file/image.
    Images also carry their dimensions and a homeserver-generated thumbnail (best effort); their type
    is detected from the bytes, and HTML/JSON/empty content sent as m.image is rejected.
 5. The event mapping is stored.
-6. Delivery failures are reported as a notice in the room/management room.
+6. Delivery failures are reported as a notice in the room/management room. Expected refusals, for example while the
+   session is not running, are one warning in the log, all others an error with its stack.
 ```
 
 **Start.** The library confirms a transaction before its events are handled, and the homeserver never sends a

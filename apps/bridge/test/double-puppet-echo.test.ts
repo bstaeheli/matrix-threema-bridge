@@ -70,6 +70,7 @@ async function setup(options: { readonly answers?: boolean; readonly botUserId?:
   const infos: unknown[] = [];
   const bridge = (botUserId: string) =>
     new MatrixAppServiceRuntime({
+      bridgeState: new InMemoryBridgeStateStore(),
       botUserId,
       isGhostUser: () => false,
       managementCommands: new ManagementCommandHandler({
@@ -360,16 +361,9 @@ void test("a marked event of somebody else in the room does not become a mapping
   const { content } = await t.phoneText("1", "hello");
   const key = Object.keys(content).find((k) => k.endsWith(".mirrored"))!;
   const marker = { ...(content[key] as Content), threema_message_id: "2" };
-  await assert.rejects(
-    t.deliver({
-      event_id: "$bob",
-      room_id: ROOM,
-      sender: "@bob:x",
-      type: "m.room.message",
-      content: { ...content, [key]: marker }
-    }),
-    /does not belong to owning Matrix user/
-  );
+  const ofBob = { event_id: "$bob", room_id: ROOM, sender: "@bob:x", type: "m.room.message" };
+  const result = await t.deliver({ ...ofBob, content: { ...content, [key]: marker } });
+  assert.deepEqual(result, { kind: "ignored", reason: "not-the-owner" });
   assert.equal((await t.events.listEvents()).length, 1);
 });
 

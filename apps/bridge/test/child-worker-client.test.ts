@@ -859,7 +859,10 @@ for (const late of [undefined, "encrypting", "reply", "activating"] as const) {
     assert.equal(await t.logins.getDefaultLogin("@alice:x"), undefined);
     assert.deepEqual(
       t.texts().filter((text) => /removed|failed|stopped|successful/.test(text)),
-      ["✅ Threema session removed. You can pair again with `!bridge pair`."]
+      [
+        "✅ Threema session removed. If the Threema app on your phone still lists this bridge as a linked device, " +
+          "remove it there too: a phone can link only two computers. You can pair again with `!bridge pair`."
+      ]
     );
     await t.cleanup();
   });
@@ -1010,7 +1013,10 @@ void test("between two attempts to start, a message is answered like during one"
   let reconnecting = true;
   const { client } = makeClient({ isReconnecting: () => reconnecting });
   const send = () => client.sendTextMessage({ conversationId: "contact-TESTID01", text: "early" });
-  await assert.rejects(send(), /still starting\. Please try this again once `!threema status` says "Connected"/);
+  await assert.rejects(
+    send(),
+    /interrupted, the bridge is reconnecting\. Please try this again once `!threema status` says "Connected"/
+  );
   reconnecting = false;
   await assert.rejects(send(), /not active\. Send `!threema status` to see why/);
 });

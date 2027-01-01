@@ -21,6 +21,7 @@ import {
   type MatrixUploadContentOptions,
   type RoomJoinPuppetService
 } from "../src/matrix/MatrixAppServiceRuntime.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { ThreemaIncomingTextRouter } from "../src/matrix/ThreemaIncomingTextRouter.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
@@ -232,6 +233,7 @@ void test("dispatches management commands, Matrix text, and incoming Threema tex
     messenger
   });
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands,
@@ -382,6 +384,7 @@ void test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeCl
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const app = new MatrixBridgeApplication({
     runtime: new MatrixAppServiceRuntime({
+      bridgeState: new InMemoryBridgeStateStore(),
       botUserId: "@bridgebot:localhost",
       isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
       managementCommands: new ManagementCommandHandler({
@@ -463,6 +466,7 @@ void test("G7: AppService routing dispatches Matrix text to fake ThreemaBridgeCl
 
 void test("ignores bridge bot and ghost events before outgoing routing", async () => {
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
@@ -508,6 +512,7 @@ void test("rejects unauthorized users and reports outgoing delivery failures", a
   const intents = new RecordingIntentProvider();
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     failureMessenger: messenger,
     isAllowedUser: (matrixUserId) => matrixUserId === "@alice:localhost",
@@ -564,6 +569,7 @@ void test("routes Matrix m.image events to Threema media sending", async () => {
   });
 
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
@@ -639,6 +645,7 @@ void test("consumes management command failures instead of forwarding them to Th
   });
 
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     failureMessenger: forbiddenMessenger,
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
@@ -738,6 +745,7 @@ void test("adapts matrix-appservice-bridge events into the runtime controller", 
     conversationType: "direct"
   });
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: () => false,
     managementCommands: new ManagementCommandHandler({
@@ -817,6 +825,7 @@ async function makeReactionRuntime(
   });
   const messenger = new MatrixAppServiceMessenger({ botUserId: "@bridgebot:localhost", intents });
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({
@@ -1176,6 +1185,7 @@ void test("outgoing Matrix rich reply strips the fallback and sends a Threema qu
     threemaMessageId: "threema-original"
   });
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bridgebot:localhost",
     isGhostUser: (matrixUserId) => isBridgeGhostUser("localhost", matrixUserId),
     managementCommands: new ManagementCommandHandler({

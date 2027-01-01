@@ -11,13 +11,17 @@ import { TransactionGate } from "../src/matrix/TransactionGate.js";
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
 import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
+import { UserFacingError } from "../src/userMessage.js";
 import { ChildWorkerClient, type ChildHandle } from "../src/worker/ChildWorkerClient.js";
 
 /** The real listener of the bridge library, in front of a runtime that records its events. */
 async function listen(
   t: TestContext,
   gate: TransactionGate,
-  options: { readonly fail?: () => Error; readonly logger?: { error(...args: unknown[]): void } } = {}
+  options: {
+    readonly fail?: () => Error;
+    readonly logger?: Record<"warn" | "error", (...args: unknown[]) => void>;
+  } = {}
 ) {
   const homeserver = http.createServer((_req, res) => res.end(JSON.stringify({ user_id: "@bot:localhost" })));
   await once(homeserver.listen(0, "127.0.0.1"), "listening");
@@ -231,16 +235,22 @@ void test("an event that fails is logged, and is no unhandled rejection", async 
   const onUnhandled = (reason: unknown) => void unhandled.push(reason);
   process.on("unhandledRejection", onUnhandled);
   t.after(() => process.off("unhandledRejection", onUnhandled));
-  const error = new Error("worker is gone");
+  let error = new Error("worker is gone");
   const { deliver } = await listen(t, gate, {
     fail: () => error,
-    logger: { error: (...args) => void logged.push(args) }
+    logger: {
+      warn: (...args) => void logged.push(["warn", ...args]),
+      error: (...args) => void logged.push(["error", ...args])
+    }
   });
   assert.equal(await deliver("1"), 200);
   await delay(50);
-  assert.deepEqual(logged, [
-    [{ err: error, type: "m.room.message", roomId: "!room:localhost" }, "Could not handle an event from Matrix"]
-  ]);
+  const context = { type: "m.room.message", roomId: "!room:localhost" };
+  assert.deepEqual(logged.splice(0), [["error", { err: error, ...context }, "Could not handle an event from Matrix"]]);
+  error = new UserFacingError("Your Threema session is not active.");
+  assert.equal(await deliver("2"), 200);
+  await delay(50);
+  assert.deepEqual(logged, [["warn", { reason: error.message, ...context }, "Refused an event from Matrix"]]);
   assert.deepEqual(unhandled, []);
 });
 

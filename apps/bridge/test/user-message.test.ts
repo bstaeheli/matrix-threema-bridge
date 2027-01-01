@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagementCommandHandler } from "../src/management/ManagementCommandHandler.js";
-import { AppServiceTextMessageRouter } from "../src/matrix/AppServiceTextMessageRouter.js";
+import { AppServiceTextMessageRouter, MatrixEventOwnershipError } from "../src/matrix/AppServiceTextMessageRouter.js";
+import { InMemoryBridgeStateStore } from "../src/storage/bridge-state.js";
 import { MatrixAppServiceRuntime } from "../src/matrix/MatrixAppServiceRuntime.js";
 import { InMemoryBridgeEventStore } from "../src/storage/events.js";
 import { InMemoryPortalStore } from "../src/storage/portals.js";
 import type { ThreemaBridgeClient } from "../src/threema/ThreemaBridgeClient.js";
-import { describeCommandFailure, describeFailure, toError } from "../src/userMessage.js";
+import {
+  describeCommandFailure,
+  describeFailure,
+  isExpectedRefusal,
+  toError,
+  UserFacingError
+} from "../src/userMessage.js";
 import { ChildWorkerClient } from "../src/worker/ChildWorkerClient.js";
 import { RpcEndpoint } from "../src/worker/ipc-protocol.js";
 
@@ -46,6 +53,7 @@ async function setup(failure: () => Promise<never>) {
     sendImage: async () => {}
   };
   const runtime = new MatrixAppServiceRuntime({
+    bridgeState: new InMemoryBridgeStateStore(),
     botUserId: "@bot:localhost",
     isGhostUser: () => false,
     failureMessenger: messenger,
@@ -170,12 +178,33 @@ void test("a text that is too long for Threema is refused with a notice, and the
   assert.deepEqual(edit.notices, [`Not changed in Threema. ${reason}`]);
 });
 
-void test("another user of the bridge is told that the chat is not theirs", async () => {
-  const { send } = await setup(() => Promise.reject(new Error("not used")));
-  const { notices } = await send("m.room.message", { msgtype: "m.text", body: "x" }, undefined, "@bob:localhost");
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!, /belongs to another user of the bridge/);
-  assert.doesNotMatch(notices[0]!, /alice|!portal/);
+void test("another user of the bridge is told that the chat is not theirs", () => {
+  const text = describeFailure("message", new MatrixEventOwnershipError("@bob:x", "@alice:x", "!portal:x"));
+  assert.match(text, /belongs to another user of the bridge/);
+  assert.doesNotMatch(text, /alice|!portal/);
+});
+
+void test("only what the user can cause and was told about counts as an expected refusal", async () => {
+  const upstream = "Assertion failed, message: Cannot send an outgoing delete message task for an inbound message";
+  const { send, deletion } = await setup(() => Promise.reject(new Error(upstream)));
+  const text = { msgtype: "m.text", body: "x".repeat(7001) };
+  const file = { msgtype: "m.file", body: "a.zip", url: "mxc://localhost/a", info: { size: 200 * 1024 * 1024 } };
+  const encrypted = { msgtype: "m.image", body: "a.png" };
+  const location = { msgtype: "m.location", body: "here" };
+  const refused = [text, file, encrypted, location].map((content) => send("m.room.message", content));
+  for (const { thrown } of [await deletion(), ...(await Promise.all(refused))]) {
+    assert.equal(isExpectedRefusal(thrown), true, String(thrown));
+  }
+  const client = new ChildWorkerClient({ loginId: "login-1", profileDir: "/profiles/x", commandPrefix: "!bridge" });
+  await client.sendTextMessage({ conversationId: "x", text: "x" }).catch((error: unknown) => {
+    assert.equal(isExpectedRefusal(error), true, "the session is not running");
+  });
+
+  const notLoaded = await send("m.room.message", { msgtype: "m.image", body: "a.png", url: "mxc://localhost/a" });
+  const withCause = new UserFacingError("The profile was not put in place.", { cause: new Error("EACCES") });
+  for (const error of [notLoaded.thrown, withCause, new TypeError("x is undefined"), "text", undefined]) {
+    assert.equal(isExpectedRefusal(error), false, String(error));
+  }
 });
 
 void test("errors of the runtime without a name of their own", () => {
