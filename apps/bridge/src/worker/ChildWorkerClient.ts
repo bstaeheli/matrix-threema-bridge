@@ -57,7 +57,12 @@ import type {
 } from "./ipc-protocol.js";
 import { ConnectionTracker, type ThreemaConnectionStatus } from "../session/ConnectionTracker.js";
 import { parseSessionRefusal, SessionRefusedError } from "../session/sessionRefusal.js";
-import { PairingInProgressError, PairingStoppedError, PairingTimeoutError } from "../threema/ThreemaBridgeClient.js";
+import {
+  PairingInProgressError,
+  PairingStoppedError,
+  PairingTimeoutError,
+  WorkerStillRunningError
+} from "../threema/ThreemaBridgeClient.js";
 import { UserFacingError } from "../userMessage.js";
 import { RpcEndpoint } from "./ipc-protocol.js";
 
@@ -67,6 +72,8 @@ import { RpcEndpoint } from "./ipc-protocol.js";
 // ---------------------------------------------------------------------------
 
 export interface ChildHandle {
+  /** Undefined if the process could not be started. */
+  readonly pid?: number | undefined;
   send(msg: ParentToChildMessage): void;
   on(event: "message", listener: (msg: ChildToParentMessage) => void): void;
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
@@ -235,6 +242,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
    * The value stops the pairing.
    */
   static readonly #pairings = new Map<string, (discard: boolean) => Promise<boolean>>();
+  /** The worker process of each profile until it has exited, also if it does not react to SIGKILL. */
+  static readonly #workers = new Map<string, ChildHandle>();
 
   readonly #loginId: string;
   readonly #profileDir: string;
@@ -260,6 +269,8 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   readonly #disconnectTimeoutMs: number;
   readonly #killGraceMs: number;
   readonly #spawnChild: (params: SpawnChildParams) => ChildHandle;
+
+  public isStarting = false;
 
   // Set when a child is running.
   #child: ChildHandle | undefined = undefined;
@@ -315,6 +326,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       throw new PairingInProgressError(this.#loginId);
     }
+    if (this.#isProfileInUse()) throw new WorkerStillRunningError();
     await recoverProfile(this.#profileDir, this.#logger);
     await assertProfileLoadable(this.#profileDir);
     for (const segments of KEY_STORAGE_PATHS) {
@@ -343,6 +355,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     if (ChildWorkerClient.#pairings.has(this.#profileDir)) {
       return Promise.reject(new PairingInProgressError(this.#loginId));
     }
+    if (this.#isProfileInUse()) return Promise.reject(new WorkerStillRunningError());
 
     // The password travels ONLY via the child's environment variable.
     const childEnv: NodeJS.ProcessEnv = {
@@ -354,8 +367,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       BRIDGE_THREEMA_TLS_PINNING: this.#tlsPinning ? "on" : "off"
     };
 
-    const { modulePath } = resolveWorkerForkTarget(import.meta.url);
-    const child = this.#spawnChild({ modulePath, env: childEnv });
+    const child = this.#fork(childEnv);
     this.#child = child;
     this.#connection = new ConnectionTracker(() => {
       if (this.#child === child && !this.#stopping) this.#onConnectionFailing?.();
@@ -677,6 +689,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
 
   #terminateChild(child: ChildHandle): Promise<void> {
+    if (ChildWorkerClient.#workers.get(this.#profileDir) !== child) return Promise.resolve(); // has exited, or never started
     return new Promise<void>((resolve) => {
       let done = false;
       const killTimer = setTimeout(() => {
@@ -689,7 +702,13 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       // Absolute bound: resolve even if no `exit` ever arrives. (Not unref'd —
       // this timer is what guarantees disconnect() resolves; both timers are
       // cleared in finish() so they never leak.)
-      const hardTimer = setTimeout(() => finish(), this.#killGraceMs * 2);
+      const hardTimer = setTimeout(() => {
+        this.#logger?.error(
+          { loginId: this.#loginId, pid: child.pid },
+          "The worker process does not end, not even after SIGKILL. Its Threema profile cannot be used until it does"
+        );
+        finish();
+      }, this.#killGraceMs * 2);
 
       function finish(): void {
         if (done) {
@@ -730,6 +749,15 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       );
     }
 
+    if (this.#isProfileInUse()) {
+      return Promise.reject(
+        new UserFacingError(
+          `${new WorkerStillRunningError().message} Please try this again in a minute. ` +
+            "If this lasts, ask your bridge administrator."
+        )
+      );
+    }
+
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       THREEMA_KEY_STORAGE_PASSWORD: options.keyStoragePassword,
@@ -740,8 +768,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       BRIDGE_WORKER_MODE: "pair"
     };
 
-    const { modulePath } = resolveWorkerForkTarget(import.meta.url);
-    const child = this.#spawnChild({ modulePath, env: childEnv });
+    const child = this.#fork(childEnv);
 
     const states: PairingState[] = [];
     let fatalError: Error | undefined;
@@ -765,19 +792,22 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
     });
     child.on("message", (msg) => endpoint.handleMessage(msg));
 
-    // Resolves once the pairing child has fully exited (connection closed).
-    const exited = new Promise<void>((resolveExit) => {
-      child.on("exit", () => {
-        endpoint.dispose();
-        resolveExit();
-      });
-      // The child may still be alive (e.g. a failed IPC send), and then it still writes to the profile.
-      child.on("error", (err) => {
-        endpoint.dispose();
-        if (fatalError !== undefined) return;
-        fatalError = err;
-        void this.#terminateChild(child).then(resolveExit);
-      });
+    // Resolves once the pairing child has fully exited (connection closed), or does not even end after SIGKILL.
+    let resolveExit!: () => void;
+    const exited = new Promise<void>((resolve) => (resolveExit = resolve));
+    const onExit = (): void => {
+      endpoint.dispose();
+      resolveExit();
+    };
+    /** Set `fatalError` first. */
+    const endChild = (): void => void this.#terminateChild(child).then(onExit);
+    child.on("exit", onExit);
+    // The child may still be alive (e.g. a failed IPC send), and then it still writes to the profile.
+    child.on("error", (err) => {
+      endpoint.dispose();
+      if (fatalError !== undefined) return;
+      fatalError = err;
+      endChild();
     });
 
     ChildWorkerClient.#pairings.set(this.#profileDir, async (discard) => {
@@ -786,7 +816,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       if (fatalError === undefined) {
         fatalError = new PairingStoppedError();
         this.#logger?.info({ loginId: this.#loginId }, "Stopping the Threema pairing");
-        void this.#terminateChild(child);
+        endChild();
       }
       // The pairing can still win, if the child succeeded before the signal reached it.
       return await result.then(
@@ -799,7 +829,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
       const timeout = setTimeout(() => {
         this.#logger?.warn({ loginId: this.#loginId, timeoutMs: this.#pairingTimeoutMs }, "Threema pairing timed out");
         fatalError ??= new PairingTimeoutError();
-        void this.#terminateChild(child);
+        endChild();
       }, this.#pairingTimeoutMs);
 
       try {
@@ -816,10 +846,10 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
         // Pairing succeeded; wait for the child to exit so its connection is
         // closed before the caller forks a session child (COR-08).
         await exited;
-        await this.#childExit;
-        if (discarded) {
+        const hangs = this.#isProfileInUse(); // only possible if it was stopped or took too long
+        if (discarded || hangs) {
           await this.#discardFailedPairing();
-          throw new PairingStoppedError();
+          throw (hangs ? fatalError : undefined) ?? new PairingStoppedError();
         }
         await activatePairedProfile(this.#profileDir);
         await this.#removeProfileCopy(replacedProfileDir(this.#profileDir));
@@ -841,6 +871,25 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  #fork(env: NodeJS.ProcessEnv): ChildHandle {
+    const { modulePath } = resolveWorkerForkTarget(import.meta.url);
+    const child = this.#spawnChild({ modulePath, env });
+    const workers = ChildWorkerClient.#workers;
+    workers.set(this.#profileDir, child);
+    const onGone = (): void => {
+      if (workers.get(this.#profileDir) === child) workers.delete(this.#profileDir);
+    };
+    child.on("exit", onGone);
+    child.on("error", () => {
+      if (child.pid === undefined) onGone(); // otherwise the error is about a process that still exists
+    });
+    return child;
+  }
+
+  #isProfileInUse(): boolean {
+    return ChildWorkerClient.#workers.has(this.#profileDir);
+  }
 
   /** Recovers first: if the pairing failed before it started, the directory can be a complete profile. */
   async #discardFailedPairing(): Promise<void> {
@@ -879,7 +928,7 @@ export class ChildWorkerClient implements ThreemaBridgeClient {
   #notLoadedError(): Error {
     // Shown to the user in the room of the message that could not be sent.
     const status = `\`${this.#commandPrefix} status\``;
-    if (this.#child === undefined && !this.#isReconnecting()) {
+    if (this.#child === undefined && !this.isStarting && !this.#isReconnecting()) {
       return new UserFacingError(`Your Threema session is not active. Send ${status} to see why.`);
     }
     const state = this.#isReconnecting()

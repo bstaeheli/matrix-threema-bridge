@@ -237,7 +237,7 @@ for (const [state, line] of [
     { loginStatus: "paired", sessionStatus: "running" },
     "The session is running, but the bridge does not know the state of the connection. Try again in a moment."
   ],
-  [{ loginStatus: "paired", sessionStatus: "starting" }, "Connecting, please wait a moment."],
+  [{ loginStatus: "paired", sessionStatus: "starting" }, "Still starting, please wait a moment."],
   [
     { loginStatus: "paired", sessionStatus: "error", reconnecting: true },
     "Interrupted, the bridge is reconnecting. You do not have to do anything."

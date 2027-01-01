@@ -144,6 +144,8 @@ export class MatrixAppServiceRuntime {
   readonly #failureMessenger: ManagementMessenger | undefined;
   /** Being sent right now. They never reject. */
   readonly #notices = new Set<Promise<void>>();
+  /** Events that let the next one of the room go on before they are over, and can still need a notice. */
+  readonly #afterQueue = new Set<Promise<unknown>>();
   readonly #features: MatrixAppServiceFeatureFlags;
   readonly #managementRooms: ManagementRoomManager | undefined;
   readonly #bridgeState: BridgeStateStore;
@@ -353,10 +355,20 @@ export class MatrixAppServiceRuntime {
     if (!(await this.#queue.finish(timeoutMs))) {
       this.#logger?.warn({}, "Some Matrix events are lost by the shutdown");
     }
-    await new Promise((resolve) => setImmediate(resolve)); // a failed event leaves the queue just before its notice
-    await withTimeout(Promise.all(this.#notices), Math.max(0, end - Date.now()), "timeout").catch(() => {
+    const notices = Promise.allSettled(this.#afterQueue).then(async () => await Promise.all(this.#notices));
+    await withTimeout(notices, Math.max(0, end - Date.now()), "timeout").catch(() => {
       this.#logger?.warn({}, "Some notices about failed Matrix events are lost by the shutdown");
     });
+  }
+
+  /** For {@link finishEvents}. */
+  async #track<T>(event: Promise<T>): Promise<T> {
+    this.#afterQueue.add(event);
+    try {
+      return await event;
+    } finally {
+      this.#afterQueue.delete(event);
+    }
   }
 
   /** `release` lets the next event of the room start before this one is over. */
@@ -417,14 +429,14 @@ export class MatrixAppServiceRuntime {
       return await this.#handleReaction(event, release);
     }
     if (event.type === "m.room.redaction") {
-      return await this.#handleRedaction(event, release, isFormerPortal);
+      return await this.#track(this.#handleRedaction(event, release, isFormerPortal));
     }
 
     // An m.replace edit rides inside an m.room.message; route it as a Threema edit before the
     // body is treated as a plain message or a management command.
     const relatesTo = event.content.relatesTo;
     if (relatesTo?.rel_type === "m.replace" && typeof relatesTo.event_id === "string") {
-      return await this.#handleEdit(event, relatesTo.event_id, release);
+      return await this.#track(this.#handleEdit(event, relatesTo.event_id, release));
     }
 
     const body = event.content.body;
@@ -478,7 +490,7 @@ export class MatrixAppServiceRuntime {
       });
     } catch (error) {
       release();
-      if (error instanceof MatrixPortalNotFoundError) return await this.#answerWithoutPortal(event, body);
+      if (error instanceof MatrixPortalNotFoundError) return await this.#track(this.#answerWithoutPortal(event, body));
       await this.#notify(event.roomId, describeFailure("message", error));
       throw error;
     }

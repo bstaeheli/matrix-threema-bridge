@@ -597,9 +597,10 @@ async function main(): Promise<void> {
       { count: storedLogins.length },
       "Loading the stored Threema sessions, accepting Matrix events afterwards"
     );
-    const restoredSessions = await sessionManager.startStoredSessions();
+    const restoredSessions = await sessionManager.startStoredSessions(() => {
+      if (transactionGate.open()) logger.info("Accepting Matrix events");
+    });
     if (!transactionGate.open()) return; // the bridge is stopping
-    logger.info("Accepting Matrix events");
     const running = restoredSessions.filter((s) => s.sessionStatus === "running");
     if (running.length > 0) {
       logger.info({ count: running.length }, "Restored stored Threema sessions");

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,7 +9,11 @@ import { ManagementCommandHandler } from "../src/management/ManagementCommandHan
 import { BridgeSessionManager } from "../src/session/BridgeSessionManager.js";
 import { SessionRefusedError } from "../src/session/sessionRefusal.js";
 import { InMemoryUserLoginStore } from "../src/storage/InMemoryUserLoginStore.js";
-import { PairingInProgressError } from "../src/threema/ThreemaBridgeClient.js";
+import {
+  PairingInProgressError,
+  PairingStoppedError,
+  WorkerStillRunningError
+} from "../src/threema/ThreemaBridgeClient.js";
 import type {
   IncomingThreemaMessageEvent,
   IncomingThreemaReactionEvent,
@@ -30,6 +33,7 @@ import type { ChildToParentMessage, ParentToChildMessage } from "../src/worker/i
 class FakeChild extends EventEmitter implements ChildHandle {
   public readonly sentMessages: ParentToChildMessage[] = [];
   public killed = false;
+  public pid: number | undefined;
   public killSignal: string | undefined;
 
   public send(msg: ParentToChildMessage): void {
@@ -132,6 +136,8 @@ interface FakeSetup {
   spawnedParams: SpawnChildParams[];
 }
 
+let profileCount = 0;
+
 function makeClient(
   overrides: Partial<
     ConstructorParameters<typeof ChildWorkerClient>[0] & {
@@ -147,7 +153,7 @@ function makeClient(
 
   const client = new ChildWorkerClient({
     loginId: "test-login",
-    profileDir: "/fake/profile",
+    profileDir: `/fake/profile-${++profileCount}`, // most of the workers here never exit, which blocks their profile
     environment: "sandbox",
     startupTimeoutMs: 2_000, // fast timeout for tests
     disconnectTimeoutMs: 50,
@@ -189,7 +195,7 @@ void test("loadExistingIdentity: forks with password in env and resolves on read
   // Password is in env.
   assert.equal(spawnedEnv["THREEMA_KEY_STORAGE_PASSWORD"], "super-secret");
   assert.equal(spawnedEnv["BRIDGE_LOGIN_ID"], "test-login");
-  assert.equal(spawnedEnv["BRIDGE_PROFILE_DIR"], "/fake/profile");
+  assert.match(spawnedEnv["BRIDGE_PROFILE_DIR"]!, /^\/fake\/profile-/);
   assert.equal(spawnedEnv["BRIDGE_THREEMA_ENV"], "sandbox");
 
   // Password must NOT be in any sent IPC message.
@@ -202,7 +208,7 @@ void test("loadExistingIdentity: forks with password in env and resolves on read
   fakeChild.emitReady();
   const identity = await loadPromise;
 
-  assert.equal(identity.profileDir, "/fake/profile");
+  assert.match(identity.profileDir, /^\/fake\/profile-/);
 });
 
 void test("loadExistingIdentity: password never appears in IPC messages after ready", async () => {
@@ -548,35 +554,56 @@ void test("a refusal while loading rejects the load and is reported once", async
   assert.equal(errors.length, 1);
 });
 
-for (const use of ["disconnect", "hasIdentity", "startPairing"] as const) {
+for (const use of ["disconnect", "hasIdentity"] as const) {
   void test(`${use} waits until a refused worker has exited`, async () => {
     const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
-    await mkdir(`${profileDir}.pairing`);
-    const session = new FakeChild();
-    const pairing = new FakeChild();
-    const children = [session, pairing];
-    const { client } = makeClient({ profileDir, killGraceMs: 2_000, spawnChild: () => children.shift()! });
+    const { client, fakeChild: session } = makeClient({ profileDir, killGraceMs: 2_000 });
     const loadPromise = client.loadExistingIdentity({ keyStoragePassword: "pw" });
     session.emitReady();
     await loadPromise;
     session.emitConnectionError("Threema refused the session: client-was-dropped");
 
     let done = false;
-    const used = client[use]({ keyStoragePassword: "pw" }).then(() => (done = true));
-    if (use === "startPairing") {
-      pairing.replyOk(lastSentId(pairing), undefined);
-      pairing.emit("exit", 0, null);
-    }
+    const used = client[use]().then(() => (done = true));
     await sleep(50);
     assert.equal(done, false);
-    assert.ok(existsSync(`${profileDir}.pairing`), "a new profile is not put in place yet");
 
     session.emit("exit", 0, "SIGTERM");
     await used;
-    assert.equal(existsSync(`${profileDir}.pairing`), use !== "startPairing");
     await client.disconnect(); // the worker is gone: nothing to wait for
     await rm(profileDir, { recursive: true });
-    await rm(`${profileDir}.pairing`, { recursive: true, force: true });
+  });
+}
+
+for (const [name, mode, hasStarted] of [
+  ["a session worker", "session", true],
+  ["a pairing worker", "pairing", true],
+  ["a worker that could not be started", "session", false]
+] as const) {
+  void test(`${name} that reports an error and does not exit ${hasStarted ? "blocks" : "does not block"} its profile`, async () => {
+    const profileDir = `/tmp/bridge-profile-${mode}-${hasStarted}`;
+    const { client, fakeChild } = makeClient({ profileDir, killGraceMs: 10 });
+    if (hasStarted) fakeChild.pid = 4711;
+    const options = { keyStoragePassword: "pw" };
+    const used = mode === "session" ? client.loadExistingIdentity(options) : client.startPairing(options);
+    fakeChild.emit("error", new Error("the message could not be sent"));
+    await assert.rejects(used);
+    await client.disconnect(); // bounded
+
+    const other = makeClient({ profileDir });
+    if (hasStarted) {
+      await assert.rejects(other.client.hasIdentity(), WorkerStillRunningError);
+      await assert.rejects(other.client.loadExistingIdentity({ keyStoragePassword: "pw" }), WorkerStillRunningError);
+      await assert.rejects(other.client.startPairing({ keyStoragePassword: "pw" }), /has not ended yet/);
+      assert.equal(other.spawnedParams.length, 0);
+      const { client: elsewhere, spawnedParams } = makeClient({ profileDir: `${profileDir}-of-another-user` });
+      void elsewhere.loadExistingIdentity({ keyStoragePassword: "pw" }).catch(() => {});
+      assert.equal(spawnedParams.length, 1);
+      fakeChild.emit("exit", null, "SIGKILL");
+    }
+    const loaded = other.client.loadExistingIdentity({ keyStoragePassword: "pw" });
+    other.fakeChild.emitReady();
+    await loaded;
   });
 }
 
@@ -707,15 +734,38 @@ void test("startPairing: a failure before the pairing starts does not delete a c
   }
 });
 
-void test("startPairing: a timeout escalates to SIGKILL and blocks until the child is gone", async () => {
-  const { client, fakeChild } = makeClient({ pairingTimeoutMs: 10, killGraceMs: 20 });
+for (const [end, expected] of [
+  ["timeout", /timed out/],
+  ["stop", PairingStoppedError]
+] as const) {
+  void test(`startPairing: a worker that does not end after a ${end} holds up only the next worker`, async () => {
+    const { client, fakeChild } = makeClient({ pairingTimeoutMs: end === "timeout" ? 10 : 60_000, killGraceMs: 20 });
+    const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
+    const ended = assert.rejects(pairPromise, expected);
+    // For a shutdown, which waits for this, and for the user.
+    if (end === "stop") assert.equal(await client.stopPairing(), true);
+    await ended;
+    assert.deepEqual(fakeChild.killSignals, ["SIGTERM", "SIGKILL"]);
+    await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), /has not ended yet/);
+    fakeChild.emit("exit", null, "SIGKILL");
+    const next = client.startPairing({ keyStoragePassword: "pw" });
+    fakeChild.emit("exit", 1, null);
+    await assert.rejects(next, (err: Error) => !/has not ended yet/.test(err.message));
+  });
+}
+
+void test("startPairing: a finished profile is not put in place while its worker still exists", async () => {
+  const profileDir = await mkdtemp(path.join(tmpdir(), "bridge-profile-"));
+  await writeFile(path.join(profileDir, "key"), "old");
+  await mkdir(`${profileDir}.pairing`);
+  const { client, fakeChild } = makeClient({ profileDir, killGraceMs: 20 });
   const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
-  pairPromise.catch(() => {});
-  await sleep(100);
-  assert.deepEqual(fakeChild.killSignals, ["SIGTERM", "SIGKILL"]);
-  await assert.rejects(client.startPairing({ keyStoragePassword: "pw" }), /already running/);
-  fakeChild.emit("exit", null, "SIGKILL");
-  await assert.rejects(pairPromise, /timed out/);
+  const ended = assert.rejects(pairPromise, PairingStoppedError);
+  fakeChild.replyOk(lastSentId(fakeChild), undefined);
+  await client.stopPairing();
+  await ended;
+  assert.equal(await readFile(path.join(profileDir, "key"), "utf8"), "old");
+  await rm(profileDir, { recursive: true });
 });
 
 /** A user with an old profile and a running re-pairing, wired like in main.ts. */
@@ -853,7 +903,7 @@ for (const late of [undefined, "encrypting", "reply", "activating"] as const) {
       child.emit("exit", 0, null);
     }
     await Promise.all([running, unpaired]);
-    assert.deepEqual(child.killSignals, ["SIGTERM"]);
+    assert.deepEqual(child.killSignals, late === "activating" ? [] : ["SIGTERM"]); // there, it has exited before
     assert.equal(t.completed(), 0);
     assert.deepEqual(await t.dirs(), []);
     assert.equal(await t.logins.getDefaultLogin("@alice:x"), undefined);
@@ -896,6 +946,7 @@ void test("startPairing: an error event ends the pairing only when the child is 
   const { client, fakeChild } = makeClient();
   const pairPromise = client.startPairing({ keyStoragePassword: "pw" });
   pairPromise.catch(() => {});
+  fakeChild.pid = 4711; // a process that exists
   fakeChild.emit("error", new Error("channel error"));
   await sleep(10);
   assert.deepEqual(fakeChild.killSignals, ["SIGTERM"]);

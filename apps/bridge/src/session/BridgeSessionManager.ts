@@ -4,14 +4,13 @@ import type { Logger } from "pino";
 import type { ThreemaClientRegistry } from "../matrix/AppServiceTextMessageRouter.js";
 import { UserFacingError } from "../userMessage.js";
 import type { UserLogin, UserLoginStore } from "../storage/user-logins.js";
-import type { ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
+import { WorkerStillRunningError, type ThreemaBridgeClient } from "../threema/ThreemaBridgeClient.js";
 import { assertProfileReplaceable, profileDirs } from "../threema/profileDirectory.js";
 import type { ThreemaConnectionStatus } from "./ConnectionTracker.js";
 import type { ReconnectTarget } from "./ReconnectSupervisor.js";
 import { SessionRefusedError } from "./sessionRefusal.js";
 
-/** Much longer than a normal start (about 5 s), so that usually only one session at a time loads. */
-const DEFAULT_START_WAIT_MS = 30_000;
+const DEFAULT_START_LIMIT_MS = 60_000;
 
 export type UserBridgeSessionStatus = "created" | "starting" | "running" | "stopped" | "error";
 
@@ -31,7 +30,7 @@ export interface UserBridgeSessionSnapshot {
 export interface BridgeSessionManagerOptions {
   readonly logins: UserLoginStore;
   readonly clientFactory: (login: UserLogin) => ThreemaBridgeClient;
-  readonly logger?: Pick<Logger, "error">;
+  readonly logger?: Pick<Logger, "warn" | "error">;
   readonly keyStoragePasswordForLogin?: (login: UserLogin) => Promise<string>;
   /**
    * Awaited before every session start (boot, reconnect, after pairing), i.e. before the session can
@@ -41,8 +40,8 @@ export interface BridgeSessionManagerOptions {
   readonly onSessionStarting?: (login: UserLogin) => Promise<(client: ThreemaBridgeClient) => () => Promise<void>>;
   /** Called for each start that failed, but not if it was stopped meanwhile. */
   readonly onStartFailed?: (target: ReconnectTarget, error: unknown) => void;
-  /** How long a stored session holds up the start of the next one at most. Default 30000ms. */
-  readonly startWaitMs?: number;
+  /** How long stored sessions that are still loading hold up the events from Matrix at most. Default 60000ms. */
+  readonly startLimitMs?: number;
 }
 
 export class BridgeSessionManager implements ThreemaClientRegistry {
@@ -51,7 +50,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   readonly #keyStoragePasswordForLogin: (login: UserLogin) => Promise<string>;
   readonly #onSessionStarting: BridgeSessionManagerOptions["onSessionStarting"];
   readonly #onStartFailed: BridgeSessionManagerOptions["onStartFailed"];
-  readonly #startWaitMs: number;
+  readonly #startLimitMs: number;
   readonly #logger: BridgeSessionManagerOptions["logger"];
   readonly #sessions = new Map<string, UserBridgeSession>();
   /** Set by {@link stopAllSessions}: no session starts any more. */
@@ -63,7 +62,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     this.#keyStoragePasswordForLogin = options.keyStoragePasswordForLogin ?? (() => Promise.resolve(""));
     this.#onSessionStarting = options.onSessionStarting;
     this.#onStartFailed = options.onStartFailed;
-    this.#startWaitMs = options.startWaitMs ?? DEFAULT_START_WAIT_MS;
+    this.#startLimitMs = options.startLimitMs ?? DEFAULT_START_LIMIT_MS;
     this.#logger = options.logger;
   }
 
@@ -145,15 +144,37 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
     return await this.startSession(ownerMatrixUserId, targetLoginId);
   }
 
-  /** Starts one after the other, but does not wait long for a slow one. Resolves once all have started or failed. */
-  public async startStoredSessions(): Promise<readonly UserBridgeSessionSnapshot[]> {
-    const starts: Promise<UserBridgeSessionSnapshot>[] = [];
-    for (const login of await this.#logins.listUserLogins()) {
-      if (login.status !== "paired") {
-        continue;
+  /**
+   * Resolves once all have started or failed. `onWaitOver` is called once: at that time, or when the limit is over
+   * (#188). Usually only one session at a time loads. A slow one gets its share of half the limit before the next one
+   * starts, so that even the last one has the other half to load, however many hang.
+   */
+  public async startStoredSessions(onWaitOver = () => {}): Promise<readonly UserBridgeSessionSnapshot[]> {
+    const logins = (await this.#logins.listUserLogins()).filter(({ status }) => status === "paired");
+    const allStartedBy = Date.now() + this.#startLimitMs / 2;
+    const loading = new Set<string>();
+    let waiting = true;
+    const endWait = (): void => {
+      if (!waiting) return;
+      waiting = false;
+      clearTimeout(limit);
+      for (const loginId of loading) {
+        this.#logger?.warn(
+          { loginId },
+          "A Threema session is still loading; no longer waiting for it before accepting Matrix events"
+        );
       }
+      onWaitOver();
+    };
+    const limit = setTimeout(endWait, this.#startLimitMs);
+    limit.unref();
+
+    const starts: Promise<UserBridgeSessionSnapshot>[] = [];
+    for (const [index, login] of logins.entries()) {
+      loading.add(login.loginId);
+      const session = this.#getOrCreateSession(login);
       const start = this.#startSession(login).catch((error: unknown): UserBridgeSessionSnapshot => {
-        if (!this.#stopping) {
+        if (!this.#stopping && !session.stopRequested) {
           this.#logger?.error({ err: error, loginId: login.loginId }, "Failed to restore Threema session");
         }
         return {
@@ -165,10 +186,13 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
           lastError: error instanceof Error ? error.message : String(error)
         };
       });
-      starts.push(start);
-      await Promise.race([start, sleep(this.#startWaitMs, undefined, { ref: false })]);
+      starts.push(start.finally(() => loading.delete(login.loginId)));
+      const share = Math.max(0, allStartedBy - Date.now()) / (logins.length - index);
+      await Promise.race([start, sleep(share, undefined, { ref: false })]);
     }
-    return await Promise.all(starts);
+    const snapshots = await Promise.all(starts);
+    endWait();
+    return snapshots;
   }
 
   /** For the end of the bridge: also keeps {@link startStoredSessions} and others from starting more. */
@@ -276,6 +300,7 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
   }
 
   async #prepareAndStart(login: UserLogin, session: UserBridgeSession): Promise<UserBridgeSessionSnapshot> {
+    session.client.isStarting = true;
     try {
       await session.beforeStop?.(); // starting a running session again replaces its work
       const onStarted = await this.#onSessionStarting?.(login);
@@ -288,6 +313,8 @@ export class BridgeSessionManager implements ThreemaClientRegistry {
         this.#onStartFailed?.({ ownerMatrixUserId: login.ownerMatrixUserId, loginId: login.loginId }, error);
       }
       throw error;
+    } finally {
+      session.client.isStarting = false;
     }
     await this.#persistOwnIdentity(login, session).catch(() => {});
     return session.snapshot();
@@ -381,6 +408,11 @@ export class UserBridgeSession {
     } catch (error) {
       this.#status = "error";
       this.#lastError ??= error instanceof Error ? error.message : String(error); // keep what fail() reported
+      if (error instanceof WorkerStillRunningError) {
+        this.#endReason =
+          `${error.message} The bridge tries again every minute and starts a new one after that. ` +
+          "If this lasts, ask your bridge administrator.";
+      }
       throw error;
     }
   }
@@ -419,7 +451,8 @@ export class UserBridgeSession {
       loginId: this.#login.loginId,
       profileDir: this.#login.profileDir,
       loginStatus: this.#login.status,
-      sessionStatus: this.#status,
+      // The preparation of a start comes before the worker.
+      sessionStatus: this.#status === "created" && this.starting !== undefined ? "starting" : this.#status,
       connection: this.#client.connectionStatus,
       lastError: this.#lastError,
       endReason: this.#endReason

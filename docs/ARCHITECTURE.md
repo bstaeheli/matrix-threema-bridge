@@ -187,8 +187,9 @@ it forks the compiled `dist/worker/worker.js`.
 ### Lifecycle (exactly one backend load per child)
 
 - **Boot** (`startStoredSessions`): for each `paired` login the parent forks a session child; the child
-  loads the identity once, connects, and emits `ready`. The logins start one after the other, but one that
-  takes more than 30 s does not hold up the next one.
+  loads the identity once, connects, and emits `ready`. The logins start one after the other. The next one
+  does not wait long for a slow one: all are started within 30 s, see "Start" below. So with more than about 6
+  logins, several load at the same time, which needs more memory and CPU for this moment.
 - **Outbound** (Matrix→Threema): `getClient(owner, login)` → that login's `ChildWorkerClient` →
   `sendText`/… → IPC → the child adapter.
 - **Inbound** (Threema→Matrix): child `incomingMessage` event → the parent's per-login
@@ -200,7 +201,9 @@ it forks the compiled `dist/worker/worker.js`.
   A session that dies soon after each start keeps its backoff, so the cap applies to it too.
   When the cap is reached, the user gets one message in the management room. A session whose start fails
   (`onStartFailed`), also at the bridge start, is handled in the same way. A new child is forked only after
-  the failed one has exited, so that two never use the same profile.
+  the old one has exited, so that two never use the same profile; the same applies to a pairing. If a process does not
+  even end after SIGKILL, for example because the disk hangs, the bridge tries again every minute without giving up.
+  Meanwhile, `status` says why, and `pair` is refused.
 - **Connection status:** in a running child, Threema's own code reconnects every 5 s and reports no error. The child
   sends each change of the state (`connectionState`), and `ConnectionTracker`
   (`apps/bridge/src/session/ConnectionTracker.ts`) turns it into what `status` shows. Five connections in a row that
@@ -875,15 +878,17 @@ not replace an encrypted management room then: the bot can still write there, bu
 
 **Start.** The library confirms a transaction before its events are handled, and the homeserver never sends a
 confirmed one again. So `TransactionGate` accepts transactions only once every stored session runs or could not
-be started. Until then a request waits for up to 30 s and is then refused with 503; the homeserver keeps the
-events, also if the bridge stops meanwhile. The port is bound before the sessions load: it keeps a second bridge
-away from the same Threema profiles, and `/health` answers. Messages from Threema do not wait for the gate.
+be started, but at the latest 60 s after the first one was started (#188). Until then a request waits for up to
+30 s and is then refused with 503; the homeserver keeps the events, also if the bridge stops meanwhile. The port is
+bound before the sessions load: it keeps a second bridge away from the same Threema profiles, and `/health` answers.
+Messages from Threema do not wait for the gate.
 
-The gate opens for all users at the same time, and management commands wait too. A login that hangs is given up
-after `threema.worker_startup_timeout_seconds` (default 300) and then tried again with the gate open. The other
-sessions start meanwhile and bring messages from Threema, but the gate stays closed for this time. After a
-refused request or a downtime, Synapse tries again after 2 s, then 4, 8, ... up to 512 s, so messages can arrive
-that much later than the gate opens.
+The gate opens for all users at the same time, and management commands wait too. If a session is still loading after
+these 60 s, the log names it, and what its user sends is refused with a notice, also what waited since a downtime. A
+login that hangs is given up after `threema.worker_startup_timeout_seconds` (default 300) and then tried again. So that
+all others can run within the 60 s, a slow session gets only its share of the first 30 s before the next one starts:
+several can load at the same time then. After a refused request or a downtime, Synapse tries again after 2 s, then 4,
+8, ... up to 512 s, so messages can arrive that much later than the gate opens.
 
 **Order.** `RoomEventQueue` handles the events of a room one after the other (#147). Otherwise messages could
 overtake each other, and an edit, reaction or deletion could come before the bridge knows the Threema ID of its
@@ -904,7 +909,8 @@ message. Rooms do not wait for each other.
 - The library's check of who sent the original of an edit is off, because later events overtook the edit meanwhile.
   `AppServiceTextMessageRouter` checks the owner of the portal instead, and Threema refuses edits of contacts' messages.
 - At a shutdown, the bridge takes no more transactions and waits up to 5 s until the workers have the events that are
-  left. Within this time, it also waits for the notices about events that failed. An event that takes longer is lost,
+  left. Within this time, it also waits for the notices about events that failed, and for edits and deletions that
+  Threema has not answered yet: they let the next event go on, but can still fail. An event that takes longer is lost,
   also after a crash. For what a worker has, but Threema does not, see "Unsent messages" above.
 
 ## Validation and Testing Strategy

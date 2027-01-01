@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import { PairingInProgressError } from "../threema/ThreemaBridgeClient.js";
+import { PairingInProgressError, WorkerStillRunningError } from "../threema/ThreemaBridgeClient.js";
 import { SessionRefusedError } from "./sessionRefusal.js";
 
 export interface ReconnectTarget {
@@ -169,8 +169,8 @@ export class ReconnectSupervisor {
     } catch (err) {
       entry.inFlight = false;
       if (this.#entries.get(target.loginId) !== entry) return; // canceled meanwhile
-      if (err instanceof PairingInProgressError) {
-        // Not a failed attempt: the old profile is still good if the pairing fails.
+      if (err instanceof PairingInProgressError || err instanceof WorkerStillRunningError) {
+        // Not a failed attempt: the profile can still be good after that.
         this.#schedule(target, entry, this.#maxDelayMs);
         return;
       }
